@@ -1165,7 +1165,24 @@ void DisableCursor(void)
 // Swap back buffer with front buffer (screen drawing)
 void SwapScreenBuffer(void)
 {
+#if defined(GRAPHICS_API_VULKAN_14)
+    // The Vulkan instance is created in rlglInit (after this window exists), so the surface and
+    // swapchain are created lazily on the first present, when both instance and window are ready.
+    static bool surfaceReady = false;
+    if (!surfaceReady)
+    {
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        if (glfwCreateWindowSurface(rlvkGetInstance(), platform.handle, NULL, &surface) == VK_SUCCESS)
+        {
+            rlvkAttachSurface(surface);
+            surfaceReady = true;
+        }
+        else TRACELOG(LOG_WARNING, "VKRL: glfwCreateWindowSurface failed");
+    }
+    rlvkPresent();
+#else
     glfwSwapBuffers(platform.handle);
+#endif
 }
 
 //----------------------------------------------------------------------------------
@@ -1545,6 +1562,10 @@ int InitPlatform(void)
     // with backward compatibility to older OpenGL versions
     // For example, if using OpenGL 1.1, driver can provide a 4.3 backwards compatible context
 
+#if defined(GRAPHICS_API_VULKAN_14)
+    // Vulkan backend: GLFW must not create an OpenGL context; a VkSurfaceKHR is created later
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+#else
     // Check selection OpenGL version
     if (rlGetVersion() == RL_OPENGL_21)
     {
@@ -1588,6 +1609,7 @@ int InitPlatform(void)
         glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_ES_API);
         glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
     }
+#endif  // !GRAPHICS_API_VULKAN_14
 
     // NOTE: GLFW 3.4+ defers initialization of the Joystick subsystem on the first call to any Joystick related functions
     // Forcing this initialization here avoids doing it on PollInputEvents() called by EndDrawing() after first frame has been drawn
@@ -1692,14 +1714,19 @@ int InitPlatform(void)
         CORE.Window.render.height = CORE.Window.screen.height;
     }
 
+#if defined(GRAPHICS_API_VULKAN_14)
+    CORE.Window.ready = true;   // No OpenGL context to activate; presentation is via VkSwapchainKHR
+#else
     glfwMakeContextCurrent(platform.handle);
     result = glfwGetError(NULL);
     if ((result != GLFW_NO_WINDOW_CONTEXT) && (result != GLFW_PLATFORM_ERROR)) CORE.Window.ready = true; // Checking context activation
+#endif
 
     if (CORE.Window.ready)
     {
         // Setup additional windows configs and register required window size info
 
+#if !defined(GRAPHICS_API_VULKAN_14)
         glfwSwapInterval(0); // No V-Sync by default
 
         // Try to enable GPU V-Sync, so frames are limited to screen refresh rate (60Hz -> 60 FPS)
@@ -1711,6 +1738,7 @@ int InitPlatform(void)
             glfwSwapInterval(1);
             TRACELOG(LOG_INFO, "DISPLAY: Trying to enable VSYNC");
         }
+#endif
 
         if (FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_HIGHDPI))
         {

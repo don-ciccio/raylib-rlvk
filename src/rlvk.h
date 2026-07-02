@@ -151,9 +151,13 @@
 extern "C" {
 #endif
 
-// Platform-layer hook: the platform code (platforms/*.c) creates the VkSurfaceKHR and
-// passes it here. This is intentionally NOT in rlgl.h.
+// Platform-layer hooks (intentionally NOT in rlgl.h):
+//  - rlvkGetInstance: the platform needs the VkInstance to create a surface (glfwCreateWindowSurface).
+//  - rlvkAttachSurface: the platform passes the created VkSurfaceKHR here; the swapchain is built.
+//  - rlvkPresent: the platform calls this from SwapScreenBuffer to acquire/clear/submit/present a frame.
+RLAPI VkInstance rlvkGetInstance(void);
 RLAPI void rlvkAttachSurface(VkSurfaceKHR surface);
+RLAPI void rlvkPresent(void);
 
 #if defined(__cplusplus)
 }
@@ -206,6 +210,9 @@ RLAPI void rlvkAttachSurface(VkSurfaceKHR surface);
 #endif
 #ifndef VKRL_MAX_BUFFER_SLOTS
     #define VKRL_MAX_BUFFER_SLOTS        4096
+#endif
+#ifndef VKRL_MAX_SWAPCHAIN_IMAGES
+    #define VKRL_MAX_SWAPCHAIN_IMAGES    8
 #endif
 
 #define VKRL_INVALID_SLOT 0u
@@ -449,6 +456,18 @@ typedef struct rlvkData {
     VkDescriptorPool        bindlessPool;
     VkDescriptorSet         bindlessSet;
     VkSemaphore             timelineSemaphore;
+
+    // Swapchain + per-frame present synchronization
+    VkSwapchainKHR          swapchain;
+    VkImage                 swapchainImages   [VKRL_MAX_SWAPCHAIN_IMAGES];
+    VkImageView             swapchainViews    [VKRL_MAX_SWAPCHAIN_IMAGES];
+    VkSemaphore             renderSemaphores  [VKRL_MAX_SWAPCHAIN_IMAGES]; // signaled by submit, waited by present (per image)
+    VkSemaphore             acquireSemaphores [VKRL_FRAME_INDEX_COUNT];    // signaled by acquire (per frame-in-flight)
+    VkFence                 frameFences       [VKRL_FRAME_INDEX_COUNT];    // CPU wait before reusing a frame's resources
+    VkExtent2D              swapchainExtent;
+    VkFormat                swapchainFormat;
+    uint32_t                swapchainImageCount;
+    uint32_t                currentImageIndex;
 
     // 8B pointers
     rlRenderBatch          *currentBatch;
@@ -1385,6 +1404,18 @@ void rlLoadDrawQuad(void) {}
 
 static bool vkInitInstance(void)
 {
+    // Surface extensions so the platform layer can create a VkSurfaceKHR (via glfwCreateWindowSurface).
+    static const char *instanceExtensions[] = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+#if defined(_WIN32)
+        "VK_KHR_win32_surface",
+#elif defined(__APPLE__)
+        "VK_EXT_metal_surface",
+#else
+        "VK_KHR_xcb_surface",
+#endif
+    };
+
     return vkCreateInstance(
         &(VkInstanceCreateInfo){
             VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -1393,6 +1424,8 @@ static bool vkInitInstance(void)
                 .pApplicationName = "raylib",
                 .apiVersion       = VK_API_VERSION_1_4,
             },
+            .enabledExtensionCount   = COUNT(instanceExtensions),
+            .ppEnabledExtensionNames = instanceExtensions,
         }, VK_ALLOC, &VKRL.instance) == VK_SUCCESS;
 }
 
@@ -1492,18 +1525,17 @@ static bool vkInitLogicalDevice(void)
                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                             &(VkPhysicalDeviceVulkan14Features){
                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
-                                &(VkPhysicalDeviceHostImageCopyFeaturesEXT){
-                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT,
-                                    &(VkPhysicalDeviceShaderObjectFeaturesEXT){
-                                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-                                        .shaderObject = VK_TRUE,
-                                    },
-                                    .hostImageCopy = VK_TRUE,
+                                // shaderObject is not promoted to 1.4 core, so its feature struct stays chained;
+                                // hostImageCopy IS 1.4 core, so it must be set here (not via a separate struct).
+                                &(VkPhysicalDeviceShaderObjectFeaturesEXT){
+                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+                                    .shaderObject = VK_TRUE,
                                 },
                                 .dynamicRenderingLocalRead = VK_TRUE,
                                 .pushDescriptor            = VK_TRUE,
                                 .maintenance5              = VK_TRUE,
                                 .maintenance6              = VK_TRUE,
+                                .hostImageCopy             = VK_TRUE,
                             },
                             .dynamicRendering = VK_TRUE,
                             .synchronization2 = VK_TRUE,
@@ -1722,10 +1754,203 @@ static uint32_t vkAllocBufferSlot(void)
 //----------------------------------------------------------------------------------
 // Platform-layer hook (declared in rlvk.h, not rlgl.h).
 //----------------------------------------------------------------------------------
+VkInstance rlvkGetInstance(void) { return VKRL.instance; }
+
 void rlvkAttachSurface(VkSurfaceKHR surface)
 {
     VKRL.surface = surface;
-    // TODO(vk): create swapchain, swapchain image views, per-frame acquire semaphores.
+    if (!isGpuReady) return;
+
+    // Confirm the graphics queue family can present to this surface
+    VkBool32 presentSupport = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(VKRL.physicalDevice, VKRL.graphicsFamily, surface, &presentSupport);
+    CHECK(!presentSupport, "graphics queue family cannot present to surface");
+
+    // Surface capabilities -> extent + image count
+    VkSurfaceCapabilitiesKHR caps;
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VKRL.physicalDevice, surface, &caps);
+
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == UINT32_MAX)
+    {
+        extent.width  = (uint32_t)VKRL.State.framebufferWidth;
+        extent.height = (uint32_t)VKRL.State.framebufferHeight;
+    }
+    if (extent.width  < caps.minImageExtent.width)  extent.width  = caps.minImageExtent.width;
+    if (extent.height < caps.minImageExtent.height) extent.height = caps.minImageExtent.height;
+
+    uint32_t imageCount = caps.minImageCount + 1;
+    if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) imageCount = caps.maxImageCount;
+    if (imageCount > VKRL_MAX_SWAPCHAIN_IMAGES) imageCount = VKRL_MAX_SWAPCHAIN_IMAGES;
+
+    // Pick a UNORM (non-sRGB) BGRA format so stored bytes match the GL default framebuffer
+    uint32_t fmtCount = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(VKRL.physicalDevice, surface, &fmtCount, NULL);
+    VkSurfaceFormatKHR *fmts = (VkSurfaceFormatKHR *)RL_MALLOC(fmtCount*sizeof(VkSurfaceFormatKHR));
+    vkGetPhysicalDeviceSurfaceFormatsKHR(VKRL.physicalDevice, surface, &fmtCount, fmts);
+    VkSurfaceFormatKHR chosen = fmts[0];
+    for (uint32_t i = 0; i < fmtCount; i++)
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) { chosen = fmts[i]; break; }
+    RL_FREE(fmts);
+
+    VKRL.swapchainFormat = chosen.format;
+    VKRL.swapchainExtent = extent;
+
+    VK_CHECK(vkCreateSwapchainKHR(VKRL.device,
+        &(VkSwapchainCreateInfoKHR){
+            VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            .surface          = surface,
+            .minImageCount    = imageCount,
+            .imageFormat      = chosen.format,
+            .imageColorSpace  = chosen.colorSpace,
+            .imageExtent      = extent,
+            .imageArrayLayers = 1,
+            .imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .preTransform     = caps.currentTransform,
+            .compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            .presentMode      = VK_PRESENT_MODE_FIFO_KHR,   // always supported
+            .clipped          = VK_TRUE,
+        }, VK_ALLOC, &VKRL.swapchain));
+
+    vkGetSwapchainImagesKHR(VKRL.device, VKRL.swapchain, &VKRL.swapchainImageCount, NULL);
+    if (VKRL.swapchainImageCount > VKRL_MAX_SWAPCHAIN_IMAGES) VKRL.swapchainImageCount = VKRL_MAX_SWAPCHAIN_IMAGES;
+    vkGetSwapchainImagesKHR(VKRL.device, VKRL.swapchain, &VKRL.swapchainImageCount, VKRL.swapchainImages);
+
+    for (uint32_t i = 0; i < VKRL.swapchainImageCount; i++)
+    {
+        VK_CHECK(vkCreateImageView(VKRL.device,
+            &(VkImageViewCreateInfo){
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image            = VKRL.swapchainImages[i],
+                .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+                .format           = chosen.format,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            }, VK_ALLOC, &VKRL.swapchainViews[i]));
+
+        VK_CHECK(vkCreateSemaphore(VKRL.device,
+            &(VkSemaphoreCreateInfo){ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO },
+            VK_ALLOC, &VKRL.renderSemaphores[i]));
+    }
+
+    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    {
+        VK_CHECK(vkCreateSemaphore(VKRL.device,
+            &(VkSemaphoreCreateInfo){ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO },
+            VK_ALLOC, &VKRL.acquireSemaphores[i]));
+        VK_CHECK(vkCreateFence(VKRL.device,
+            &(VkFenceCreateInfo){ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT },
+            VK_ALLOC, &VKRL.frameFences[i]));
+    }
+
+    TRACELOG(RL_LOG_INFO, "VKRL: swapchain created (%ux%u, %u images)", extent.width, extent.height, VKRL.swapchainImageCount);
+}
+
+// Acquire a swapchain image, clear it to the current clear color via dynamic rendering, and present.
+// (Geometry flush is not wired yet; this establishes the frame lifecycle and a visible cleared frame.)
+void rlvkPresent(void)
+{
+    if (!isGpuReady || !VKRL.swapchain) return;
+
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+
+    vkWaitForFences(VKRL.device, 1, &VKRL.frameFences[fi], VK_TRUE, UINT64_MAX);
+
+    uint32_t imageIndex = 0;
+    VkResult acq = vk.AcquireNextImageKHR(VKRL.device, VKRL.swapchain, UINT64_MAX,
+                       VKRL.acquireSemaphores[fi], VK_NULL_HANDLE, &imageIndex);
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_SUBOPTIMAL_KHR) { /* TODO(vk): recreate swapchain on resize */ }
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;
+    VKRL.currentImageIndex = imageIndex;
+
+    vkResetFences(VKRL.device, 1, &VKRL.frameFences[fi]);
+
+    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    vk.ResetCommandBuffer(cb, 0);
+    vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+
+    VkImage img = VKRL.swapchainImages[imageIndex];
+
+    // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image            = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        },
+    });
+
+    vk.CmdBeginRendering(cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.swapchainViews[imageIndex],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue  = { .color = { .float32 = {
+                VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
+                VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } },
+        },
+    });
+    vk.CmdEndRendering(cb);
+
+    // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout        = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .image            = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        },
+    });
+
+    vk.EndCommandBuffer(cb);
+
+    vk.QueueSubmit2(VKRL.graphicsQueue, 1, &(VkSubmitInfo2){
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount   = 1,
+        .pWaitSemaphoreInfos      = &(VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = VKRL.acquireSemaphores[fi],
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
+        .commandBufferInfoCount   = 1,
+        .pCommandBufferInfos      = &(VkCommandBufferSubmitInfo){
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb },
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos    = &(VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = VKRL.renderSemaphores[imageIndex],
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
+    }, VKRL.frameFences[fi]);
+
+    vk.QueuePresentKHR(VKRL.graphicsQueue, &(VkPresentInfoKHR){
+        VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1,
+        .pWaitSemaphores    = &VKRL.renderSemaphores[imageIndex],
+        .swapchainCount     = 1,
+        .pSwapchains        = &VKRL.swapchain,
+        .pImageIndices      = &imageIndex,
+    });
+
+    VKRL.frameCounter++;
 }
 
 //----------------------------------------------------------------------------------
