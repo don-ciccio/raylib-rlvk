@@ -116,8 +116,13 @@
 #if defined(PLATFORM_MEMORY) || defined(PLATFORM_WEB)
     #define SW_GL_FRAMEBUFFER_COPY_BGRA false
 #endif
-#define RLGL_IMPLEMENTATION
-#include "rlgl.h"                   // OpenGL abstraction layer to OpenGL 1.1, 3.3+ or ES2
+#if defined(GRAPHICS_API_VULKAN_14)
+    #define RLVK_IMPLEMENTATION
+    #include "rlvk.h"               // Vulkan 1.4 backend (includes rlgl.h declarations)
+#else
+    #define RLGL_IMPLEMENTATION
+    #include "rlgl.h"               // OpenGL abstraction layer to OpenGL 1.1, 3.3+ or ES2
+#endif
 
 #define RAYMATH_IMPLEMENTATION
 #include "raymath.h"                // Vector2, Vector3, Quaternion and Matrix functionality

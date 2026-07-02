@@ -254,6 +254,7 @@ ifeq ($(TARGET_PLATFORM),PLATFORM_DESKTOP_GLFW)
     #GRAPHICS = GRAPHICS_API_OPENGL_21          # Uncomment to use OpenGL 2.1
     #GRAPHICS = GRAPHICS_API_OPENGL_43          # Uncomment to use OpenGL 4.3
     #GRAPHICS = GRAPHICS_API_OPENGL_ES2         # Uncomment to use OpenGL ES 2.0 (ANGLE)
+    #GRAPHICS = GRAPHICS_API_VULKAN_14          # Uncomment to use Vulkan 1.4 (rlvk.h backend)
 endif
 ifeq ($(TARGET_PLATFORM),PLATFORM_DESKTOP_SDL)
     GRAPHICS ?= GRAPHICS_API_OPENGL_33
@@ -727,6 +728,42 @@ ifeq ($(TARGET_PLATFORM),PLATFORM_DESKTOP_WIN32)
 endif
 ifeq ($(TARGET_PLATFORM),PLATFORM_ANDROID)
     LDLIBS = -llog -landroid -lEGL -lGLESv2 -lOpenSLES -lc -lm
+endif
+
+# Vulkan backend (rlvk.h) — replaces OpenGL libs and adds Vulkan SDK include/link paths.
+# Activate with: make GRAPHICS=GRAPHICS_API_VULKAN_14
+# Requires the Vulkan SDK installed and the VULKAN_SDK environment variable set
+# (or pass VULKAN_SDK_PATH explicitly).
+ifeq ($(GRAPHICS),GRAPHICS_API_VULKAN_14)
+    VULKAN_SDK_PATH ?= $(VULKAN_SDK)
+    ifeq ($(PLATFORM_OS),WINDOWS)
+        ifeq ($(VULKAN_SDK_PATH),)
+            $(error VULKAN_SDK_PATH not set and VULKAN_SDK env var is empty. Install the Vulkan SDK from https://vulkan.lunarg.com/.)
+        endif
+        INCLUDE_PATHS += -I"$(VULKAN_SDK_PATH)/Include"
+        # Replace OpenGL link libs with Vulkan loader. GLFW still needs gdi32/winmm for window creation.
+        LDFLAGS += -L"$(VULKAN_SDK_PATH)/Lib"
+        LDLIBS = -static-libgcc -lvulkan-1 -lgdi32 -lwinmm -luser32 -lkernel32
+    endif
+    ifeq ($(PLATFORM_OS),LINUX)
+        # Vulkan headers and loader are typically in /usr/include and /usr/lib
+        ifneq ($(VULKAN_SDK_PATH),)
+            INCLUDE_PATHS += -I$(VULKAN_SDK_PATH)/include
+            LDFLAGS += -L$(VULKAN_SDK_PATH)/lib
+        endif
+        LDLIBS = -lvulkan -lc -lm -lpthread -ldl -lrt
+        ifeq ($(GLFW_LINUX_ENABLE_X11),TRUE)
+            LDLIBS += -lX11
+        endif
+    endif
+    ifeq ($(PLATFORM_OS),OSX)
+        # MoltenVK ships with the Vulkan SDK on macOS
+        ifneq ($(VULKAN_SDK_PATH),)
+            INCLUDE_PATHS += -I$(VULKAN_SDK_PATH)/macOS/include
+            LDFLAGS += -L$(VULKAN_SDK_PATH)/macOS/lib
+        endif
+        LDLIBS = -lvulkan -framework Cocoa -framework IOKit -framework CoreAudio -framework CoreVideo -framework Metal -framework QuartzCore
+    endif
 endif
 
 # Define source code object files required
