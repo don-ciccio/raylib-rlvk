@@ -1175,9 +1175,13 @@ void SwapScreenBuffer(void)
 // Get elapsed time measure in seconds since InitTimer()
 double GetTime(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return (double)CORE.Time.frameCounter/60.0;  // Fixed 60 FPS virtual clock, cycle-based
+#else
     double time = glfwGetTime();   // Elapsed time since glfwInit()
 
     return time;
+#endif
 }
 
 // Open URL with default system browser (if available)

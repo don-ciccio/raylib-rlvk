@@ -132,6 +132,15 @@
     #include "rcamera.h"            // Camera system functionality
 #endif
 
+// DETERMINISTIC_IMAGE_COMPARISON_CAPTURE: opt-in compile flag for cycle-based (not wall-clock-based)
+// execution, used to generate reproducible reference screenshots for image-comparison testing.
+// When defined, GetTime()/GetFrameTime() are locked to a fixed 60 FPS virtual timestep derived from
+// the frame counter, the RNG seed is fixed, the frame-time wait is skipped, and EndDrawing() captures
+// a screenshot at the frames listed in RAYLIB_SHOT_FRAMES (default "0,10,30") into RAYLIB_SHOT_DIR,
+// then exits after the last requested frame. This makes rendering a pure function of the cycle number,
+// so screenshots are bit-for-bit reproducible across runs and machines. Guarded so normal builds
+// contain none of this code. The virtual framerate is fixed at 60 FPS.
+
 #if SUPPORT_COMPRESSION_API
     #define SINFL_IMPLEMENTATION
     #define SINFL_NO_SIMD
@@ -714,7 +723,11 @@ void InitWindow(int width, int height, const char *title)
     CORE.Window.shouldClose = false;
 
     // Initialize random seed
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    SetRandomSeed(0);                               // Fixed seed for reproducible GetRandomValue()
+#else
     SetRandomSeed((unsigned int)time(NULL));
+#endif
 
     TRACELOG(LOG_INFO, "SYSTEM: Working Directory: %s", GetWorkingDirectory());
 }
@@ -876,6 +889,49 @@ void EndDrawing(void)
 {
     rlDrawRenderBatchActive();      // Update and draw internal render batch
 
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    // Cycle-based deterministic capture: shoot the frames listed in RAYLIB_SHOT_FRAMES (default
+    // "0,10,30") to RAYLIB_SHOT_DIR (default "."), then exit(0) once past the last requested frame.
+    // Runs BEFORE the buffer swap so glReadPixels reads the freshly-completed frame (reading after
+    // the swap yields a stale/blank buffer on the first frames). Exports directly with an absolute
+    // path, bypassing TakeScreenshot's basePath prefix (each example runs from its own resource dir).
+    {
+        int shotFrames[32] = { 0, 10, 30 };
+        int shotCount = 3;
+        const char *framesEnv = getenv("RAYLIB_SHOT_FRAMES");
+        if ((framesEnv != NULL) && (framesEnv[0] != '\0'))
+        {
+            char buffer[256] = { 0 };
+            strncpy(buffer, framesEnv, sizeof(buffer) - 1);
+            shotCount = 0;
+            char *token = strtok(buffer, ",");
+            while ((token != NULL) && (shotCount < 32)) { shotFrames[shotCount++] = atoi(token); token = strtok(NULL, ","); }
+        }
+
+        int maxFrame = 0;
+        bool capture = false;
+        for (int i = 0; i < shotCount; i++)
+        {
+            if (shotFrames[i] > maxFrame) maxFrame = shotFrames[i];
+            if ((unsigned int)shotFrames[i] == CORE.Time.frameCounter) capture = true;
+        }
+
+        if (capture)
+        {
+            const char *shotDir = getenv("RAYLIB_SHOT_DIR");
+            if (shotDir == NULL) shotDir = ".";
+            char path[1024] = { 0 };
+            snprintf(path, sizeof(path), "%s/frame_%04u.png", shotDir, CORE.Time.frameCounter);
+            unsigned char *imgData = rlReadScreenPixels(CORE.Window.render.width, CORE.Window.render.height);
+            Image image = { imgData, CORE.Window.render.width, CORE.Window.render.height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+            ExportImage(image, path);
+            RL_FREE(imgData);
+        }
+
+        if (CORE.Time.frameCounter >= (unsigned int)maxFrame) exit(0);
+    }
+#endif
+
 #if SUPPORT_AUTOMATION_EVENTS
     if (automationEventRecording) RecordAutomationEvent();    // Event recording
 #endif
@@ -890,6 +946,7 @@ void EndDrawing(void)
 
     CORE.Time.frame = CORE.Time.update + CORE.Time.draw;
 
+#if !defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
     // Wait for some milliseconds...
     if (CORE.Time.frame < CORE.Time.target)
     {
@@ -901,6 +958,7 @@ void EndDrawing(void)
 
         CORE.Time.frame += waitTime;    // Total frame time: update + draw + wait
     }
+#endif
 
     PollInputEvents();      // Poll user events (before next frame update)
 #endif
@@ -1624,7 +1682,11 @@ int GetFPS(void)
 // Get time in seconds for last frame drawn (delta time)
 float GetFrameTime(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return 1.0f/60.0f;                              // Fixed 60 FPS virtual timestep (cycle-based)
+#else
     return (float)CORE.Time.frame;
+#endif
 }
 
 //----------------------------------------------------------------------------------
@@ -4114,6 +4176,9 @@ bool IsMouseButtonUp(int button)
 // Get mouse position X
 int GetMouseX(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return 0;   // Neutralize mouse input so cursor position can't perturb deterministic captures
+#endif
     int mouseX = (int)((CORE.Input.Mouse.currentPosition.x + CORE.Input.Mouse.offset.x)*CORE.Input.Mouse.scale.x);
 
     return mouseX;
@@ -4122,6 +4187,9 @@ int GetMouseX(void)
 // Get mouse position Y
 int GetMouseY(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return 0;   // Neutralize mouse input (deterministic capture)
+#endif
     int mouseY = (int)((CORE.Input.Mouse.currentPosition.y + CORE.Input.Mouse.offset.y)*CORE.Input.Mouse.scale.y);
 
     return mouseY;
@@ -4130,6 +4198,9 @@ int GetMouseY(void)
 // Get mouse position XY
 Vector2 GetMousePosition(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return (Vector2){ 0.0f, 0.0f };   // Neutralize mouse input (deterministic capture)
+#endif
     Vector2 position = { 0 };
 
     position.x = (CORE.Input.Mouse.currentPosition.x + CORE.Input.Mouse.offset.x)*CORE.Input.Mouse.scale.x;
@@ -4141,6 +4212,9 @@ Vector2 GetMousePosition(void)
 // Get mouse delta between frames
 Vector2 GetMouseDelta(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return (Vector2){ 0.0f, 0.0f };   // Neutralize mouse input (deterministic capture)
+#endif
     Vector2 delta = { 0 };
 
     delta.x = (CORE.Input.Mouse.currentPosition.x - CORE.Input.Mouse.previousPosition.x)*CORE.Input.Mouse.scale.x;
@@ -4166,6 +4240,9 @@ void SetMouseScale(float scaleX, float scaleY)
 // Get mouse wheel movement Y
 float GetMouseWheelMove(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return 0.0f;   // Neutralize mouse input (deterministic capture)
+#endif
     float result = 0.0f;
 
     if (fabsf(CORE.Input.Mouse.currentWheelMove.x) > fabsf(CORE.Input.Mouse.currentWheelMove.y)) result = (float)CORE.Input.Mouse.currentWheelMove.x;
@@ -4177,6 +4254,9 @@ float GetMouseWheelMove(void)
 // Get mouse wheel movement X/Y as a vector
 Vector2 GetMouseWheelMoveV(void)
 {
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    return (Vector2){ 0.0f, 0.0f };   // Neutralize mouse input (deterministic capture)
+#endif
     Vector2 result = { 0 };
 
     result = CORE.Input.Mouse.currentWheelMove;
