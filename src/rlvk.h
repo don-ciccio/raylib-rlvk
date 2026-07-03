@@ -178,6 +178,8 @@ RLAPI void rlvkPresent(void);
 #include <math.h>
 #include <stdint.h>
 
+#include "rlvk_shaders.h"       // Embedded SPIR-V for the default shader
+
 //----------------------------------------------------------------------------------
 // Convenience macros
 //----------------------------------------------------------------------------------
@@ -299,6 +301,7 @@ enum {
     PFN_FUNC(CmdPushConstants)                          \
     PFN_FUNC(CmdBindDescriptorSets)                     \
     PFN_FUNC(CmdBindVertexBuffers)                      \
+    PFN_FUNC(CmdDraw)                                   \
     PFN_FUNC(CmdDrawIndexed)                            \
     PFN_FUNC(CmdDispatch)                               \
     PFN_FUNC(CmdBlitImage)                              \
@@ -378,6 +381,17 @@ typedef struct VkRlBufferSlot {
     bool                inUse;
 } VkRlBufferSlot;
 
+// Push-constant block, byte-for-byte matching the default shader's push_constant layout:
+// mat4 (64) + three GL_EXT_buffer_reference addresses (24) + texIndex (4) + pad (4) = 96 bytes.
+typedef struct VkRlPushConstants {
+    float               mvp[16];
+    VkDeviceAddress     posAddr;
+    VkDeviceAddress     uvAddr;
+    VkDeviceAddress     colorAddr;
+    uint32_t            texIndex;
+    uint32_t            _pad;
+} VkRlPushConstants;
+
 //----------------------------------------------------------------------------------
 // rlglData equivalent — internal global state
 //----------------------------------------------------------------------------------
@@ -437,6 +451,8 @@ typedef struct rlvkData {
         bool            smoothLines;
     } State;
 
+    bool                    frameActive;        // a swapchain image is acquired and the render scope is open
+
     // 8B-aligned smaller arrays
     VkRlBatchBackingBuffer  batchBacking[VKRL_FRAME_INDEX_COUNT];
     VkCommandPool           cmdPools    [VKRL_FRAME_INDEX_COUNT];
@@ -455,6 +471,7 @@ typedef struct rlvkData {
     VkDescriptorSetLayout   bindlessLayout;
     VkDescriptorPool        bindlessPool;
     VkDescriptorSet         bindlessSet;
+    VkPipelineLayout        pipelineLayout;     // for push constants + descriptor binding with shader objects
     VkSemaphore             timelineSemaphore;
 
     // Swapchain + per-frame present synchronization
@@ -516,6 +533,9 @@ static VkFormat     vkFormatFromRlFormat(int rlFormat);
 static bool         vkInitInstance      (void);
 static bool         vkPickPhysicalDevice(void);
 static bool         vkInitLogicalDevice (void);
+static bool         vkInitDefaultShader (void);
+static void         vkBeginFrame        (void);
+static void         vkApplyDrawState    (VkCommandBuffer cb);
 static void         vkLoadEntrypoints   (void);
 static bool         vkInitBindless      (void);
 static bool         vkInitFrameRing     (void);
@@ -889,11 +909,23 @@ void rlglInit(int width, int height)
     if (!vkInitBindless())       { TRACELOG(RL_LOG_FATAL, "VKRL: bindless set creation failed");    return; }
     if (!vkInitFrameRing())      { TRACELOG(RL_LOG_FATAL, "VKRL: frame ring creation failed");      return; }
 
-    // TODO(vk): create 1x1 white default texture (defaultTextureSlot).
-    // TODO(vk): compile and create default shader objects (defaultShaderSlot).
-    // TODO(vk): default batch via rlLoadRenderBatch — happens after platform attaches surface.
-
     isGpuReady = true;
+
+    // Default shader (linked VkShaderEXT VS+FS) + pipeline layout for push constants / descriptors
+    if (!vkInitDefaultShader()) { TRACELOG(RL_LOG_FATAL, "VKRL: default shader creation failed"); isGpuReady = false; return; }
+
+    // Default texture placeholder slot (sampling not yet wired into the default shader)
+    VKRL.defaultTextureSlot = vkAllocTextureSlot();
+
+    VKRL.defaultShaderLocs       = VKRL.shaderSlots[VKRL.defaultShaderSlot].locs;
+    VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot;
+    VKRL.State.currentShaderLocs = VKRL.defaultShaderLocs;
+    VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot;
+
+    // Default render batch (one backing buffer per frame-in-flight)
+    VKRL.defaultBatch = rlLoadRenderBatch(VKRL_FRAME_INDEX_COUNT, RL_DEFAULT_BATCH_BUFFER_ELEMENTS);
+    VKRL.currentBatch = &VKRL.defaultBatch;
+
     TRACELOG(RL_LOG_INFO, "VKRL: Vulkan 1.4 backend initialized (%dx%d)", width, height);
 }
 
@@ -1013,22 +1045,67 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         return;
     }
 
-    // TODO(vk): the actual flush. Pseudocode (executed in the active command buffer):
-    //
-    //   ensureRendering(currentFramebufferSlot);    // lazy vkCmdBeginRendering
-    //   applyDirtyDynamicState(cb);                 // vkCmdSetCullMode, etc.
-    //   vkCmdBindShadersEXT(cb, 2, [VS,FS], shaders);
-    //   vkCmdBindDescriptorSets(cb, ..., bindlessSet);
-    //   vkCmdBindIndexBuffer2KHR(cb, batchBacking, idxOffset, idxSize, VK_INDEX_TYPE_UINT32);
-    //   vkCmdPushConstants(cb, ..., &(PushConstants){
-    //       .positions = baseAddr + posOffset,
-    //       .texcoords = baseAddr + uvOffset,
-    //       .normals   = baseAddr + nrmOffset,
-    //       .colors    = baseAddr + colOffset,
-    //       .texIndex  = baseAddr + texIndexOffset,
-    //       .mvp       = matrixMultiply(modelview, projection),
-    //   });
-    //   vkCmdDrawIndexed(cb, totalIndexCount, 1, 0, 0, 0);
+    vkBeginFrame();
+    if (VKRL.frameActive)
+    {
+        uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+        VkCommandBuffer cb = VKRL.cmdBufs[fi];
+
+        // This batch's vertex data lives in the backing buffer for the current buffer index
+        VkRlBatchBackingBuffer *bk = &VKRL.batchBacking[batch->currentBuffer % VKRL_FRAME_INDEX_COUNT];
+        int elems = batch->vertexBuffer[batch->currentBuffer].elementCount;
+        VkDeviceSize posBytes = (VkDeviceSize)elems*3*4*sizeof(float);
+        VkDeviceSize uvBytes  = (VkDeviceSize)elems*2*4*sizeof(float);
+        VkDeviceSize nrmBytes = (VkDeviceSize)elems*3*4*sizeof(float);
+        VkDeviceSize colBytes = (VkDeviceSize)elems*4*4*sizeof(unsigned char);
+
+        VkRlPushConstants pc = { 0 };
+        Matrix matMVP = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
+        // Fill the MVP in rlMatrixToFloat order (column-major floats), exactly as the GL backend
+        // passes it to glUniformMatrix4fv. NOTE: this is NOT raylib's struct memory order (its transpose).
+        pc.mvp[0]  = matMVP.m0;  pc.mvp[1]  = matMVP.m1;  pc.mvp[2]  = matMVP.m2;  pc.mvp[3]  = matMVP.m3;
+        pc.mvp[4]  = matMVP.m4;  pc.mvp[5]  = matMVP.m5;  pc.mvp[6]  = matMVP.m6;  pc.mvp[7]  = matMVP.m7;
+        pc.mvp[8]  = matMVP.m8;  pc.mvp[9]  = matMVP.m9;  pc.mvp[10] = matMVP.m10; pc.mvp[11] = matMVP.m11;
+        pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
+        pc.posAddr   = bk->baseAddr;
+        pc.uvAddr    = bk->baseAddr + posBytes;
+        pc.colorAddr = bk->baseAddr + posBytes + uvBytes + nrmBytes;   // layout: pos | uv | normals | colors
+        pc.texIndex  = 0;
+
+        vkApplyDrawState(cb);
+
+        VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+        vk.CmdBindShadersEXT(cb, 2,
+            (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
+            (VkShaderEXT[]){ sh->vert, sh->frag });
+        vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout,
+            0, 1, &VKRL.bindlessSet, 0, NULL);
+        vk.CmdPushConstants(cb, VKRL.pipelineLayout,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+
+        VkDeviceSize idxOffset = posBytes + uvBytes + nrmBytes + colBytes;
+        vk.CmdBindIndexBuffer2(cb, bk->buffer, idxOffset, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
+
+        // Same per-draw structure as the GL backend: LINES/TRIANGLES are non-indexed, QUADS indexed
+        for (int i = 0, vertexOffset = 0; i < batch->drawCounter; i++)
+        {
+            rlDrawCall *dc = &batch->draws[i];
+            if (dc->vertexCount > 0)
+            {
+                vk.CmdSetPrimitiveTopology(cb, (dc->mode == RL_LINES) ?
+                    VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                if ((dc->mode == RL_LINES) || (dc->mode == RL_TRIANGLES))
+                    vk.CmdDraw(cb, dc->vertexCount, 1, vertexOffset, 0);
+                else // RL_QUADS -> 2 triangles per quad via the index buffer
+                    vk.CmdDrawIndexed(cb, dc->vertexCount/4*6, 1, vertexOffset/4*6, 0, 0);
+            }
+            vertexOffset += dc->vertexCount + dc->vertexAlignment;
+        }
+
+        // Cycle to the next backing buffer so the next frame doesn't overwrite in-flight data
+        batch->currentBuffer++;
+        if (batch->currentBuffer >= batch->bufferCount) batch->currentBuffer = 0;
+    }
 
     VKRL.State.vertexCounter = 0;
     batch->currentDepth = -1.0f;
@@ -1512,50 +1589,58 @@ static bool vkInitLogicalDevice(void)
     };
     uint32_t queueCount = (VKRL.transferFamily != VKRL.graphicsFamily) ? VKRL_QUEUE_COUNT : 1;
 
+    // Requested features, declared as a stack chain (innermost first) and linked via pNext.
+    // shaderObject is not promoted to 1.4 core, so its feature struct stays in the chain; hostImageCopy
+    // IS 1.4 core, so it is set on VkPhysicalDeviceVulkan14Features (VUID-VkDeviceCreateInfo-pNext-10360).
+    VkPhysicalDeviceShaderObjectFeaturesEXT shaderObjectFeatures = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
+        .shaderObject = VK_TRUE,
+    };
+    VkPhysicalDeviceVulkan14Features vulkan14Features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+        &shaderObjectFeatures,
+        .dynamicRenderingLocalRead = VK_TRUE,
+        .pushDescriptor            = VK_TRUE,
+        .maintenance5              = VK_TRUE,
+        .maintenance6              = VK_TRUE,
+        .hostImageCopy             = VK_TRUE,
+    };
+    VkPhysicalDeviceVulkan13Features vulkan13Features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        &vulkan14Features,
+        .dynamicRendering = VK_TRUE,
+        .synchronization2 = VK_TRUE,
+    };
+    VkPhysicalDeviceVulkan12Features vulkan12Features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        &vulkan13Features,
+        .bufferDeviceAddress                          = VK_TRUE,
+        .descriptorIndexing                           = VK_TRUE,
+        .runtimeDescriptorArray                       = VK_TRUE,
+        .shaderSampledImageArrayNonUniformIndexing    = VK_TRUE,
+        .descriptorBindingPartiallyBound              = VK_TRUE,
+        .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+        .descriptorBindingVariableDescriptorCount     = VK_TRUE,
+        .timelineSemaphore                            = VK_TRUE,
+    };
+    VkPhysicalDeviceVulkan11Features vulkan11Features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+        &vulkan12Features,
+        .multiview = VK_TRUE,
+    };
+    VkPhysicalDeviceFeatures2 features2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        &vulkan11Features,
+        .features = {
+            .wideLines        = VK_TRUE,
+            .fillModeNonSolid = VK_TRUE,
+        },
+    };
+
     return vkCreateDevice(VKRL.physicalDevice,
         &(VkDeviceCreateInfo){
             VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            &(VkPhysicalDeviceFeatures2){
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                &(VkPhysicalDeviceVulkan11Features){
-                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-                    &(VkPhysicalDeviceVulkan12Features){
-                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                        &(VkPhysicalDeviceVulkan13Features){
-                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                            &(VkPhysicalDeviceVulkan14Features){
-                                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
-                                // shaderObject is not promoted to 1.4 core, so its feature struct stays chained;
-                                // hostImageCopy IS 1.4 core, so it must be set here (not via a separate struct).
-                                &(VkPhysicalDeviceShaderObjectFeaturesEXT){
-                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-                                    .shaderObject = VK_TRUE,
-                                },
-                                .dynamicRenderingLocalRead = VK_TRUE,
-                                .pushDescriptor            = VK_TRUE,
-                                .maintenance5              = VK_TRUE,
-                                .maintenance6              = VK_TRUE,
-                                .hostImageCopy             = VK_TRUE,
-                            },
-                            .dynamicRendering = VK_TRUE,
-                            .synchronization2 = VK_TRUE,
-                        },
-                        .bufferDeviceAddress                          = VK_TRUE,
-                        .descriptorIndexing                           = VK_TRUE,
-                        .runtimeDescriptorArray                       = VK_TRUE,
-                        .shaderSampledImageArrayNonUniformIndexing    = VK_TRUE,
-                        .descriptorBindingPartiallyBound              = VK_TRUE,
-                        .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
-                        .descriptorBindingVariableDescriptorCount     = VK_TRUE,
-                        .timelineSemaphore                            = VK_TRUE,
-                    },
-                    .multiview = VK_TRUE,
-                },
-                .features = {
-                    .wideLines        = VK_TRUE,
-                    .fillModeNonSolid = VK_TRUE,
-                },
-            },
+            &features2,
             .queueCreateInfoCount    = queueCount,
             .pQueueCreateInfos       = queues,
             .enabledExtensionCount   = COUNT(deviceExtensions),
@@ -1625,6 +1710,93 @@ static bool vkInitBindless(void)
             .descriptorSetCount = 1,
             .pSetLayouts        = &VKRL.bindlessLayout,
         }, &VKRL.bindlessSet) == VK_SUCCESS;
+}
+
+static bool vkInitDefaultShader(void)
+{
+    VkPushConstantRange pcRange = {
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkRlPushConstants) };
+
+    // Pipeline layout: shader objects have no VkPipeline, but push constants / descriptor binding
+    // still require a compatible VkPipelineLayout.
+    VK_CHECK(vkCreatePipelineLayout(VKRL.device,
+        &(VkPipelineLayoutCreateInfo){
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount         = 1, .pSetLayouts            = &VKRL.bindlessLayout,
+            .pushConstantRangeCount = 1, .pPushConstantRanges    = &pcRange,
+        }, VK_ALLOC, &VKRL.pipelineLayout));
+
+    // Linked VS + FS shader objects created in one call for best performance
+    VkShaderCreateInfoEXT infos[2] = {
+        { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+          .stage                  = VK_SHADER_STAGE_VERTEX_BIT,
+          .nextStage              = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .codeType               = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+          .codeSize               = sizeof(rlvkDefaultVertSpv),
+          .pCode                  = rlvkDefaultVertSpv,
+          .pName                  = "main",
+          .setLayoutCount         = 1, .pSetLayouts         = &VKRL.bindlessLayout,
+          .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
+        { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+          .stage                  = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .codeType               = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+          .codeSize               = sizeof(rlvkDefaultFragSpv),
+          .pCode                  = rlvkDefaultFragSpv,
+          .pName                  = "main",
+          .setLayoutCount         = 1, .pSetLayouts         = &VKRL.bindlessLayout,
+          .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
+    };
+
+    VkShaderEXT shaders[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkResult r = vk.CreateShadersEXT(VKRL.device, 2, infos, VK_ALLOC, shaders);
+    if (r != VK_SUCCESS) { TRACELOG(RL_LOG_ERROR, "VKRL: vkCreateShadersEXT => %d", (int)r); return false; }
+
+    uint32_t slot = vkAllocShaderSlot();
+    if (slot == VKRL_INVALID_SLOT) return false;
+    VKRL.shaderSlots[slot].vert = shaders[0];
+    VKRL.shaderSlots[slot].frag = shaders[1];
+    for (int i = 0; i < RL_MAX_SHADER_LOCATIONS; i++) VKRL.shaderSlots[slot].locs[i] = -1;
+    VKRL.defaultShaderSlot = slot;
+    return true;
+}
+
+// Set every dynamic state a shader-object draw requires (no VkPipeline to bake defaults into)
+static void vkApplyDrawState(VkCommandBuffer cb)
+{
+    // Negative-height viewport flips Y so GL-authored clip space (Y up) presents correctly
+    float w = (float)VKRL.swapchainExtent.width, h = (float)VKRL.swapchainExtent.height;
+    vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ 0.0f, h, w, -h, 0.0f, 1.0f });
+    vk.CmdSetScissorWithCount (cb, 1, &(VkRect2D){ { 0, 0 }, VKRL.swapchainExtent });
+
+    vk.CmdSetRasterizerDiscardEnable(cb, VK_FALSE);
+    vk.CmdSetCullMode          (cb, VK_CULL_MODE_NONE);
+    vk.CmdSetFrontFace         (cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vk.CmdSetDepthTestEnable   (cb, VK_FALSE);
+    vk.CmdSetDepthWriteEnable  (cb, VK_FALSE);
+    vk.CmdSetDepthCompareOp    (cb, VK_COMPARE_OP_LESS_OR_EQUAL);
+    vk.CmdSetDepthBiasEnable   (cb, VK_FALSE);
+    vk.CmdSetStencilTestEnable (cb, VK_FALSE);
+    vk.CmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    vk.CmdSetPolygonModeEXT        (cb, VK_POLYGON_MODE_FILL);
+    vk.CmdSetRasterizationSamplesEXT(cb, VK_SAMPLE_COUNT_1_BIT);
+    vk.CmdSetSampleMaskEXT     (cb, VK_SAMPLE_COUNT_1_BIT, (VkSampleMask[]){ 0xFFFFFFFFu });
+    vk.CmdSetAlphaToCoverageEnableEXT(cb, VK_FALSE);
+
+    // raylib default RL_BLEND_ALPHA
+    vk.CmdSetColorBlendEnableEXT(cb, 0, 1, (VkBool32[]){ VK_TRUE });
+    vk.CmdSetColorBlendEquationEXT(cb, 0, 1, &(VkColorBlendEquationEXT){
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp        = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp        = VK_BLEND_OP_ADD });
+    vk.CmdSetColorWriteMaskEXT(cb, 0, 1, (VkColorComponentFlags[]){
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT });
+
+    // Attributes are pulled via BDA in the vertex shader — no vertex input bindings
+    vk.CmdSetVertexInputEXT(cb, 0, NULL, 0, NULL);
 }
 
 static bool vkInitFrameRing(void)
@@ -1846,21 +2018,20 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
     TRACELOG(RL_LOG_INFO, "VKRL: swapchain created (%ux%u, %u images)", extent.width, extent.height, VKRL.swapchainImageCount);
 }
 
-// Acquire a swapchain image, clear it to the current clear color via dynamic rendering, and present.
-// (Geometry flush is not wired yet; this establishes the frame lifecycle and a visible cleared frame.)
-void rlvkPresent(void)
+// Begin a frame: acquire a swapchain image, open the command buffer, transition the image to
+// COLOR_ATTACHMENT_OPTIMAL, and begin the dynamic-rendering scope with loadOp=CLEAR (the render
+// batch flush records draws into this scope; rlvkPresent closes and presents it).
+static void vkBeginFrame(void)
 {
-    if (!isGpuReady || !VKRL.swapchain) return;
+    if (VKRL.frameActive || !isGpuReady || !VKRL.swapchain) return;
 
     uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-
     vkWaitForFences(VKRL.device, 1, &VKRL.frameFences[fi], VK_TRUE, UINT64_MAX);
 
     uint32_t imageIndex = 0;
     VkResult acq = vk.AcquireNextImageKHR(VKRL.device, VKRL.swapchain, UINT64_MAX,
                        VKRL.acquireSemaphores[fi], VK_NULL_HANDLE, &imageIndex);
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_SUBOPTIMAL_KHR) { /* TODO(vk): recreate swapchain on resize */ }
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;    // TODO(vk): recreate swapchain on resize
     VKRL.currentImageIndex = imageIndex;
 
     vkResetFences(VKRL.device, 1, &VKRL.frameFences[fi]);
@@ -1870,7 +2041,18 @@ void rlvkPresent(void)
     vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
 
-    VkImage img = VKRL.swapchainImages[imageIndex];
+    // Make host writes to the persistent-mapped vertex buffers visible to the vertex shader (BDA reads)
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &(VkMemoryBarrier2){
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+            .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+        },
+    });
 
     // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -1878,12 +2060,13 @@ void rlvkPresent(void)
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
             VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask     = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            // srcStage matches the acquire-semaphore wait stage so the transition happens-after acquire
+            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
             .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .image            = img,
+            .image            = VKRL.swapchainImages[imageIndex],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         },
     });
@@ -1904,6 +2087,22 @@ void rlvkPresent(void)
                 VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } },
         },
     });
+
+    VKRL.frameActive = true;
+}
+
+// Close the render scope, transition to PRESENT_SRC, submit and present. Called from the platform's
+// SwapScreenBuffer. If nothing drew this frame, still present a cleared frame.
+void rlvkPresent(void)
+{
+    if (!isGpuReady || !VKRL.swapchain) return;
+    if (!VKRL.frameActive) vkBeginFrame();
+    if (!VKRL.frameActive) return;                  // acquire failed (e.g. out-of-date)
+
+    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    uint32_t imageIndex = VKRL.currentImageIndex;
+    VkCommandBuffer cb  = VKRL.cmdBufs[fi];
+
     vk.CmdEndRendering(cb);
 
     // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
@@ -1917,7 +2116,7 @@ void rlvkPresent(void)
             .dstStageMask     = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
             .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .newLayout        = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .image            = img,
+            .image            = VKRL.swapchainImages[imageIndex],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         },
     });
@@ -1938,7 +2137,8 @@ void rlvkPresent(void)
         .pSignalSemaphoreInfos    = &(VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = VKRL.renderSemaphores[imageIndex],
-            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
+            // Signal after all work (incl. the ->PRESENT_SRC transition) so the present waits for it
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT },
     }, VKRL.frameFences[fi]);
 
     vk.QueuePresentKHR(VKRL.graphicsQueue, &(VkPresentInfoKHR){
@@ -1950,6 +2150,7 @@ void rlvkPresent(void)
         .pImageIndices      = &imageIndex,
     });
 
+    VKRL.frameActive = false;
     VKRL.frameCounter++;
 }
 
