@@ -291,6 +291,9 @@ enum {
     PFN_FUNC(CmdSetColorBlendEquationEXT)               \
     PFN_FUNC(CmdSetColorWriteMaskEXT)                   \
     PFN_FUNC(CmdSetVertexInputEXT)                      \
+    PFN_FUNC(CmdSetLineRasterizationModeEXT)            \
+    PFN_FUNC(CmdSetLineStippleEnableEXT)                \
+    PFN_FUNC(CmdSetLineWidth)                           \
     /* maintenance5 (1.4 core) */                       \
     PFN_FUNC(CmdBindIndexBuffer2)                       \
     /* push descriptors (1.4 core) */                   \
@@ -1803,6 +1806,7 @@ static bool vkInitLogicalDevice(void)
         .maintenance5              = VK_TRUE,
         .maintenance6              = VK_TRUE,
         .hostImageCopy             = VK_TRUE,
+        .bresenhamLines            = VK_TRUE,   // match GL's 1px line pixel coverage
     };
     VkPhysicalDeviceVulkan13Features vulkan13Features = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -1996,6 +2000,11 @@ static void vkApplyDrawState(VkCommandBuffer cb)
 
     // Attributes are pulled via BDA in the vertex shader — no vertex input bindings
     vk.CmdSetVertexInputEXT(cb, 0, NULL, 0, NULL);
+
+    // Bresenham line rasterization (width 1, no stipple) to match GL's 1px line pixel coverage
+    vk.CmdSetLineWidth(cb, 1.0f);
+    vk.CmdSetLineStippleEnableEXT(cb, VK_FALSE);
+    vk.CmdSetLineRasterizationModeEXT(cb, VK_LINE_RASTERIZATION_MODE_BRESENHAM);
 }
 
 static bool vkInitFrameRing(void)
