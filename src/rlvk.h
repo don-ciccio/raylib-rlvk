@@ -1209,6 +1209,15 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
                 vk.CmdPushConstants(cb, VKRL.pipelineLayout,
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
+                // Bias 1px lines by +0.5px in Y so horizontal lines land on GL's row (the Y-flip
+                // otherwise puts them exactly on a pixel boundary, one row above GL). Applied only
+                // to LINES so triangle/quad fills and text stay pixel-exact.
+                {
+                    float vw = (float)VKRL.swapchainExtent.width, vh = (float)VKRL.swapchainExtent.height;
+                    float vy = (dc->mode == RL_LINES) ? (vh + 0.5f) : vh;
+                    vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ 0.0f, vy, vw, -vh, 0.0f, 1.0f });
+                }
+
                 vk.CmdSetPrimitiveTopology(cb, (dc->mode == RL_LINES) ?
                     VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                 if ((dc->mode == RL_LINES) || (dc->mode == RL_TRIANGLES))
