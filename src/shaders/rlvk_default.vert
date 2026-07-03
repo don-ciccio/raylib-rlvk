@@ -12,5 +12,7 @@ void main() {
     fragTexCoord  = vec2(pc.uvBuf.v[2*i+0], pc.uvBuf.v[2*i+1]);
     fragColor     = unpackUnorm4x8(pc.colBuf.v[i]);
     fragTexIndex  = pc.texIndex;
-    gl_Position   = pc.mvp*vec4(p, 1.0);
+    vec4 clip = pc.mvp*vec4(p, 1.0);
+    clip.z = (clip.z + clip.w)*0.5;   // GL clip-z [-w,w] -> Vulkan [0,w]
+    gl_Position = clip;
 }

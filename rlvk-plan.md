@@ -125,10 +125,19 @@ then build Vulkan lib → build examples.
    `CmdSetColorBlendEquationEXT`), non-point filtering (`rlTextureParameters` → sampler create is
    fixed at NEAREST/CLAMP; need per-texture filter/wrap + mip), NPOT, `rlUpdateTexture`,
    `rlGenTextureMipmaps`.
-3. **3D / models (~56, models+core)** — NO depth buffer/test yet. Need: a depth image attached in
-   `vkCmdBeginRendering`; wire `rlEnableDepthTest`/`rlSetCullFace` to dynamic state; **GL clip-z
-   [-1,1] vs Vulkan [0,1]** — remap in the vertex shader (`clip.z = (clip.z + clip.w)*0.5`) or in
-   the projection; verify winding/culling.
+3. **3D / models (~56, models+core)** — depth buffer + depth test + clip-z remap + cull are now
+   wired (per-frame depth images, `bresenhamLines`, `CmdSetDepthTestEnable` from state, shader
+   `clip.z = (clip.z+clip.w)*0.5`, `frontFace = CW` for the negative viewport). Two bugs fixed:
+   (a) `rlPushMatrix`/`rlPopMatrix` must only redirect to `transform` for `RL_MODELVIEW` (they were
+   doing it unconditionally, so `BeginMode3D`'s projection push sent `rlFrustum` into `transform`
+   and 3D got a 2D-ortho MVP — nothing on screen). Now matches rlgl. 3D frame 0 is near-exact.
+   **REMAINING (blocker for animated/multi-flush frames):** cross-frame vertex-buffer race — with
+   >1 flush per frame the 2 backing buffers are reused across frames without per-buffer fencing
+   (currentBuffer advances per flush, fence is per frame), so frames 10/30 corrupt while frame 0 is
+   fine. FIX: a **per-frame-in-flight bump arena** — at each flush, copy the used (pos|uv|nrm|col|idx,
+   tightly packed for `vertexCounter` verts) into `arena[fi]` at a bump offset and point BDA there;
+   reset the bump in `vkBeginFrame`; the frame fence then correctly gates reuse. This also fixes any
+   multi-flush 2D example.
 4. **Custom shaders (~35)** — `rlLoadShader`/`rlLoadShaderProgram` are stubs. Need runtime
    GLSL→SPIR-V (link `shaderc_shared` from the SDK), reflect uniforms/attribs, create per-shader
    `VkShaderEXT`, and a uniform buffer / push mechanism for `rlSetUniform*`.

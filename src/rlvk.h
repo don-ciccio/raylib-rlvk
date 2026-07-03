@@ -216,6 +216,10 @@ RLAPI void rlvkPresent(void);
 #ifndef VKRL_MAX_SWAPCHAIN_IMAGES
     #define VKRL_MAX_SWAPCHAIN_IMAGES    8
 #endif
+// Per-frame flush arena capacity, as a multiple of one batch buffer (covers many flushes per frame)
+#ifndef VKRL_ARENA_SLOTS
+    #define VKRL_ARENA_SLOTS             8
+#endif
 
 #define VKRL_INVALID_SLOT 0u
 
@@ -461,6 +465,8 @@ typedef struct rlvkData {
 
     // 8B-aligned smaller arrays
     VkRlBatchBackingBuffer  batchBacking[VKRL_FRAME_INDEX_COUNT];
+    VkRlBatchBackingBuffer  arena       [VKRL_FRAME_INDEX_COUNT];   // per-frame bump arena for flush data
+    VkDeviceSize            arenaOffset [VKRL_FRAME_INDEX_COUNT];   // reset each frame in vkBeginFrame
     VkCommandPool           cmdPools    [VKRL_FRAME_INDEX_COUNT];
     VkCommandBuffer         cmdBufs     [VKRL_FRAME_INDEX_COUNT];
 
@@ -487,8 +493,12 @@ typedef struct rlvkData {
     VkSemaphore             renderSemaphores  [VKRL_MAX_SWAPCHAIN_IMAGES]; // signaled by submit, waited by present (per image)
     VkSemaphore             acquireSemaphores [VKRL_FRAME_INDEX_COUNT];    // signaled by acquire (per frame-in-flight)
     VkFence                 frameFences       [VKRL_FRAME_INDEX_COUNT];    // CPU wait before reusing a frame's resources
+    VkImage                 depthImage [VKRL_FRAME_INDEX_COUNT];   // one depth buffer per frame-in-flight
+    VkImageView             depthView  [VKRL_FRAME_INDEX_COUNT];
+    VkDeviceMemory          depthMemory[VKRL_FRAME_INDEX_COUNT];
     VkExtent2D              swapchainExtent;
     VkFormat                swapchainFormat;
+    VkFormat                depthFormat;
     uint32_t                swapchainImageCount;
     uint32_t                currentImageIndex;
 
@@ -575,37 +585,47 @@ void rlPushMatrix(void)
 {
     if (VKRL.State.stackCounter >= RL_MAX_MATRIX_STACK_SIZE)
     {
-        TRACELOG(RL_LOG_ERROR, "VKRL: Matrix stack overflow");
+        TRACELOG(RL_LOG_ERROR, "VKRL: Matrix stack overflow (RL_MAX_MATRIX_STACK_SIZE)");
         return;
     }
-    if (VKRL.State.stackCounter == 0)
+
+    // Only the MODELVIEW stack redirects to the software 'transform' matrix; PROJECTION pushes
+    // must keep operating on the projection matrix (so BeginMode3D's rlFrustum lands there).
+    if (VKRL.State.currentMatrixMode == RL_MODELVIEW)
     {
-        VKRL.State.transform = matrixIdentity();
         VKRL.State.transformRequired = true;
+        VKRL.State.currentMatrix = &VKRL.State.transform;
     }
-    VKRL.State.stack[VKRL.State.stackCounter] = VKRL.State.transform;
+
+    VKRL.State.stack[VKRL.State.stackCounter] = *VKRL.State.currentMatrix;
     VKRL.State.stackCounter++;
 }
 
 void rlPopMatrix(void)
 {
-    if (VKRL.State.stackCounter == 0) return;
-    VKRL.State.stackCounter--;
-    VKRL.State.transform = VKRL.State.stack[VKRL.State.stackCounter];
-    if (VKRL.State.stackCounter == 0) VKRL.State.transformRequired = false;
+    if (VKRL.State.stackCounter > 0)
+    {
+        Matrix mat = VKRL.State.stack[VKRL.State.stackCounter - 1];
+        *VKRL.State.currentMatrix = mat;
+        VKRL.State.stackCounter--;
+    }
+
+    if ((VKRL.State.stackCounter == 0) && (VKRL.State.currentMatrixMode == RL_MODELVIEW))
+    {
+        VKRL.State.currentMatrix = &VKRL.State.modelview;
+        VKRL.State.transformRequired = false;
+    }
 }
 
 void rlLoadIdentity(void)
 {
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixIdentity();
-    else *VKRL.State.currentMatrix = matrixIdentity();
+    *VKRL.State.currentMatrix = matrixIdentity();
 }
 
 void rlTranslatef(float x, float y, float z)
 {
     Matrix t = { 1,0,0,x,  0,1,0,y,  0,0,1,z,  0,0,0,1 };
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixMultiply(t, VKRL.State.transform);
-    else *VKRL.State.currentMatrix = matrixMultiply(t, *VKRL.State.currentMatrix);
+    *VKRL.State.currentMatrix = matrixMultiply(t, *VKRL.State.currentMatrix);
 }
 
 void rlRotatef(float angleDeg, float x, float y, float z)
@@ -621,15 +641,13 @@ void rlRotatef(float angleDeg, float x, float y, float z)
         z*x*t - y*s,  z*y*t + x*s,  c + z*z*t,    0,
         0, 0, 0, 1
     };
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixMultiply(r, VKRL.State.transform);
-    else *VKRL.State.currentMatrix = matrixMultiply(r, *VKRL.State.currentMatrix);
+    *VKRL.State.currentMatrix = matrixMultiply(r, *VKRL.State.currentMatrix);
 }
 
 void rlScalef(float x, float y, float z)
 {
     Matrix s = { x,0,0,0,  0,y,0,0,  0,0,z,0,  0,0,0,1 };
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixMultiply(s, VKRL.State.transform);
-    else *VKRL.State.currentMatrix = matrixMultiply(s, *VKRL.State.currentMatrix);
+    *VKRL.State.currentMatrix = matrixMultiply(s, *VKRL.State.currentMatrix);
 }
 
 void rlMultMatrixf(const float *matf)
@@ -640,8 +658,7 @@ void rlMultMatrixf(const float *matf)
         matf[2], matf[6], matf[10], matf[14],
         matf[3], matf[7], matf[11], matf[15]
     };
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixMultiply(m, VKRL.State.transform);
-    else *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
+    *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
 }
 
 void rlFrustum(double left, double right, double bottom, double top, double znear, double zfar)
@@ -653,8 +670,7 @@ void rlFrustum(double left, double right, double bottom, double top, double znea
         0, 0, -(float)(zfar + znear)/fn, -(float)(2*zfar*znear)/fn,
         0, 0, -1, 0
     };
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixMultiply(m, VKRL.State.transform);
-    else *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
+    *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
 }
 
 void rlOrtho(double left, double right, double bottom, double top, double znear, double zfar)
@@ -666,8 +682,7 @@ void rlOrtho(double left, double right, double bottom, double top, double znear,
         0, 0, -2.0f/fn, -(float)(zfar + znear)/fn,
         0, 0, 0, 1
     };
-    if (VKRL.State.transformRequired) VKRL.State.transform = matrixMultiply(m, VKRL.State.transform);
-    else *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
+    *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
 }
 
 void rlViewport(int x, int y, int width, int height)
@@ -1020,6 +1035,18 @@ rlRenderBatch rlLoadRenderBatch(int numBuffers, int bufferElements)
     batch.drawCounter  = 1;
     batch.currentDepth = -1.0f;
 
+    // Per-frame bump arenas: each flush copies its used vertices here (fence-gated by the frame),
+    // decoupling GPU reads from the batch's host-write buffer (which every flush overwrites).
+    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    {
+        if (!vkCreateBatchBacking(bufferElements*VKRL_ARENA_SLOTS, &VKRL.arena[i]))
+        {
+            TRACELOG(RL_LOG_ERROR, "VKRL: failed to create flush arena #%d", i);
+            return batch;
+        }
+        VKRL.arenaOffset[i] = 0;
+    }
+
     VKRL.State.vertexCounter = 0;
     return batch;
 }
@@ -1058,13 +1085,38 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
         VkCommandBuffer cb = VKRL.cmdBufs[fi];
 
-        // This batch's vertex data lives in the backing buffer for the current buffer index
-        VkRlBatchBackingBuffer *bk = &VKRL.batchBacking[batch->currentBuffer % VKRL_FRAME_INDEX_COUNT];
-        int elems = batch->vertexBuffer[batch->currentBuffer].elementCount;
-        VkDeviceSize posBytes = (VkDeviceSize)elems*3*4*sizeof(float);
-        VkDeviceSize uvBytes  = (VkDeviceSize)elems*2*4*sizeof(float);
-        VkDeviceSize nrmBytes = (VkDeviceSize)elems*3*4*sizeof(float);
-        VkDeviceSize colBytes = (VkDeviceSize)elems*4*4*sizeof(unsigned char);
+        // Copy just this flush's used vertices into the per-frame bump arena (tightly packed
+        // pos | uv | colors | indices) and address them via BDA there. Normals are not read by the
+        // default shader, so they are not copied. This is what lets multiple flushes coexist in a
+        // frame and decouples the GPU reads (fence-gated arena) from the host-write backing buffer.
+        rlVertexBuffer *srcvb = &batch->vertexBuffer[batch->currentBuffer];
+        VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
+        uint32_t vcount = (uint32_t)VKRL.State.vertexCounter;   // vertices written this flush
+        uint32_t icount = (vcount/4)*6;                         // quad indices (only RL_QUADS uses them)
+
+        VkDeviceSize posBytes = (VkDeviceSize)vcount*3*sizeof(float);
+        VkDeviceSize uvBytes  = (VkDeviceSize)vcount*2*sizeof(float);
+        VkDeviceSize colBytes = (VkDeviceSize)vcount*4*sizeof(unsigned char);
+        VkDeviceSize idxBytes = (VkDeviceSize)icount*sizeof(unsigned int);
+
+        VkDeviceSize posOff = (VKRL.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;   // 16-byte align
+        VkDeviceSize uvOff  = posOff + posBytes;
+        VkDeviceSize colOff = uvOff + uvBytes;
+        VkDeviceSize idxOff = colOff + colBytes;
+        if (idxOff + idxBytes > ar->sizeBytes)
+        {
+            TRACELOG(RL_LOG_WARNING, "VKRL: flush arena overflow (need %llu, have %u) — raise VKRL_ARENA_SLOTS",
+                (unsigned long long)(idxOff + idxBytes), ar->sizeBytes);
+            batch->currentDepth = -1.0f; VKRL.State.vertexCounter = 0; batch->drawCounter = 1;
+            return;
+        }
+        VKRL.arenaOffset[fi] = idxOff + idxBytes;
+
+        char *dst = (char *)ar->mapped;
+        memcpy(dst + posOff, srcvb->vertices,  (size_t)posBytes);
+        memcpy(dst + uvOff,  srcvb->texcoords, (size_t)uvBytes);
+        memcpy(dst + colOff, srcvb->colors,    (size_t)colBytes);
+        if (idxBytes) memcpy(dst + idxOff, srcvb->indices, (size_t)idxBytes);
 
         VkRlPushConstants pc = { 0 };
         Matrix matMVP = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
@@ -1074,9 +1126,9 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         pc.mvp[4]  = matMVP.m4;  pc.mvp[5]  = matMVP.m5;  pc.mvp[6]  = matMVP.m6;  pc.mvp[7]  = matMVP.m7;
         pc.mvp[8]  = matMVP.m8;  pc.mvp[9]  = matMVP.m9;  pc.mvp[10] = matMVP.m10; pc.mvp[11] = matMVP.m11;
         pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
-        pc.posAddr   = bk->baseAddr;
-        pc.uvAddr    = bk->baseAddr + posBytes;
-        pc.colorAddr = bk->baseAddr + posBytes + uvBytes + nrmBytes;   // layout: pos | uv | normals | colors
+        pc.posAddr   = ar->baseAddr + posOff;
+        pc.uvAddr    = ar->baseAddr + uvOff;
+        pc.colorAddr = ar->baseAddr + colOff;
         pc.texIndex  = 0;
 
         vkApplyDrawState(cb);
@@ -1087,8 +1139,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             (VkShaderEXT[]){ sh->vert, sh->frag });
         vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout,
             0, 1, &VKRL.bindlessSet, 0, NULL);
-        VkDeviceSize idxOffset = posBytes + uvBytes + nrmBytes + colBytes;
-        vk.CmdBindIndexBuffer2(cb, bk->buffer, idxOffset, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
+        vk.CmdBindIndexBuffer2(cb, ar->buffer, idxOff, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
 
         // Same per-draw structure as the GL backend: LINES/TRIANGLES non-indexed, QUADS indexed.
         // texIndex (the draw's texture's bindless slot) is pushed per draw call.
@@ -1972,10 +2023,13 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     vk.CmdSetScissorWithCount (cb, 1, &(VkRect2D){ { 0, 0 }, VKRL.swapchainExtent });
 
     vk.CmdSetRasterizerDiscardEnable(cb, VK_FALSE);
-    vk.CmdSetCullMode          (cb, VK_CULL_MODE_NONE);
-    vk.CmdSetFrontFace         (cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
-    vk.CmdSetDepthTestEnable   (cb, VK_FALSE);
-    vk.CmdSetDepthWriteEnable  (cb, VK_FALSE);
+    VkCullModeFlags cullMode = VK_CULL_MODE_NONE;
+    if (VKRL.State.cullEnabled) cullMode = (VKRL.State.cullMode == RL_CULL_FACE_FRONT) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
+    vk.CmdSetCullMode          (cb, cullMode);
+    // Negative-height viewport flips Y (reversing winding), so CW keeps GL's CCW-front as front-facing
+    vk.CmdSetFrontFace         (cb, VK_FRONT_FACE_CLOCKWISE);
+    vk.CmdSetDepthTestEnable   (cb, VKRL.State.depthTest  ? VK_TRUE : VK_FALSE);
+    vk.CmdSetDepthWriteEnable  (cb, VKRL.State.depthWrite ? VK_TRUE : VK_FALSE);
     vk.CmdSetDepthCompareOp    (cb, VK_COMPARE_OP_LESS_OR_EQUAL);
     vk.CmdSetDepthBiasEnable   (cb, VK_FALSE);
     vk.CmdSetStencilTestEnable (cb, VK_FALSE);
@@ -2223,6 +2277,42 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
             VK_ALLOC, &VKRL.frameFences[i]));
     }
 
+    // One depth buffer per frame-in-flight (sized to the swapchain, cleared each frame)
+    VKRL.depthFormat = VK_FORMAT_D32_SFLOAT;
+    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    {
+        VK_CHECK(vkCreateImage(VKRL.device,
+            &(VkImageCreateInfo){
+                VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType     = VK_IMAGE_TYPE_2D,
+                .format        = VKRL.depthFormat,
+                .extent        = { extent.width, extent.height, 1 },
+                .mipLevels     = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling        = VK_IMAGE_TILING_OPTIMAL,
+                .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            }, VK_ALLOC, &VKRL.depthImage[i]));
+
+        VkMemoryRequirements dreq;
+        vkGetImageMemoryRequirements(VKRL.device, VKRL.depthImage[i], &dreq);
+        VK_CHECK(vkAllocateMemory(VKRL.device,
+            &(VkMemoryAllocateInfo){
+                VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize  = dreq.size,
+                .memoryTypeIndex = vkFindMemoryType(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            }, VK_ALLOC, &VKRL.depthMemory[i]));
+        VK_CHECK(vkBindImageMemory(VKRL.device, VKRL.depthImage[i], VKRL.depthMemory[i], 0));
+
+        VK_CHECK(vkCreateImageView(VKRL.device,
+            &(VkImageViewCreateInfo){
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .image            = VKRL.depthImage[i],
+                .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+                .format           = VKRL.depthFormat,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            }, VK_ALLOC, &VKRL.depthView[i]));
+    }
+
     TRACELOG(RL_LOG_INFO, "VKRL: swapchain created (%ux%u, %u images)", extent.width, extent.height, VKRL.swapchainImageCount);
 }
 
@@ -2249,6 +2339,8 @@ static void vkBeginFrame(void)
     vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
 
+    VKRL.arenaOffset[fi] = 0;   // reset this frame's bump arena (the frame fence gates reuse)
+
     // Make host writes to the persistent-mapped vertex buffers visible to the vertex shader (BDA reads)
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
         VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -2262,20 +2354,30 @@ static void vkBeginFrame(void)
         },
     });
 
-    // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL
+    // Transition color -> COLOR_ATTACHMENT_OPTIMAL and depth -> DEPTH_ATTACHMENT_OPTIMAL (cleared each frame)
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
         VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
-            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            // srcStage matches the acquire-semaphore wait stage so the transition happens-after acquire
-            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
-            .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .image            = VKRL.swapchainImages[imageIndex],
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        .imageMemoryBarrierCount = 2,
+        .pImageMemoryBarriers = (VkImageMemoryBarrier2[]){
+            {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                // srcStage matches the acquire-semaphore wait stage so the transition happens-after acquire
+                .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .image            = VKRL.swapchainImages[imageIndex],
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .image            = VKRL.depthImage[fi],
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
         },
     });
 
@@ -2293,6 +2395,14 @@ static void vkBeginFrame(void)
             .clearValue  = { .color = { .float32 = {
                 VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
                 VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } },
+        },
+        .pDepthAttachment     = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.depthView[fi],
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue  = { .depthStencil = { 1.0f, 0 } },
         },
     });
 
