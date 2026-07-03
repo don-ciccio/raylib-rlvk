@@ -8,23 +8,28 @@ process, bug log, and the diagnosed remaining work. This file is the short track
 
 ## Current status (2026-07-02)
 
-Branch `vulkan-backend`. The backend **builds, initializes, and renders 2D pixel-perfectly**:
-clear → geometry → textures → text all match the GL baseline. `core_basic_window` is byte-identical.
+Branch `vulkan-backend`. The backend **builds, initializes, and renders 2D + 3D**: clear → geometry
+→ textures → text → depth/3D all match the GL baseline. `core_basic_window` is byte-identical; 3D
+scenes render correctly and are stable across frames.
 
-Image-equivalence: **185 / 646 frames pass** (frames 0/10/30 per example).
+Image-equivalence: **253 / 646 frames pass** (frames 0/10/30 per example), up from 9 pre-textures.
 
 Done (committed, `[rlvk]`): device init (7eec5357) → cleared frame (5d90d249) → 2D geometry
-(5adcc5cd) → textures+text+readback (f7decf1a) → Bresenham lines (partial, in progress).
+(5adcc5cd) → textures+text+readback (f7decf1a) → Bresenham lines + docs (07267da9) → 3D depth +
+clip-z + matrix-stack fix + per-frame bump arena (854976c5).
 
 ## Remaining buckets (see rlvk-plan.md for the fix per bucket)
 
-- [ ] 2D lines — horizontal 1px lines still off by one row (Bresenham fixed curves/diagonals)
-- [ ] Textures — blend modes, non-point filtering, NPOT, updates, mipmaps
-- [ ] 3D / models — depth buffer + depth test + GL/VK clip-z remap + culling
-- [ ] Custom shaders — runtime GLSL→SPIR-V (shaderc), uniform reflection, `rlSetUniform*`
-- [ ] Framebuffers / render textures
-- [ ] Compute / SSBO / instancing
-- [ ] 87 "missing" examples crash/hang on the above stubs
+- [ ] **Custom shaders (~35, biggest)** — `rlLoadShader` stub; needs runtime GLSL→SPIR-V (shaderc),
+      uniform reflection, `rlSetUniform*`. Several of the ~29 crashed examples die here too.
+- [ ] **Mesh rendering / loaded models** — `rlLoadVertexArray`/`rlDrawVertexArray*` stubbed; 3D
+      models loaded from files (not immediate-mode DrawCube/etc.) don't draw or crash.
+- [ ] Textures (~18) — blend modes, non-point filtering, NPOT, updates, mipmaps
+- [ ] 2D lines (~15 shapes + grids) — Bresenham fixed curves/diagonals; **horizontal 1px lines
+      still off by one row** (the main residual for shapes/grid near-passes)
+- [ ] Framebuffers / render textures (crashers)
+- [ ] Compute / SSBO / instancing (crashers)
+- [x] 3D depth/perspective/cull — done (854976c5)
 
 ## Build & test (quick)
 
