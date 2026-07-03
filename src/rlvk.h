@@ -260,6 +260,7 @@ enum {
     /* host_image_copy */                               \
     PFN_FUNC(CopyMemoryToImageEXT)                      \
     PFN_FUNC(CopyImageToMemoryEXT)                      \
+    PFN_FUNC(TransitionImageLayoutEXT)                  \
     /* dynamic rendering / sync2 (1.3 core, loaded for hot path) */ \
     PFN_FUNC(CmdBeginRendering)                         \
     PFN_FUNC(CmdEndRendering)                           \
@@ -305,6 +306,7 @@ enum {
     PFN_FUNC(CmdDrawIndexed)                            \
     PFN_FUNC(CmdDispatch)                               \
     PFN_FUNC(CmdBlitImage)                              \
+    PFN_FUNC(CmdCopyImageToBuffer)                      \
     PFN_FUNC(UpdateDescriptorSets)                      \
     PFN_FUNC(WaitSemaphores)                            \
     PFN_FUNC(SignalSemaphore)                           \
@@ -452,6 +454,7 @@ typedef struct rlvkData {
     } State;
 
     bool                    frameActive;        // a swapchain image is acquired and the render scope is open
+    bool                    frameConsumed;      // rlReadScreenPixels already ended+presented this frame
 
     // 8B-aligned smaller arrays
     VkRlBatchBackingBuffer  batchBacking[VKRL_FRAME_INDEX_COUNT];
@@ -914,8 +917,9 @@ void rlglInit(int width, int height)
     // Default shader (linked VkShaderEXT VS+FS) + pipeline layout for push constants / descriptors
     if (!vkInitDefaultShader()) { TRACELOG(RL_LOG_FATAL, "VKRL: default shader creation failed"); isGpuReady = false; return; }
 
-    // Default texture placeholder slot (sampling not yet wired into the default shader)
-    VKRL.defaultTextureSlot = vkAllocTextureSlot();
+    // Default 1x1 white texture: untextured draws (shapes) sample it, so white*vertexColor = vertexColor
+    unsigned char whitePixel[4] = { 255, 255, 255, 255 };
+    VKRL.defaultTextureSlot = rlLoadTexture(whitePixel, 1, 1, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
 
     VKRL.defaultShaderLocs       = VKRL.shaderSlots[VKRL.defaultShaderSlot].locs;
     VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot;
@@ -1080,18 +1084,20 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             (VkShaderEXT[]){ sh->vert, sh->frag });
         vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout,
             0, 1, &VKRL.bindlessSet, 0, NULL);
-        vk.CmdPushConstants(cb, VKRL.pipelineLayout,
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-
         VkDeviceSize idxOffset = posBytes + uvBytes + nrmBytes + colBytes;
         vk.CmdBindIndexBuffer2(cb, bk->buffer, idxOffset, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
 
-        // Same per-draw structure as the GL backend: LINES/TRIANGLES are non-indexed, QUADS indexed
+        // Same per-draw structure as the GL backend: LINES/TRIANGLES non-indexed, QUADS indexed.
+        // texIndex (the draw's texture's bindless slot) is pushed per draw call.
         for (int i = 0, vertexOffset = 0; i < batch->drawCounter; i++)
         {
             rlDrawCall *dc = &batch->draws[i];
             if (dc->vertexCount > 0)
             {
+                pc.texIndex = VKRL.textureSlots[dc->textureId].bindlessIndex;
+                vk.CmdPushConstants(cb, VKRL.pipelineLayout,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+
                 vk.CmdSetPrimitiveTopology(cb, (dc->mode == RL_LINES) ?
                     VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                 if ((dc->mode == RL_LINES) || (dc->mode == RL_TRIANGLES))
@@ -1214,14 +1220,107 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     t->height   = height;
     t->mipCount = (mipmapCount > 0) ? mipmapCount : 1;
     t->rlFormat = format;
-    t->format   = vkFormatFromRlFormat(format);
+    VkFormat vkfmt = vkFormatFromRlFormat(format);
+    t->format   = vkfmt;
 
-    // TODO(vk): vkCreateImage(2D) + vkAllocateMemory + vkBindImageMemory.
-    //           vkCopyMemoryToImageEXT (host_image_copy) — no staging buffer.
-    //           vkCreateImageView + vkCreateSampler.
-    //           vkUpdateDescriptorSets to write the bindless slot at t->bindlessIndex.
-    //           Mipmaps via vkCmdBlitImage chain if data only contains base level.
-    (void)data;
+    // Component swizzle so 1/2-channel formats sample like the GL backend: (L,L,L,1) / (L,L,L,A)
+    VkComponentMapping swizzle = { 0 };   // all IDENTITY
+    if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE)
+        swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE };
+    else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA)
+        swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G };
+
+    // Device-local image, sampled + host-transfer (VK_EXT_host_image_copy: no staging buffer)
+    VK_CHECK(vkCreateImage(VKRL.device,
+        &(VkImageCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType     = VK_IMAGE_TYPE_2D,
+            .format        = vkfmt,
+            .extent        = { (uint32_t)width, (uint32_t)height, 1 },
+            .mipLevels     = 1,
+            .arrayLayers   = 1,
+            .samples       = VK_SAMPLE_COUNT_1_BIT,
+            .tiling        = VK_IMAGE_TILING_OPTIMAL,
+            .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        }, VK_ALLOC, &t->image));
+
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
+    VK_CHECK(vkAllocateMemory(VKRL.device,
+        &(VkMemoryAllocateInfo){
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize  = req.size,
+            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, VK_ALLOC, &t->memory));
+    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
+
+    // Host-side layout transition, then host->image copy (no command buffer, no staging)
+    vk.TransitionImageLayoutEXT(VKRL.device, 1,
+        &(VkHostImageLayoutTransitionInfoEXT){
+            VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+            .image            = t->image,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        });
+
+    if (data != NULL)
+    {
+        vk.CopyMemoryToImageEXT(VKRL.device,
+            &(VkCopyMemoryToImageInfoEXT){
+                VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                .dstImage       = t->image,
+                .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .regionCount    = 1,
+                .pRegions       = &(VkMemoryToImageCopyEXT){
+                    VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                    .pHostPointer     = data,
+                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                    .imageExtent      = { (uint32_t)width, (uint32_t)height, 1 },
+                },
+            });
+    }
+    t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VK_CHECK(vkCreateImageView(VKRL.device,
+        &(VkImageViewCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image            = t->image,
+            .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+            .format           = vkfmt,
+            .components       = swizzle,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        }, VK_ALLOC, &t->view));
+
+    // Default filter is point/clamp (matches the GL backend's default texture parameters)
+    VK_CHECK(vkCreateSampler(VKRL.device,
+        &(VkSamplerCreateInfo){
+            VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = VK_FILTER_NEAREST,
+            .minFilter    = VK_FILTER_NEAREST,
+            .mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .maxLod       = 1.0f,
+        }, VK_ALLOC, &t->sampler));
+
+    // Register into the bindless texture array at this texture's slot index
+    vk.UpdateDescriptorSets(VKRL.device, 1,
+        &(VkWriteDescriptorSet){
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet          = VKRL.bindlessSet,
+            .dstBinding      = VKRL_BINDLESS_BINDING_TEXTURES,
+            .dstArrayElement = t->bindlessIndex,
+            .descriptorCount = 1,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &(VkDescriptorImageInfo){
+                .sampler     = t->sampler,
+                .imageView   = t->view,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+        }, 0, NULL);
 
     return slot;
 }
@@ -1306,7 +1405,107 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int f, int *mipmaps)
 { (void)id;(void)w;(void)h;(void)f; if (mipmaps) *mipmaps = 1; }
 
 void *rlReadTexturePixels(unsigned int id, int w, int h, int f) { (void)id;(void)w;(void)h;(void)f; return NULL; }
-unsigned char *rlReadScreenPixels(int w, int h)                  { (void)w;(void)h; return NULL; }
+
+// Read the current color image back to CPU (used by TakeScreenshot / the deterministic capture hook).
+// Called mid-frame (after the batch flush, before SwapScreenBuffer): ends the render scope, copies the
+// swapchain image to a host buffer, presents, waits, and returns RGBA pixels. Marks the frame consumed
+// so rlvkPresent (via SwapScreenBuffer) does not submit it again.
+unsigned char *rlReadScreenPixels(int width, int height)
+{
+    (void)width; (void)height;
+    if (!isGpuReady || !VKRL.swapchain || !VKRL.frameActive) return NULL;
+
+    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb  = VKRL.cmdBufs[fi];
+    uint32_t imageIndex = VKRL.currentImageIndex;
+    VkImage img         = VKRL.swapchainImages[imageIndex];
+    uint32_t w = VKRL.swapchainExtent.width, h = VKRL.swapchainExtent.height;
+    VkDeviceSize sizeBytes = (VkDeviceSize)w*h*4;
+
+    // Transient host-visible readback buffer
+    VkBuffer rbBuf = VK_NULL_HANDLE; VkDeviceMemory rbMem = VK_NULL_HANDLE; void *rbMapped = NULL;
+    VK_CHECK(vkCreateBuffer(VKRL.device, &(VkBufferCreateInfo){
+        VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = sizeBytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
+        VK_ALLOC, &rbBuf));
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(VKRL.device, rbBuf, &req);
+    VK_CHECK(vkAllocateMemory(VKRL.device, &(VkMemoryAllocateInfo){
+        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+        .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) },
+        VK_ALLOC, &rbMem));
+    vkBindBufferMemory(VKRL.device, rbBuf, rbMem, 0);
+    vkMapMemory(VKRL.device, rbMem, 0, sizeBytes, 0, &rbMapped);
+
+    vk.CmdEndRendering(cb);
+
+    // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } } });
+
+    vk.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &(VkBufferImageCopy){
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } });
+
+    // copy write -> host read ; image TRANSFER_SRC -> PRESENT_SRC
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1, .pMemoryBarriers = &(VkMemoryBarrier2){
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT },
+        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } } });
+
+    vk.EndCommandBuffer(cb);
+
+    vk.QueueSubmit2(VKRL.graphicsQueue, 1, &(VkSubmitInfo2){
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount   = 1, .pWaitSemaphoreInfos = &(VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = VKRL.acquireSemaphores[fi],
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
+        .commandBufferInfoCount   = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb },
+        .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &(VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = VKRL.renderSemaphores[imageIndex],
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } },
+        VKRL.frameFences[fi]);
+
+    vk.QueuePresentKHR(VKRL.graphicsQueue, &(VkPresentInfoKHR){
+        VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &VKRL.renderSemaphores[imageIndex],
+        .swapchainCount = 1, .pSwapchains = &VKRL.swapchain, .pImageIndices = &imageIndex });
+
+    vkWaitForFences(VKRL.device, 1, &VKRL.frameFences[fi], VK_TRUE, UINT64_MAX);
+
+    // Return RGBA (raylib PIXELFORMAT_UNCOMPRESSED_R8G8B8A8). Swap R/B if the swapchain is BGRA.
+    unsigned char *out = (unsigned char *)RL_MALLOC((size_t)w*h*4);
+    const unsigned char *src = (const unsigned char *)rbMapped;
+    bool bgra = (VKRL.swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM) || (VKRL.swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB);
+    for (size_t i = 0; i < (size_t)w*h; i++)
+    {
+        out[i*4 + 0] = bgra ? src[i*4 + 2] : src[i*4 + 0];
+        out[i*4 + 1] = src[i*4 + 1];
+        out[i*4 + 2] = bgra ? src[i*4 + 0] : src[i*4 + 2];
+        out[i*4 + 3] = src[i*4 + 3];
+    }
+
+    vkUnmapMemory(VKRL.device, rbMem);
+    vkDestroyBuffer(VKRL.device, rbBuf, VK_ALLOC);
+    vkFreeMemory(VKRL.device, rbMem, VK_ALLOC);
+
+    VKRL.frameActive   = false;
+    VKRL.frameConsumed = true;
+    return out;
+}
 
 //==================================================================================
 // Module Functions Definition - Framebuffers
@@ -2096,6 +2295,7 @@ static void vkBeginFrame(void)
 void rlvkPresent(void)
 {
     if (!isGpuReady || !VKRL.swapchain) return;
+    if (VKRL.frameConsumed) { VKRL.frameConsumed = false; VKRL.frameCounter++; return; }  // rlReadScreenPixels already presented
     if (!VKRL.frameActive) vkBeginFrame();
     if (!VKRL.frameActive) return;                  // acquire failed (e.g. out-of-date)
 

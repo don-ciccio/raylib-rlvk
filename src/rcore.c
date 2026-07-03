@@ -693,6 +693,12 @@ void InitWindow(int width, int height, const char *title)
     // NOTE: Current fbo size stored as globals in rlgl for convenience
     rlglInit(CORE.Window.render.width, CORE.Window.render.height);
 
+#if defined(GRAPHICS_API_VULKAN_14)
+    // Vulkan: create the window surface + swapchain now that the instance exists (rlglInit created it),
+    // so the swapchain is ready before the first frame is rendered/captured
+    InitVulkanSurface();
+#endif
+
     // Setup default viewport
     SetupViewport(CORE.Window.render.width, CORE.Window.render.height);
 

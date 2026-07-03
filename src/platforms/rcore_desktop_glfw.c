@@ -1162,23 +1162,21 @@ void DisableCursor(void)
     CORE.Input.Mouse.cursorLocked = true;
 }
 
+#if defined(GRAPHICS_API_VULKAN_14)
+// Create the Vulkan window surface + swapchain. Called from InitWindow right after rlglInit (which
+// creates the instance), so the swapchain exists before the first frame is rendered/captured.
+void InitVulkanSurface(void)
+{
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (glfwCreateWindowSurface(rlvkGetInstance(), platform.handle, NULL, &surface) == VK_SUCCESS) rlvkAttachSurface(surface);
+    else TRACELOG(LOG_WARNING, "VKRL: glfwCreateWindowSurface failed");
+}
+#endif
+
 // Swap back buffer with front buffer (screen drawing)
 void SwapScreenBuffer(void)
 {
 #if defined(GRAPHICS_API_VULKAN_14)
-    // The Vulkan instance is created in rlglInit (after this window exists), so the surface and
-    // swapchain are created lazily on the first present, when both instance and window are ready.
-    static bool surfaceReady = false;
-    if (!surfaceReady)
-    {
-        VkSurfaceKHR surface = VK_NULL_HANDLE;
-        if (glfwCreateWindowSurface(rlvkGetInstance(), platform.handle, NULL, &surface) == VK_SUCCESS)
-        {
-            rlvkAttachSurface(surface);
-            surfaceReady = true;
-        }
-        else TRACELOG(LOG_WARNING, "VKRL: glfwCreateWindowSurface failed");
-    }
     rlvkPresent();
 #else
     glfwSwapBuffers(platform.handle);
