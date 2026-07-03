@@ -12,24 +12,26 @@ Branch `vulkan-backend`. The backend **builds, initializes, and renders 2D + 3D*
 → textures → text → depth/3D all match the GL baseline. `core_basic_window` is byte-identical; 3D
 scenes render correctly and are stable across frames.
 
-Image-equivalence: **253 / 646 frames pass** (frames 0/10/30 per example), up from 9 pre-textures.
+Image-equivalence: **~298+ / 646 frames pass** (frames 0/10/30 per example), up from 9 pre-textures.
 
 Done (committed, `[rlvk]`): device init (7eec5357) → cleared frame (5d90d249) → 2D geometry
 (5adcc5cd) → textures+text+readback (f7decf1a) → Bresenham lines + docs (07267da9) → 3D depth +
-clip-z + matrix-stack fix + per-frame bump arena (854976c5).
+clip-z + matrix-stack fix + per-frame bump arena (854976c5) → RGB→RGBA texture expansion / crash
+fix (b7898b90) → **mesh rendering / loaded models** (08e0da4f) → horizontal-line +0.5px bias
+(9b75765e). Crashed examples: 29 → 4.
 
 ## Remaining buckets (see rlvk-plan.md for the fix per bucket)
 
 - [ ] **Custom shaders (~35, biggest)** — `rlLoadShader` stub; needs runtime GLSL→SPIR-V (shaderc),
-      uniform reflection, `rlSetUniform*`. Several of the ~29 crashed examples die here too.
-- [ ] **Mesh rendering / loaded models** — `rlLoadVertexArray`/`rlDrawVertexArray*` stubbed; 3D
-      models loaded from files (not immediate-mode DrawCube/etc.) don't draw or crash.
-- [ ] Textures (~18) — blend modes, non-point filtering, NPOT, updates, mipmaps
-- [ ] 2D lines (~15 shapes + grids) — Bresenham fixed curves/diagonals; **horizontal 1px lines
-      still off by one row** (the main residual for shapes/grid near-passes)
-- [ ] Framebuffers / render textures (crashers)
-- [ ] Compute / SSBO / instancing (crashers)
+      uniform reflection. Some remaining crashers die here (shaders_basic_pbr, deferred, etc.).
+- [ ] Textures (~18) — blend modes, non-point filtering, NPOT, `rlReadTexturePixels` (to_image), mipmaps
+- [ ] Curved-outline residual — circle/ring outlines tessellate to Bresenham segments that differ
+      from GL by ~1px on the curve (shapes_basic_shapes ~837px). Horizontal lines already fixed.
+- [ ] Framebuffers / render textures (a few crashers) — `rlLoadFramebuffer` stub
+- [ ] Compute / SSBO / instancing
+- [x] Mesh rendering (loaded models) — done (08e0da4f)
 - [x] 3D depth/perspective/cull — done (854976c5)
+- [x] RGB texture crash — done (b7898b90)
 
 ## Build & test (quick)
 
