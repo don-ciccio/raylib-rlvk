@@ -12,21 +12,24 @@ Branch `vulkan-backend`. The backend **builds, initializes, and renders 2D + 3D*
 → textures → text → depth/3D all match the GL baseline. `core_basic_window` is byte-identical; 3D
 scenes render correctly and are stable across frames.
 
-Image-equivalence: **~298+ / 646 frames pass** (frames 0/10/30 per example), up from 9 pre-textures.
+Image-equivalence: **298 / 646 frames pass** (frames 0/10/30 per example), up from 9 pre-textures.
 
 Done (committed, `[rlvk]`): device init (7eec5357) → cleared frame (5d90d249) → 2D geometry
 (5adcc5cd) → textures+text+readback (f7decf1a) → Bresenham lines + docs (07267da9) → 3D depth +
 clip-z + matrix-stack fix + per-frame bump arena (854976c5) → RGB→RGBA texture expansion / crash
-fix (b7898b90) → **mesh rendering / loaded models** (08e0da4f) → horizontal-line +0.5px bias
-(9b75765e). Crashed examples: 29 → 4.
+fix (b7898b90) → **mesh rendering / loaded models** (08e0da4f). Crashed examples: 29 → 4.
 
 ## Remaining buckets (see rlvk-plan.md for the fix per bucket)
 
-- [ ] **Custom shaders (~35, biggest)** — `rlLoadShader` stub; needs runtime GLSL→SPIR-V (shaderc),
-      uniform reflection. Some remaining crashers die here (shaders_basic_pbr, deferred, etc.).
-- [ ] Textures (~18) — blend modes, non-point filtering, NPOT, `rlReadTexturePixels` (to_image), mipmaps
-- [ ] Curved-outline residual — circle/ring outlines tessellate to Bresenham segments that differ
-      from GL by ~1px on the curve (shapes_basic_shapes ~837px). Horizontal lines already fixed.
+- [ ] **Custom shaders (~34, biggest)** — `rlLoadShader` stub; needs runtime GLSL→SPIR-V (shaderc)
+      AND GL-dialect→Vulkan translation (vertex `in` attribs vs the BDA-pull design; `uniform`s →
+      push/UBO; sampler bindings). Large. Some remaining crashers die here (basic_pbr, deferred).
+- [ ] Textures (~10) — blend modes, non-point filtering, NPOT, `rlReadTexturePixels` (to_image), mipmaps
+- [ ] Line-rasterization residual (~20 shapes + models grids) — Bresenham matches most diagonals,
+      but curved outlines (circle rings → line segments) differ ~1px, and horizontal 1px lines land
+      one row above GL. NOTE: a global/per-line +0.5px Y viewport bias fixes horizontal lines but
+      REGRESSES the matching diagonal/grid lines (net −30), so it was reverted (99b71959). Needs a
+      smarter approach (or a small pixel-count tolerance in the diff tool).
 - [ ] Framebuffers / render textures (a few crashers) — `rlLoadFramebuffer` stub
 - [ ] Compute / SSBO / instancing
 - [x] Mesh rendering (loaded models) — done (08e0da4f)
