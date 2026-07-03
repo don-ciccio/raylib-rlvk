@@ -1284,6 +1284,40 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA)
         swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G };
 
+    // Vulkan optimal-tiling sampled images don't support 3-channel (RGB) formats — expand to
+    // 4-channel with opaque alpha. (PNGs without alpha load as R8G8B8, so this is very common.)
+    const void *uploadData = data;
+    void *converted = NULL;
+    size_t pixels = (size_t)width*height;
+    if (data != NULL)
+    {
+        if (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8)
+        {
+            vkfmt = VK_FORMAT_R8G8B8A8_UNORM;
+            const unsigned char *s = (const unsigned char *)data;
+            unsigned char *d = (unsigned char *)RL_MALLOC(pixels*4);
+            for (size_t i = 0; i < pixels; i++) { d[i*4+0]=s[i*3+0]; d[i*4+1]=s[i*3+1]; d[i*4+2]=s[i*3+2]; d[i*4+3]=255; }
+            converted = d; uploadData = d;
+        }
+        else if (format == RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16)
+        {
+            vkfmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+            const unsigned short *s = (const unsigned short *)data;
+            unsigned short *d = (unsigned short *)RL_MALLOC(pixels*4*sizeof(unsigned short));
+            for (size_t i = 0; i < pixels; i++) { d[i*4+0]=s[i*3+0]; d[i*4+1]=s[i*3+1]; d[i*4+2]=s[i*3+2]; d[i*4+3]=0x3C00; } // half 1.0
+            converted = d; uploadData = d;
+        }
+        else if (format == RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32)
+        {
+            vkfmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+            const float *s = (const float *)data;
+            float *d = (float *)RL_MALLOC(pixels*4*sizeof(float));
+            for (size_t i = 0; i < pixels; i++) { d[i*4+0]=s[i*3+0]; d[i*4+1]=s[i*3+1]; d[i*4+2]=s[i*3+2]; d[i*4+3]=1.0f; }
+            converted = d; uploadData = d;
+        }
+    }
+    t->format = vkfmt;
+
     // Device-local image, sampled + host-transfer (VK_EXT_host_image_copy: no staging buffer)
     VK_CHECK(vkCreateImage(VKRL.device,
         &(VkImageCreateInfo){
@@ -1319,7 +1353,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         });
 
-    if (data != NULL)
+    if (uploadData != NULL)
     {
         vk.CopyMemoryToImageEXT(VKRL.device,
             &(VkCopyMemoryToImageInfoEXT){
@@ -1329,12 +1363,13 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
                 .regionCount    = 1,
                 .pRegions       = &(VkMemoryToImageCopyEXT){
                     VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
-                    .pHostPointer     = data,
+                    .pHostPointer     = uploadData,
                     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                     .imageExtent      = { (uint32_t)width, (uint32_t)height, 1 },
                 },
             });
     }
+    if (converted) RL_FREE(converted);
     t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     VK_CHECK(vkCreateImageView(VKRL.device,
