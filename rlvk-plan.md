@@ -138,16 +138,56 @@ then build Vulkan lib → build examples.
    tightly packed for `vertexCounter` verts) into `arena[fi]` at a bump offset and point BDA there;
    reset the bump in `vkBeginFrame`; the frame fence then correctly gates reuse. This also fixes any
    multi-flush 2D example.
-4. **Custom shaders (~35)** — `rlLoadShader`/`rlLoadShaderProgram` are stubs. Need runtime
-   GLSL→SPIR-V (link `shaderc_shared` from the SDK), reflect uniforms/attribs, create per-shader
-   `VkShaderEXT`, and a uniform buffer / push mechanism for `rlSetUniform*`.
+4. **Custom shaders (~34, biggest remaining)** — `rlLoadShader`/`rlLoadShaderProgram` are stubs.
+   See the dedicated plan below.
 5. **Framebuffers / render textures (~part of the 87 "missing")** — `rlLoadFramebuffer`,
    `rlFramebufferAttach`, `rlFramebufferComplete` are stubs; `rlEnableFramebuffer` must switch the
    dynamic-rendering target to an offscreen color(+depth) image.
 6. **Compute / SSBO / instancing** — `rlLoadShaderBuffer`, `rlComputeShaderDispatch`,
    `rlDrawVertexArrayInstanced`, `rlBindShaderBuffer` are stubs.
-7. **87 "missing"** = examples that crashed/hung hitting one of the above stubs. Each unlocks as
-   its feature lands.
+7. **"missing"** = examples that crashed/hung hitting one of the above stubs. Now down to ~4 after
+   the RGB→RGBA texture-format fix; each remaining one unlocks as its feature lands.
+
+## Custom shaders — implementation plan (the ~34-example bucket)
+
+raylib custom shaders are GLSL 330 (OpenGL dialect) and follow strict conventions (fixed attribute
+names `vertexPosition/vertexTexCoord/vertexNormal/vertexColor`, standard uniforms `mvp`,
+`colDiffuse`, `texture0`, out `finalColor`). **Most examples override only the FRAGMENT shader**
+(post-processing / color grading / SDF) and reuse the default vertex shader — so the hard part
+(vertex attributes) usually isn't needed.
+
+Prerequisite for the whole bucket: **link shaderc (or glslang) from the Vulkan SDK** for runtime
+GLSL→SPIR-V, and build a **SPIR-V reflection → uniform-buffer** path so `rlGetLocationUniform` /
+`rlSetUniform*` work.
+
+### Conversion (GL-dialect → Vulkan/BDA), per piece
+1. **Vertex `in` attributes → BDA pulls.** Strip the `in` decls; inject the same
+   `buffer_reference` + push-constant preamble the mesh shader uses; rewrite each *known* attribute
+   name to a BDA read indexed by `gl_VertexIndex` (`vertexPosition` → `vec3(posBuf.v[3*gvi+0],…)`).
+   Mechanical because the names are fixed — no general GLSL parsing needed.
+2. **Global `uniform`s → one UBO block.** Vulkan GLSL forbids loose global uniforms, so wrap all
+   scalar/vec/mat uniforms into a single `layout(set=1,binding=0) uniform U { … }` block. After
+   compiling, **reflect the SPIR-V** to build `name → byte offset`; `rlGetLocationUniform(name)`
+   returns that (encoded), `rlSetUniform(loc,…)` writes into a per-shader HOST_VISIBLE UBO bound at
+   draw time. (This uniform-buffer path is the main new machinery.)
+3. **`sampler2D` → bindless.** Replace `uniform sampler2D texture0` with a read from the existing
+   bindless array using an index uniform: `texture(textures[texIndex0], uv)`; `SetShaderValueTexture`
+   sets the index.
+4. **Boilerplate + compile.** Prepend `#version 460` + extensions, compile → SPIR-V → `VkShaderEXT`
+   into a shader slot; persist binary via `vkGetShaderBinaryDataEXT` for warm starts (optional).
+
+### Alternative for vertex-replacing shaders
+Instead of BDA-converting the vertex stage, give custom shaders **traditional Vulkan vertex input**
+(bind the mesh VBOs as real vertex buffers via `CmdSetVertexInputEXT`; `layout(location=0) in
+vec3 vertexPosition` then works unmodified). Shader objects allow per-draw vertex-input state, so
+BDA (default shaders) and traditional input (custom shaders) coexist. Still needs steps 2–4.
+
+### Recommended order
+1. Build the shaderc link + SPIR-V-reflection + per-shader UBO + `rlSetUniform*` write path.
+2. Do **fragment-only** shaders first (VS stays the BDA default; only steps 2–3) — targets:
+   `shaders_texture_waves`, `shaders_color_correction`, `shaders_simple_mask`.
+3. Then vertex-replacing shaders via either route above.
+4. Framebuffers (`rlLoadFramebuffer`) unblocks the render-texture post-processing shaders.
 
 ## Key bugs already found (don't re-hit these)
 
