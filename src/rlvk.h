@@ -1399,6 +1399,12 @@ void rlVertex3f(float x, float y, float z)
         if      (cur->mode == RL_LINES     && cur->vertexCount % 2 == 0) rlCheckRenderBatchLimit(2 + 1);
         else if (cur->mode == RL_TRIANGLES && cur->vertexCount % 3 == 0) rlCheckRenderBatchLimit(3 + 1);
         else if (cur->mode == RL_QUADS     && cur->vertexCount % 4 == 0) rlCheckRenderBatchLimit(4 + 1);
+
+        // The flush reset drawCounter/currentBuffer — refresh the cached pointers (rlgl re-reads
+        // draws[drawCounter-1] on every access; a stale cur here incremented the DEAD draw entry,
+        // leaving the live draw one vertex short and shearing every triangle after the flush)
+        vb  = &batch->vertexBuffer[batch->currentBuffer];
+        cur = &batch->draws[batch->drawCounter - 1];
     }
 
     int i = VKRL.State.vertexCounter;
