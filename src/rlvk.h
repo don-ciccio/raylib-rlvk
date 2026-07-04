@@ -2346,10 +2346,14 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         // (the old global bias regressed them), user data is untouched, 3D perspective is skipped.
         {
             Matrix mvpFix = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
-            if (mvpFix.m5 != 0.0f)
+            // Swapchain (flipped) scope ONLY: FBO scopes rasterize in the same orientation as
+            // GL's texture memory, so their tie-break already matches — nudging there SHIFTED
+            // lines that were correct (split_screen grid rows).
+            // Complements the 1/256px viewport bias: Bresenham row ties for EXACTLY horizontal
+            // lines need the full half-pixel push (the sub-pixel bias alone leaves some cases).
+            if (VKRL.scope.flipY && mvpFix.m5 != 0.0f)
             {
                 float dyIn = -1.0f/((float)VKRL.scope.height*mvpFix.m5);   // input units per +0.5 screen px (flipped scope)
-                if (!VKRL.scope.flipY) dyIn = -dyIn;
                 float *pv = (float *)(dst + posOff);
                 for (int d = 0, voff = 0; d < batch->drawCounter; d++)
                 {
