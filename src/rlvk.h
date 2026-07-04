@@ -3128,12 +3128,10 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
     VkRlTextureSlot *t = &VKRL.textureSlots[id];
     if (!t->image) return;
 
-    // GPU may still be reading the previous contents (host image copy is immediate)
-    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
-
     // Match the load-time RGB->RGBA expansion (3-channel formats are not sampleable)
     const void *uploadData = data;
     void *converted = NULL;
+    int uploadFormat = format;
     if (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8)
     {
         size_t pixels = (size_t)w*h;
@@ -3141,8 +3139,100 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
         unsigned char *dst = (unsigned char *)RL_MALLOC(pixels*4);
         for (size_t i = 0; i < pixels; i++) { dst[i*4+0]=src[i*3+0]; dst[i*4+1]=src[i*3+1]; dst[i*4+2]=src[i*3+2]; dst[i*4+3]=255; }
         converted = dst; uploadData = dst;
+        uploadFormat = RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
     }
 
+    // GL executes glTexSubImage2D IN ORDER with previously issued commands. When a frame is
+    // being RECORDED, an immediate host copy would run BEFORE the recorded commands (the GoL
+    // example clears a render texture then uploads a pattern into it — the deferred clear
+    // erased the upload). Record a buffer-to-image copy in the command stream instead, staged
+    // through the fence-gated per-frame arena.
+    VkDeviceSize bytes = (VkDeviceSize)vkPixelDataSize(w, h, uploadFormat);
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
+    VkDeviceSize stagingOff = (VKRL.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;
+    if (VKRL.frameActive && stagingOff + bytes <= ar->sizeBytes)
+    {
+        VkCommandBuffer cb = VKRL.cmdBufs[fi];
+        memcpy((char *)ar->mapped + stagingOff, uploadData, (size_t)bytes);
+        VKRL.arenaOffset[fi] = stagingOff + bytes;
+
+        // If an FBO scope is open, close it (its resume machinery restores the swapchain
+        // scope), record the copy there, and reopen it afterwards — content persists (LOAD)
+        uint32_t openFb = VKRL.scope.fbSlot;
+        if (openFb) rlDisableFramebuffer();
+
+        vk.CmdEndRendering(cb);
+        vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                .srcAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .dstAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout        = t->currentLayout,
+                .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .image            = t->image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+        });
+        vkCmdCopyBufferToImage(cb, ar->buffer, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+            &(VkBufferImageCopy){
+                .bufferOffset     = stagingOff,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageOffset      = { x, y, 0 },
+                .imageExtent      = { (uint32_t)w, (uint32_t)h, 1 },
+            });
+        vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .srcAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                .dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .image            = t->image,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+        });
+        t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        // Resume the swapchain scope (identical to the other suspend/resume sites)
+        uint32_t imageIndex = VKRL.currentImageIndex;
+        vk.CmdBeginRendering(cb, &(VkRenderingInfo){
+            VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+            .layerCount           = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments    = &(VkRenderingAttachmentInfo){
+                VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView   = (VKRL.msaaSamples > 1) ? VKRL.msaaView[fi] : VKRL.interView[fi],
+                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+                .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+            },
+            .pDepthAttachment     = &(VkRenderingAttachmentInfo){
+                VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView   = VKRL.depthView[fi],
+                .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+                .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            },
+        });
+        (void)imageIndex;
+
+        if (openFb) rlEnableFramebuffer(openFb);
+        if (converted) RL_FREE(converted);
+        return;
+    }
+
+    // No frame being recorded (init-time upload): direct host image copy after a full wait
+    if (VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
     vk.CopyMemoryToImageEXT(VKRL.device,
         &(VkCopyMemoryToImageInfoEXT){
             VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
