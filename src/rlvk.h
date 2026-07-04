@@ -530,7 +530,8 @@ typedef struct rlvkData {
         int             vertexCounter;
         int             currentMatrixMode;
         uint32_t        currentTextureSlot;
-        uint32_t        currentShaderSlot;
+        uint32_t        currentShaderSlot;          // BATCH shader (rlgl currentShaderId): rlSetShader only
+        uint32_t        activeShaderSlot;           // "glUseProgram" shader: uniform writes + mesh/quad draws
         uint32_t        currentFramebufferSlot;     // 0 = swapchain
         uint32_t        currentVAO;                 // mesh path: bound vertex array (0 = none)
         int             activeTextureUnit;          // GL glActiveTexture unit (rlActiveTextureSlot)
@@ -1573,13 +1574,14 @@ void rlTextureParameters(unsigned int id, int param, int value)
 }
 void rlCubemapParameters(unsigned int id, int param, int value) { rlTextureParameters(id, param, value); }
 
+// rlgl semantics: rlEnableShader is glUseProgram — it selects the target for rlSetUniform* and
+// the shader mesh/quad draws use. The BATCH's shader (rlgl State.currentShaderId) changes only
+// through rlSetShader; a stray SetShaderValue before drawing must NOT hijack the batch.
 void rlEnableShader(unsigned int id)
 {
-    VKRL.State.currentShaderSlot = (id == 0) ? VKRL.defaultShaderSlot : id;
-    VKRL.State.currentShaderLocs = (id != 0 && id < VKRL_MAX_SHADER_SLOTS) ?
-        VKRL.shaderSlots[id].locs : VKRL.defaultShaderLocs;
+    VKRL.State.activeShaderSlot = (id == 0 || id >= VKRL_MAX_SHADER_SLOTS) ? VKRL.defaultShaderSlot : id;
 }
-void rlDisableShader(void) { VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot; VKRL.State.currentShaderLocs = VKRL.defaultShaderLocs; }
+void rlDisableShader(void) { VKRL.State.activeShaderSlot = VKRL.defaultShaderSlot; }
 
 // Switch the dynamic-rendering scope to a user framebuffer (render texture). The pending batch
 // was already flushed by raylib's BeginTextureMode/EndTextureMode before this is called.
@@ -2041,6 +2043,7 @@ void rlglInit(int width, int height)
 
     VKRL.defaultShaderLocs       = VKRL.shaderSlots[VKRL.defaultShaderSlot].locs;
     VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot;
+    VKRL.State.activeShaderSlot  = VKRL.defaultShaderSlot;
     VKRL.State.currentShaderLocs = VKRL.defaultShaderLocs;
     VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot;
 
@@ -2533,7 +2536,7 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
     VkBuffer dummy = VKRL.bufferSlots[VKRL.dummyAttribSlot].buffer;
 
     vkApplyDrawState(cb);
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
     vk.CmdBindShadersEXT(cb, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
         (VkShaderEXT[]){ sh->vert, sh->frag });
@@ -3617,6 +3620,7 @@ static void vkInitRuntimeDefaultShader(void)
     VKRL.defaultShaderSlot       = slot;
     VKRL.defaultShaderLocs       = L;
     VKRL.State.currentShaderSlot = slot;
+    VKRL.State.activeShaderSlot  = slot;
     VKRL.State.currentShaderLocs = L;
     TRACELOG(RL_LOG_INFO, "VKRL: default shader compiled from stock raylib GLSL (runtime path active)");
 }
@@ -3654,7 +3658,7 @@ int rlGetLocationAttrib(unsigned int id, const char *name)
 
 void rlSetUniform(int loc, const void *value, int uniformType, int count)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
     if (!sh->usesUbo)
     {
         // Embedded fallback shader: capture DrawMesh's colDiffuse (push-constant path)
@@ -3705,7 +3709,7 @@ void rlSetUniform(int loc, const void *value, int uniformType, int count)
 }
 void rlSetUniformMatrix(int loc, Matrix mat)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
     if (!sh->usesUbo)
     {
         if (loc == VKRL_ULOC_MVP) VKRL.State.meshMVP = mat;   // fallback DrawMesh capture
@@ -3719,7 +3723,7 @@ void rlSetUniformMatrix(int loc, Matrix mat)
 }
 void rlSetUniformMatrices(int loc, const Matrix *mat, int count)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
     if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount || !mat) return;
     VkRlUniform *u = &sh->uniforms[loc];
     for (int i = 0; i < count; i++)
@@ -3733,7 +3737,7 @@ void rlSetUniformMatrices(int loc, const Matrix *mat, int count)
 }
 void rlSetUniformSampler(int loc, unsigned int textureId)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
     if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount) return;
     int b = sh->uniforms[loc].samplerBinding;
     if (b < 0 || b >= VKRL_MAX_TEXTURE_UNITS) return;
@@ -3758,7 +3762,10 @@ void rlSetShader(unsigned int id, int *locs)
     if (VKRL.State.currentShaderSlot != slot) rlDrawRenderBatch(VKRL.currentBatch);   // flush old-shader geometry (mirrors rlgl)
     if (locs && id != 0 && id < VKRL_MAX_SHADER_SLOTS)
         memcpy(VKRL.shaderSlots[id].locs, locs, sizeof(int)*RL_MAX_SHADER_LOCATIONS);
-    rlEnableShader(id);
+    VKRL.State.currentShaderSlot = slot;
+    VKRL.State.activeShaderSlot  = slot;
+    VKRL.State.currentShaderLocs = (id != 0 && id < VKRL_MAX_SHADER_SLOTS) ?
+        VKRL.shaderSlots[id].locs : VKRL.defaultShaderLocs;
 }
 
 //==================================================================================
@@ -3833,7 +3840,7 @@ void rlLoadDrawQuad(void)
     VkCommandBuffer cb = VKRL.cmdBufs[fi];
 
     vkApplyDrawState(cb);
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
     vk.CmdBindShadersEXT(cb, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
         (VkShaderEXT[]){ sh->vert, sh->frag });
