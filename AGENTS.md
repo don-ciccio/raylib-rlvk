@@ -6,38 +6,31 @@ image-equivalence with the OpenGL backend across all examples.
 **Read [`rlvk-plan.md`](rlvk-plan.md) first** — it has the architecture decisions, build/test
 process, bug log, and the diagnosed remaining work. This file is the short tracker.
 
-## Current status (2026-07-04)
+## Current status (2026-07-04, run 23)
 
-Branch `vulkan-backend`. **410 / 646 image-equivalence frames pass** (9 at project start; run 20).
-Of the 218 failing frames: ~108 are <1000 px near-passes (line/curve rasterization + shader-math
-ULP tail), ~6 are crashes (2 examples), the rest are mid-range diffs under investigation.
+Branch `vulkan-backend`. **438 / 646 image-equivalence frames pass bit-exact** (project started
+at 9). **Zero crashing examples.** All major subsystems work: runtime GLSL (default + custom
+shaders), MRT framebuffers, depth-only shadowmap FBOs + depth blit, fullscreen-quad passes,
+cubemaps, mipmaps, instancing, GPU skinning, blend modes, scissor, point/wire modes.
 
-The full post-pivot stack works: runtime GLSL 330 (stock default AND custom shaders via shaderc
-relaxed rules + SPIR-V reflection with composite/struct-array uniforms + canonical attribute
-locations via SPIR-V rewrite + VS->FS interface matching BY NAME + gl_FragCoord Y-flip injection +
-reserved-word sanitizer), real vertex input, push-descriptor texture units (16), UBO uniforms with
-glUniform semantics, render textures (color and DEPTH-ONLY/shadowmap), sampleable depth textures,
-cubemaps/skybox, mipmaps (CPU box filter + trilinear samplers), blend modes, scissor (clamped),
-point/wire polygon modes, instancing, GPU skinning, backface culling with per-scope winding
-(swapchain CCW / FBO CW), texture filter/wrap params, texture update/readback.
-
-Big recent fixes: stale draw-call pointer on mid-vertex flush (sheared ALL multi-flush frames),
-screenshot alpha=255 (rlgl parity), sampler unit-aliasing (rlSetUniformSampler(loc, UNIT)),
-16-unit table (MATERIAL_MAP_EMISSION at unit 5 was dropped), plain-array UBO sizing.
-Capture windows no longer steal focus (FLAG_WINDOW_UNFOCUSED under the capture define).
+The remaining 190 failing frames decompose as:
+- ~104 frames <1k px + most of the 1k-10k band + several >10k (e.g. shaders_model_shader, visually
+  identical): **cross-driver rasterization/precision differences** — curve/diagonal line
+  tie-breaks, mipmap box-filter rounding vs NVIDIA GL, pow()/exp() ULP in lighting shaders.
+  These are NOT bit-matchable from a different API against NVIDIA's GL rasterizer. Closing them
+  requires a tolerance POLICY (e.g. pass if <0.5% px differ and mean delta small), not code.
+- Real remaining work: deferred lighting contribution (gbuffer float sampling — geometry+albedo
+  composite works), core_vr_simulator (stereo/multiview unimplemented), shaders_spotlight
+  (textures render black — unexplained), models_animation_blend_custom, core_2d_camera_split_screen,
+  text_3d_drawing, shaders_ascii/cel_shading (likely mip/precision class).
 
 ## Remaining work
-
-- [ ] ~108 near-pass frames: 1px Bresenham/curve tessellation + shader ULP — likely needs a
-      small pixel-budget tolerance policy decision rather than code
-- [ ] shaders_deferred_rendering: multiple render targets (gbuffer) — rlActiveDrawBuffers + MRT
-      scopes not implemented (renders, 183k off)
-- [ ] core_vr_simulator: stereo rendering (multiview) not implemented
-- [ ] shaders_spotlight_rendering (~35k): textured smileys render black — unexplained, parked
-- [ ] models_animation_blend_custom (~21k): custom bone-blend shader path
-- [ ] 2 crashers: shapes_logo_raylib_anim/textures_sprite_explosion fixed locally? verify vs run20
-      missing list; remainder in vk_diff20.log
-- [ ] Mid-range tail: work vk_diff20.log worst-first
+- [ ] Decide the tolerance policy with the user (pixel-budget pass criteria) for the
+      rasterization/ULP tail — the honest endgame for cross-API comparison
+- [ ] Deferred lighting: lights land in the UBO but contribute black — suspect gbuffer
+      position/normal sampling (RGBA16F attachments)
+- [ ] Stereo rendering (multiview) for core_vr_simulator
+- [ ] spotlight/blend_custom/split_screen-2d/text_3d individual diagnoses
 
 ## Build & test (quick)
 
