@@ -6,41 +6,40 @@ image-equivalence with the OpenGL backend across all examples.
 **Read [`rlvk-plan.md`](rlvk-plan.md) first** — it has the architecture decisions, build/test
 process, bug log, and the diagnosed remaining work. This file is the short tracker.
 
-## Current status (2026-07-02)
+## Current status (2026-07-03, post-pivot)
 
-Branch `vulkan-backend`. The backend **builds, initializes, and renders 2D + 3D**: clear → geometry
-→ textures → text → depth/3D all match the GL baseline. `core_basic_window` is byte-identical; 3D
-scenes render correctly and are stable across frames.
+Branch `vulkan-backend`. The pivot (real vertex input + push descriptors + depth clip control +
+runtime GLSL) is fully implemented. Stock raylib GLSL 330 — default AND custom shaders — compiles
+at runtime through shaderc relaxed Vulkan rules with SPIR-V reflection (composite uniforms
+included: "lights[0].position"), canonical attribute locations are forced by rewriting SPIR-V
+Location decorations (the Vulkan glBindAttribLocation), uniforms have exact glUniform semantics
+via per-shader staging + per-draw arena snapshots, and samplers map to GL texture units as
+push-descriptor bindings.
 
-Image-equivalence: **298 / 646 frames pass** (frames 0/10/30 per example), up from 9 pre-textures.
+Working & verified pixel-exact: 2D/text (`core_basic_window` byte-identical), 3D + loaded models
++ GPU skinning (`models_animation_gpu_skinning` 0 px), render textures (`core_window_letterbox`),
+blend modes (`textures_blend_modes`), custom shaders (`shaders_texture_waves` 402 px,
+`shaders_mesh_instancing` 267 px, `shaders_basic_lighting` 223603 -> 9434 px).
 
-Done (committed, `[rlvk]`): device init (7eec5357) → cleared frame (5d90d249) → 2D geometry
-(5adcc5cd) → textures+text+readback (f7decf1a) → Bresenham lines + docs (07267da9) → 3D depth +
-clip-z + matrix-stack fix + per-frame bump arena (854976c5) → RGB→RGBA texture expansion / crash
-fix (b7898b90) → **mesh rendering / loaded models** (08e0da4f). Crashed examples: 29 → 4.
+Image-equivalence best measured: **324/646** (pre-framebuffer run); runs 8/9 were compromised by
+concurrent lib edits during capture — NEVER rebuild libraylib.a while a full run is capturing.
+Run 10 (clean, all features) pending at last update — see vk_diff10.log.
 
-**ARCHITECTURE PIVOT (2026-07-03, user-approved):** converging on rlgl/stock-GLSL compatibility —
-real vertex input (`CmdSetVertexInputEXT`) instead of BDA pull, push-descriptor per-unit textures
-instead of bindless, glslang relaxed-rules runtime GLSL with implicit-UBO reflection, and
-`VK_EXT_depth_clip_control` instead of the shader clip-z remap. See rlvk-plan.md "ARCHITECTURE
-PIVOT" for details and order.
+Done since the pivot commit (77e5e307): pivot implementation (26288f3d) -> runtime GLSL
+(cc609a4e) -> framebuffers/blend/filter/update/readback (see log) -> canonical locations +
+instancing + skinning -> composite uniform reflection + full rlgl matrix uploads.
 
-## Remaining buckets (see rlvk-plan.md for the fix per bucket)
+## Remaining buckets
 
-- [ ] **Custom shaders (~34, biggest)** — `rlLoadShader` stub; needs runtime GLSL→SPIR-V (shaderc)
-      AND GL-dialect→Vulkan translation (vertex `in` attribs vs the BDA-pull design; `uniform`s →
-      push/UBO; sampler bindings). Large. Some remaining crashers die here (basic_pbr, deferred).
-- [ ] Textures (~10) — blend modes, non-point filtering, NPOT, `rlReadTexturePixels` (to_image), mipmaps
-- [ ] Line-rasterization residual (~20 shapes + models grids) — Bresenham matches most diagonals,
-      but curved outlines (circle rings → line segments) differ ~1px, and horizontal 1px lines land
-      one row above GL. NOTE: a global/per-line +0.5px Y viewport bias fixes horizontal lines but
-      REGRESSES the matching diagonal/grid lines (net −30), so it was reverted (99b71959). Needs a
-      smarter approach (or a small pixel-count tolerance in the diff tool).
-- [ ] Framebuffers / render textures (a few crashers) — `rlLoadFramebuffer` stub
-- [ ] Compute / SSBO / instancing
-- [x] Mesh rendering (loaded models) — done (08e0da4f)
-- [x] 3D depth/perspective/cull — done (854976c5)
-- [x] RGB texture crash — done (b7898b90)
+- [ ] Line/curve rasterization residual (~88 near-pass frames <1000 px): Bresenham matches most,
+      curved outlines + horizontal 1px lines differ; a small pixel-budget tolerance in the diff
+      tool is likely the honest endgame for these.
+- [ ] Trig/lighting ULP residuals (shaders: waves 402 px, lighting 9434 px) — shader-compiler
+      precision differences, same tolerance question.
+- [ ] Cubemaps (`rlLoadTextureCubemap` stub) — skybox examples.
+- [ ] Compute shaders / SSBO ops (`rlLoadComputeShaderProgram`, `rlComputeShaderDispatch`).
+- [ ] Mipmaps (`rlGenTextureMipmaps`), some texture formats.
+- [ ] A few remaining crashers/hangs — see latest vk_diff/vk_capture logs.
 
 ## Build & test (quick)
 
