@@ -1120,11 +1120,17 @@ static void vkCanonicalizeInputLocations(uint32_t *spv, size_t wordCount)
 // GL links VS->FS varyings BY NAME; separately-compiled SPIR-V stages match BY LOCATION and
 // glslang's auto-map assigns declaration-order locations, which diverge when the FS declares
 // extra/reordered inputs. Rewrite each named FS input's Location to the same-named VS output's
-// location (unmatched inputs move above the used range so they can't alias a real varying).
-static void vkMatchStageInterface(uint32_t *fsSpv, size_t wordCount, const VkRlSpvReflection *vsRef)
+// location. FS inputs with NO same-named VS output are DEMOTED to Private storage: GL leaves
+// such varyings undefined but valid, while a Vulkan FS input the VS never writes violates
+// VUID-RuntimeSpirv-OpEntryPoint-08743 (linked shader objects hit real driver misbehavior —
+// the deferred example's unused 'in vec2 texCoord2' broke the whole composite draw).
+// May grow the SPIR-V (one OpTypePointer Private per demoted input): buffer passed by reference.
+static void vkMatchStageInterface(uint32_t **pFsSpv, size_t *pWordCount, const VkRlSpvReflection *vsRef)
 {
-    enum { SpvOpName = 5, SpvOpVariable = 59, SpvOpDecorate = 71,
-           SpvDecorationLocation = 30, SpvStorageInput = 1 };
+    enum { SpvOpNop = 0, SpvOpName = 5, SpvOpEntryPoint = 15, SpvOpTypePointer = 32,
+           SpvOpVariable = 59, SpvOpDecorate = 71,
+           SpvDecorationLocation = 30, SpvStorageInput = 1, SpvStoragePrivate = 6 };
+    uint32_t *fsSpv = *pFsSpv; size_t wordCount = *pWordCount;
     if (wordCount < 5 || fsSpv[0] != 0x07230203) return;
     uint32_t bound = fsSpv[3];
     const char **idName    = (const char **)RL_CALLOC(bound, sizeof(char *));
@@ -1140,7 +1146,7 @@ static void vkMatchStageInterface(uint32_t *fsSpv, size_t wordCount, const VkRlS
         else if (op == SpvOpVariable && a[2] == SpvStorageInput && a[1] < bound) isInput[a[1]] = 1;
         i += len;
     }
-    int freeLoc = 16;   // park unmatched inputs above any real varying
+    uint32_t unmatched[16]; size_t unmatchedDecoAt[16]; uint32_t unmatchedDecoLen[16]; int unmatchedCount = 0;
     i = 5;
     while (i < wordCount)
     {
@@ -1153,11 +1159,101 @@ static void vkMatchStageInterface(uint32_t *fsSpv, size_t wordCount, const VkRlS
             int matched = -1;
             for (int o = 0; o < vsRef->outputCount; o++)
                 if (strcmp(vsRef->outputs[o].name, idName[a[0]]) == 0) { matched = vsRef->outputs[o].location; break; }
-            a[2] = (matched >= 0) ? (uint32_t)matched : (uint32_t)freeLoc++;
+            if (matched >= 0) a[2] = (uint32_t)matched;
+            else if (unmatchedCount < 16)
+            {
+                unmatched[unmatchedCount] = a[0];
+                unmatchedDecoAt[unmatchedCount] = i;
+                unmatchedDecoLen[unmatchedCount] = len;
+                unmatchedCount++;
+            }
         }
         i += len;
     }
     RL_FREE(idName); RL_FREE(isInput);
+
+    if (unmatchedCount == 0) return;
+
+    // Remove the demoted inputs' Location decorations (OpNop is only legal inside a function
+    // body, so the instructions must be compacted out, back-to-front to keep positions valid)
+    for (int u = unmatchedCount - 1; u >= 0; u--)
+    {
+        size_t at = unmatchedDecoAt[u]; uint32_t len = unmatchedDecoLen[u];
+        memmove(fsSpv + at, fsSpv + at + len, (wordCount - at - len)*sizeof(uint32_t));
+        wordCount -= len;
+    }
+
+    // Grow once: each demotion inserts one 4-word OpTypePointer Private right before its OpVariable
+    fsSpv = (uint32_t *)RL_REALLOC(fsSpv, (wordCount + (size_t)unmatchedCount*4)*sizeof(uint32_t));
+    *pFsSpv = fsSpv;
+
+    for (int u = 0; u < unmatchedCount; u++)
+    {
+        uint32_t varId = unmatched[u];
+        // Locate the variable, its Input pointer type, and that type's pointee
+        size_t varAt = 0; uint32_t ptrType = 0, pointee = 0;
+        i = 5;
+        while (i < wordCount)
+        {
+            uint32_t w = fsSpv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+            if (len == 0 || i + len > wordCount) break;
+            uint32_t *a = fsSpv + i + 1;
+            if (op == SpvOpVariable && a[1] == varId) { varAt = i; ptrType = a[0]; }
+            else if (op == SpvOpTypePointer && ptrType && a[0] == ptrType) pointee = a[2];
+            i += len;
+        }
+        if (!varAt) continue;
+        if (!pointee)   // pointer type declared before the variable: rescan for it
+        {
+            i = 5;
+            while (i < wordCount)
+            {
+                uint32_t w = fsSpv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+                if (len == 0 || i + len > wordCount) break;
+                uint32_t *a = fsSpv + i + 1;
+                if (op == SpvOpTypePointer && a[0] == ptrType) { pointee = a[2]; break; }
+                i += len;
+            }
+        }
+        if (!pointee) continue;
+
+        uint32_t newPtr = fsSpv[3]++;   // fresh id (bump the module bound)
+        memmove(fsSpv + varAt + 4, fsSpv + varAt, (wordCount - varAt)*sizeof(uint32_t));
+        fsSpv[varAt + 0] = (4u << 16) | SpvOpTypePointer;
+        fsSpv[varAt + 1] = newPtr;
+        fsSpv[varAt + 2] = SpvStoragePrivate;
+        fsSpv[varAt + 3] = pointee;
+        wordCount += 4;
+        uint32_t *va = fsSpv + varAt + 4 + 1;
+        va[0] = newPtr;                 // result type -> Private pointer
+        va[2] = SpvStoragePrivate;      // storage class -> Private
+
+        // Pre-1.4 SPIR-V lists only Input/Output in the entry-point interface: remove the id.
+        // 1.4+ lists ALL globals, so a Private variable stays listed.
+        if (fsSpv[1] < 0x00010400)
+        {
+            i = 5;
+            while (i < wordCount)
+            {
+                uint32_t w = fsSpv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+                if (len == 0 || i + len > wordCount) break;
+                if (op == SpvOpEntryPoint)
+                {
+                    for (uint32_t n = 1; n < len; n++)
+                        if (fsSpv[i + n] == varId)
+                        {
+                            memmove(fsSpv + i + n, fsSpv + i + n + 1, (wordCount - i - n - 1)*sizeof(uint32_t));
+                            fsSpv[i] = ((len - 1) << 16) | SpvOpEntryPoint;
+                            wordCount -= 1;
+                            break;
+                        }
+                    break;
+                }
+                i += len;
+            }
+        }
+    }
+    *pWordCount = wordCount;
 }
 
 static int vkCanonicalAttribIndex(const char *name)
@@ -1521,18 +1617,19 @@ void rlDisableStatePointer(int t)                { (void)t; }
 
 void rlActiveTextureSlot(int slot)               { if (slot >= 0 && slot < VKRL_MAX_TEXTURE_UNITS) VKRL.State.activeTextureUnit = slot; }
 
+// rlgl semantics: rlEnableTexture = glBindTexture on the ACTIVE UNIT only. It must NOT select
+// the batch draw's texture — only rlSetTexture does that (deferred example binds gbuffer maps
+// via units right before batching light spheres; aliasing unit 0 into the batch hijacked them).
 void rlEnableTexture(unsigned int id)
 {
     uint32_t tex = (id == 0) ? VKRL.defaultTextureSlot : id;
     VKRL.State.activeTextureSlots[VKRL.State.activeTextureUnit] = tex;
-    if (VKRL.State.activeTextureUnit == 0) VKRL.State.currentTextureSlot = tex;
 }
 void rlDisableTexture(void)                      { VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot; }
 void rlEnableTextureCubemap(unsigned int id)
 {
     uint32_t tex = (id == 0) ? VKRL.defaultTextureSlot : id;
     VKRL.State.activeTextureSlots[VKRL.State.activeTextureUnit] = tex;
-    if (VKRL.State.activeTextureUnit == 0) VKRL.State.currentTextureSlot = tex;
 }
 void rlDisableTextureCubemap(void)               { VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot; }
 
@@ -1847,11 +1944,15 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
         },
     });
 
+    // Y-FLIPPED copy: FBO images are stored GL-style bottom-up (positive-viewport scope,
+    // row 0 = scene bottom) while the swapchain frame depth is top-down (negative-height
+    // viewport, row 0 = scene top). GL blits bottom-up -> bottom-up so a straight copy works
+    // there; here the source must be mirrored or every later depth test reads upside-down.
     vk.CmdBlitImage(cb, srcDepth->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VKRL.depthImage[fi], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
         &(VkImageBlit){
             .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
-            .srcOffsets     = { { 0, 0, 0 }, { sw, sh, 1 } },
+            .srcOffsets     = { { 0, sh, 0 }, { sw, 0, 1 } },
             .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
             .dstOffsets     = { { 0, 0, 0 }, { dw, dh, 1 } },
         }, VK_FILTER_NEAREST);
@@ -2281,18 +2382,6 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         memcpy(dst + colOff, srcvb->colors,    (size_t)colBytes);
         if (idxBytes) memcpy(dst + idxOff, srcvb->indices, (size_t)idxBytes);
 
-        VkRlPushConstants pc = { 0 };
-        Matrix matMVP = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
-        // Fill the MVP in rlMatrixToFloat order (column-major floats), exactly as the GL backend
-        // passes it to glUniformMatrix4fv. NOTE: this is NOT raylib's struct memory order (its transpose).
-        pc.mvp[0]  = matMVP.m0;  pc.mvp[1]  = matMVP.m1;  pc.mvp[2]  = matMVP.m2;  pc.mvp[3]  = matMVP.m3;
-        pc.mvp[4]  = matMVP.m4;  pc.mvp[5]  = matMVP.m5;  pc.mvp[6]  = matMVP.m6;  pc.mvp[7]  = matMVP.m7;
-        pc.mvp[8]  = matMVP.m8;  pc.mvp[9]  = matMVP.m9;  pc.mvp[10] = matMVP.m10; pc.mvp[11] = matMVP.m11;
-        pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
-        pc.colDiffuse[0] = pc.colDiffuse[1] = pc.colDiffuse[2] = pc.colDiffuse[3] = 1.0f;
-
-        vkApplyDrawState(cb);
-
         VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
         vk.CmdBindShadersEXT(cb, 2,
             (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -2316,6 +2405,33 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             (VkBuffer[]){ ar->buffer, ar->buffer, ar->buffer, ar->buffer },
             (VkDeviceSize[]){ posOff, uvOff, nrmOff, colOff });
         vk.CmdBindIndexBuffer2(cb, ar->buffer, idxOff, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
+
+        // Draw batch vertex buffers (considering VR stereo if required) — mirrors rlgl's eye
+        // loop exactly: two half-width viewports, per-eye view offset multiplied into the
+        // modelview and per-eye projection, geometry recorded twice.
+        Matrix matProjection = VKRL.State.projection;
+        Matrix matModelView  = VKRL.State.modelview;
+        int eyeCount = VKRL.State.stereoRender ? 2 : 1;
+        for (int eye = 0; eye < eyeCount; eye++)
+        {
+        if (eyeCount == 2)
+        {
+            rlViewport(eye*VKRL.State.framebufferWidth/2, 0, VKRL.State.framebufferWidth/2, VKRL.State.framebufferHeight);
+            VKRL.State.modelview  = matrixMultiply(matModelView, VKRL.State.viewOffsetStereo[eye]);
+            VKRL.State.projection = VKRL.State.projectionStereo[eye];
+        }
+
+        VkRlPushConstants pc = { 0 };
+        Matrix matMVP = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
+        // Fill the MVP in rlMatrixToFloat order (column-major floats), exactly as the GL backend
+        // passes it to glUniformMatrix4fv. NOTE: this is NOT raylib's struct memory order (its transpose).
+        pc.mvp[0]  = matMVP.m0;  pc.mvp[1]  = matMVP.m1;  pc.mvp[2]  = matMVP.m2;  pc.mvp[3]  = matMVP.m3;
+        pc.mvp[4]  = matMVP.m4;  pc.mvp[5]  = matMVP.m5;  pc.mvp[6]  = matMVP.m6;  pc.mvp[7]  = matMVP.m7;
+        pc.mvp[8]  = matMVP.m8;  pc.mvp[9]  = matMVP.m9;  pc.mvp[10] = matMVP.m10; pc.mvp[11] = matMVP.m11;
+        pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
+        pc.colDiffuse[0] = pc.colDiffuse[1] = pc.colDiffuse[2] = pc.colDiffuse[3] = 1.0f;
+
+        vkApplyDrawState(cb);
 
         if (sh->usesUbo)
         {
@@ -2344,6 +2460,10 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         for (int i = 0, vertexOffset = 0; i < batch->drawCounter; i++)
         {
             rlDrawCall *dc = &batch->draws[i];
+            if (getenv("VKRL_DEBUG_FLUSH")) TRACELOG(RL_LOG_WARNING,
+                "VKDBG flush draw %d/%d mode=%d verts=%d tex=%u shader=%u scope=%u depthT=%d vtxCtr=%d",
+                i, batch->drawCounter, dc->mode, dc->vertexCount, dc->textureId,
+                VKRL.State.currentShaderSlot, VKRL.scope.fbSlot, (int)VKRL.State.depthTest, VKRL.State.vertexCounter);
             if (dc->vertexCount > 0)
             {
                 vkPushTexture(cb, 0, dc->textureId);
@@ -2356,6 +2476,12 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             }
             vertexOffset += dc->vertexCount + dc->vertexAlignment;
         }
+        }   // eye loop
+
+        // Restore viewport and matrices to pre-stereo state (mirrors rlgl)
+        if (eyeCount == 2) rlViewport(0, 0, VKRL.State.framebufferWidth, VKRL.State.framebufferHeight);
+        VKRL.State.projection = matProjection;
+        VKRL.State.modelview  = matModelView;
 
         // Cycle to the next backing buffer so the next frame doesn't overwrite in-flight data
         batch->currentBuffer++;
@@ -2621,7 +2747,7 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
         pc.mvp[12]=m.m12; pc.mvp[13]=m.m13; pc.mvp[14]=m.m14; pc.mvp[15]=m.m15;
         memcpy(pc.colDiffuse, VKRL.State.meshColDiffuse, sizeof(float)*4);
         vk.CmdPushConstants(cb, VKRL.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-        vkPushTexture(cb, 0, VKRL.State.currentTextureSlot);
+        vkPushTexture(cb, 0, VKRL.State.activeTextureSlots[0] ? VKRL.State.activeTextureSlots[0] : VKRL.State.currentTextureSlot);
     }
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
@@ -3538,7 +3664,7 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     vkCanonicalizeInputLocations(vsSpv, vsWords);
     VkRlSpvReflection vsRef, fsRef;
     vkReflectSpv(vsSpv, vsWords, &vsRef);
-    vkMatchStageInterface(fsSpv, fsWords, &vsRef);
+    vkMatchStageInterface(&fsSpv, &fsWords, &vsRef);
     vkReflectSpv(fsSpv, fsWords, &fsRef);
 
     // Linked VS + FS shader objects against the shared pipeline layout
@@ -4134,6 +4260,12 @@ static bool vkInitBindless(void)
 static void vkPushTexture(VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot)
 {
     VkRlTextureSlot *t = &VKRL.textureSlots[textureSlot];
+    // A texture that is an ATTACHMENT of the currently-open scope can't be sampled (GL calls
+    // this a feedback loop and leaves it undefined — stale unit bindings from a previous frame
+    // hit this in the deferred example). Substitute the default texture: same "undefined" class,
+    // but layout-legal.
+    if (t->currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || !t->view)
+        t = &VKRL.textureSlots[VKRL.defaultTextureSlot];
     vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout, 0, 1,
         &(VkWriteDescriptorSet){
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
