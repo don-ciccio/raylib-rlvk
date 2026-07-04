@@ -178,7 +178,15 @@ RLAPI void rlvkPresent(void);
 #include <math.h>
 #include <stdint.h>
 
-#include "rlvk_shaders.h"       // Embedded SPIR-V for the default shader
+#include "rlvk_shaders.h"       // Embedded SPIR-V for the default shader (fallback when shaderc is absent)
+#include <shaderc/shaderc.h>     // Types/enums only — functions are loaded from shaderc_shared.dll at runtime
+
+#if defined(_WIN32) && !defined(_WINDOWS_)
+// Minimal kernel32 decls so we can load shaderc_shared.dll without pulling in windows.h
+// (windows.h collides with raylib names: Rectangle, CloseWindow, ShowCursor, ...)
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *lpLibFileName);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *lpProcName);
+#endif
 
 //----------------------------------------------------------------------------------
 // Convenience macros
@@ -227,6 +235,28 @@ RLAPI void rlvkPresent(void);
 #ifndef VKRL_MAX_TEXTURE_UNITS
     #define VKRL_MAX_TEXTURE_UNITS       16
 #endif
+// Reflected uniforms per shader (default-uniform-block members + samplers)
+#ifndef VKRL_MAX_SHADER_UNIFORMS
+    #define VKRL_MAX_SHADER_UNIFORMS     64
+#endif
+// Set-0 bindings for each stage's implicit default uniform block (gl_DefaultUniformBlock).
+// shaderc's relaxed Vulkan rules gather loose GLSL uniforms into this block; per-stage binding
+// bases keep the VS and FS blocks from colliding. Samplers auto-bind from 0 (= GL texture units).
+enum {
+    VKRL_UBO_BINDING_VS = VKRL_MAX_TEXTURE_UNITS,
+    VKRL_UBO_BINDING_FS,
+    VKRL_SET0_BINDING_COUNT,
+};
+// Canonical raylib vertex attributes (indices into VkRlShaderSlot.attribLocs)
+enum {
+    VKRL_ATTRIB_POSITION,
+    VKRL_ATTRIB_TEXCOORD,
+    VKRL_ATTRIB_NORMAL,
+    VKRL_ATTRIB_COLOR,
+    VKRL_ATTRIB_TANGENT,
+    VKRL_ATTRIB_TEXCOORD2,
+    VKRL_ATTRIB_COUNT,
+};
 
 // Fixed uniform/attribute "locations" for the default (mesh) shader. DrawMesh reads these out of
 // material.shader.locs[] (which rlvk fills from defaultShaderLocs) and passes them back to
@@ -382,12 +412,28 @@ typedef struct VkRlTextureSlot {
     bool                inUse;
 } VkRlTextureSlot;
 
+// One reflected uniform: a member of a stage's default uniform block and/or a sampler.
+typedef struct VkRlUniform {
+    char                name[64];
+    int                 vsOffset, fsOffset;     // byte offset in that stage's default block (-1 = absent)
+    int                 samplerBinding;         // >= 0: sampler uniform at this set-0 binding
+} VkRlUniform;
+
 typedef struct VkRlShaderSlot {
     VkShaderEXT         vert;
     VkShaderEXT         frag;
     VkShaderEXT         comp;
+    VkRlUniform        *uniforms;               // reflected uniform table ("location" = index here)
+    unsigned char      *vsStage;                // CPU staging for the VS default uniform block
+    unsigned char      *fsStage;                // CPU staging for the FS default uniform block
     int                 locs[RL_MAX_SHADER_LOCATIONS];
     VkPushConstantRange pcRange;
+    uint32_t            bindingTexture[VKRL_MAX_TEXTURE_UNITS]; // sampler binding -> explicit texture (rlSetUniformSampler)
+    int                 bindingUnit[VKRL_MAX_TEXTURE_UNITS];    // sampler binding -> GL texture unit (glUniform1i)
+    int                 attribLocs[VKRL_ATTRIB_COUNT];          // canonical attribute -> shader input location (-1 absent)
+    uint32_t            vsBlockSize, fsBlockSize;
+    int                 uniformCount;
+    bool                usesUbo;                // runtime-compiled (reflected uniforms); false = embedded push-constant shader
     bool                inUse;
 } VkRlShaderSlot;
 
@@ -425,9 +471,10 @@ typedef struct VkRlPushConstants {
 // Built by rlLoadVertexArray + rlLoadVertexBuffer + rlSetVertexAttribute at model-load time;
 // consumed by vkDrawMesh as real vertex-buffer bindings (vkCmdSetVertexInputEXT).
 typedef struct VkRlVertexArray {
-    uint32_t            posSlot,   posOffset;
-    uint32_t            uvSlot,    uvOffset;
-    uint32_t            colorSlot, colorOffset;
+    uint32_t            posSlot,    posOffset;
+    uint32_t            uvSlot,     uvOffset;
+    uint32_t            normalSlot, normalOffset;
+    uint32_t            colorSlot,  colorOffset;
     uint32_t            indexSlot;      // bufferSlots[] id holding the index buffer (0 = none)
     bool                inUse;
 } VkRlVertexArray;
@@ -473,6 +520,7 @@ typedef struct rlvkData {
         uint32_t        currentShaderSlot;
         uint32_t        currentFramebufferSlot;     // 0 = swapchain
         uint32_t        currentVAO;                 // mesh path: bound vertex array (0 = none)
+        int             activeTextureUnit;          // GL glActiveTexture unit (rlActiveTextureSlot)
         uint32_t        currentVBO;                 // last bound vertex buffer (for rlSetVertexAttribute)
         float           meshColDiffuse[4];          // captured from rlSetUniform(COLOR_DIFFUSE) by DrawMesh
         float           texcoordx, texcoordy;
@@ -563,6 +611,7 @@ typedef struct rlvkData {
     uint32_t                bindlessNextSlot;
     uint32_t                frameIndex;
     uint32_t                defaultTextureSlot;
+    void                   *shadercCompiler;    // shaderc_compiler_t (shaderc_shared.dll), NULL if unavailable
     uint32_t                defaultShaderSlot;
     uint32_t                dummyAttribSlot;    // divisor-0 broadcast buffer: [0]=vec2(0,0) uv, [8]=white color
 } rlvkData;
@@ -591,6 +640,10 @@ static void         vkBeginFrame        (void);
 static void         vkApplyDrawState    (VkCommandBuffer cb);
 static void         vkPushTexture       (VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot);
 static uint32_t     vkCreateVBO         (const void *data, int size, bool isIndex);
+static void         vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, uint32_t bytes);
+static void         vkBindShaderUbos    (VkCommandBuffer cb, VkRlShaderSlot *sh);
+static void         vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh);
+static void         vkInitRuntimeDefaultShader(void);
 static void         vkLoadEntrypoints   (void);
 static bool         vkInitBindless      (void);
 static bool         vkInitFrameRing     (void);
@@ -603,6 +656,289 @@ static uint32_t     vkAllocBufferSlot      (void);
 static uint32_t     vkFindMemoryType       (uint32_t typeBits, VkMemoryPropertyFlags wanted);
 
 // rlvkAttachSurface is declared in the public section above (rlvk.h, not rlgl.h).
+
+//==================================================================================
+// Runtime GLSL compilation (shaderc, relaxed Vulkan rules) + SPIR-V uniform reflection
+//
+// shaderc_shared.dll is loaded at RUNTIME (no link-time dependency; MSVC static libs are not
+// MinGW-linkable). Relaxed Vulkan rules accept raylib's stock OpenGL-dialect GLSL: loose
+// `uniform`s are gathered into an implicit gl_DefaultUniformBlock (bound per stage at
+// VKRL_UBO_BINDING_VS/FS via binding bases), samplers auto-bind from 0, and in/out locations
+// auto-map. SPIR-V reflection then recovers uniform name->offset, sampler name->binding, and
+// vertex attribute name->location, giving exact glGetUniformLocation/glUniform* semantics.
+//==================================================================================
+
+#define VKRL_SHADERC_FUNCS                                      \
+    SC_FUNC(shaderc_compiler_initialize)                        \
+    SC_FUNC(shaderc_compile_options_initialize)                 \
+    SC_FUNC(shaderc_compile_options_release)                    \
+    SC_FUNC(shaderc_compile_options_set_target_env)             \
+    SC_FUNC(shaderc_compile_options_set_auto_bind_uniforms)     \
+    SC_FUNC(shaderc_compile_options_set_auto_map_locations)     \
+    SC_FUNC(shaderc_compile_options_set_vulkan_rules_relaxed)   \
+    SC_FUNC(shaderc_compile_options_set_binding_base_for_stage) \
+    SC_FUNC(shaderc_compile_into_spv)                           \
+    SC_FUNC(shaderc_result_get_compilation_status)              \
+    SC_FUNC(shaderc_result_get_bytes)                           \
+    SC_FUNC(shaderc_result_get_length)                          \
+    SC_FUNC(shaderc_result_get_error_message)                   \
+    SC_FUNC(shaderc_result_release)
+
+#define SC_FUNC(_func) static __typeof__(_func) *p_##_func;
+VKRL_SHADERC_FUNCS
+#undef SC_FUNC
+
+static bool vkLoadShaderc(void)
+{
+#if defined(_WIN32)
+    void *lib = LoadLibraryA("shaderc_shared.dll");
+    if (!lib) return false;
+#define SC_FUNC(_func) p_##_func = (__typeof__(_func) *)GetProcAddress(lib, #_func); if (!p_##_func) return false;
+    VKRL_SHADERC_FUNCS
+#undef SC_FUNC
+    VKRL.shadercCompiler = p_shaderc_compiler_initialize();
+    return VKRL.shadercCompiler != NULL;
+#else
+    return false;   // TODO(vk): dlopen("libshaderc_shared.so") on Linux/macOS
+#endif
+}
+
+// Stock raylib default shader, GLSL 330 (mirrors rlgl.h's defaultVShaderCode/defaultFShaderCode)
+static const char *rlvkDefaultVShaderCode =
+    "#version 330                       \n"
+    "in vec3 vertexPosition;            \n"
+    "in vec2 vertexTexCoord;            \n"
+    "in vec4 vertexColor;               \n"
+    "out vec2 fragTexCoord;             \n"
+    "out vec4 fragColor;                \n"
+    "uniform mat4 mvp;                  \n"
+    "void main()                        \n"
+    "{                                  \n"
+    "    fragTexCoord = vertexTexCoord; \n"
+    "    fragColor = vertexColor;       \n"
+    "    gl_Position = mvp*vec4(vertexPosition, 1.0); \n"
+    "}                                  \n";
+
+static const char *rlvkDefaultFShaderCode =
+    "#version 330       \n"
+    "in vec2 fragTexCoord;              \n"
+    "in vec4 fragColor;                 \n"
+    "out vec4 finalColor;               \n"
+    "uniform sampler2D texture0;        \n"
+    "uniform vec4 colDiffuse;           \n"
+    "void main()                        \n"
+    "{                                  \n"
+    "    vec4 texelColor = texture(texture0, fragTexCoord);   \n"
+    "    finalColor = texelColor*colDiffuse*fragColor;        \n"
+    "}                                  \n";
+
+// GLSL -> SPIR-V through shaderc with relaxed Vulkan rules. Optimization stays OFF so OpName /
+// OpMemberName debug info survives for reflection. Returned words are RL_MALLOC'd.
+static bool vkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint32_t **outWords, size_t *outWordCount)
+{
+    shaderc_compile_options_t opts = p_shaderc_compile_options_initialize();
+    p_shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+    p_shaderc_compile_options_set_vulkan_rules_relaxed(opts, true);
+    p_shaderc_compile_options_set_auto_bind_uniforms(opts, true);
+    p_shaderc_compile_options_set_auto_map_locations(opts, true);
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_VS);
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_fragment_shader, shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_FS);
+
+    shaderc_shader_kind kind = (stage == 0) ? shaderc_vertex_shader : (stage == 1) ? shaderc_fragment_shader : shaderc_compute_shader;
+    shaderc_compilation_result_t res = p_shaderc_compile_into_spv(
+        (shaderc_compiler_t)VKRL.shadercCompiler, source, strlen(source), kind, "rlvk", "main", opts);
+    p_shaderc_compile_options_release(opts);
+
+    if (p_shaderc_result_get_compilation_status(res) != shaderc_compilation_status_success)
+    {
+        TRACELOG(RL_LOG_WARNING, "VKRL: GLSL compile failed:\n%s", p_shaderc_result_get_error_message(res));
+        p_shaderc_result_release(res);
+        return false;
+    }
+    size_t bytes = p_shaderc_result_get_length(res);
+    *outWords = (uint32_t *)RL_MALLOC(bytes);
+    memcpy(*outWords, p_shaderc_result_get_bytes(res), bytes);
+    *outWordCount = bytes/4;
+    p_shaderc_result_release(res);
+    return true;
+}
+
+// Minimal SPIR-V reflection: default-uniform-block members (name/offset), block binding/size,
+// samplers (name/binding), and vertex-stage inputs (name/location).
+typedef struct VkRlSpvReflection {
+    struct { char name[64]; uint32_t offset; } members[VKRL_MAX_SHADER_UNIFORMS];
+    struct { char name[64]; int binding; }     samplers[VKRL_MAX_TEXTURE_UNITS];
+    struct { char name[64]; int location; }    inputs[16];
+    uint32_t blockBinding, blockSize;
+    int      memberCount, samplerCount, inputCount;
+    bool     hasBlock;
+} VkRlSpvReflection;
+
+static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflection *out)
+{
+    enum {
+        SpvOpName = 5, SpvOpMemberName = 6, SpvOpTypePointer = 32, SpvOpVariable = 59,
+        SpvOpDecorate = 71, SpvOpMemberDecorate = 72,
+        SpvDecorationLocation = 30, SpvDecorationBinding = 33, SpvDecorationOffset = 35,
+        SpvStorageUniformConstant = 0, SpvStorageInput = 1, SpvStorageUniform = 2,
+    };
+    memset(out, 0, sizeof(*out));
+    if (wordCount < 5 || spv[0] != 0x07230203) return;
+    uint32_t bound = spv[3];
+
+    const char **idName    = (const char **)RL_CALLOC(bound, sizeof(char *));
+    int         *idBinding = (int *)RL_MALLOC(bound*sizeof(int));
+    int         *idLoc     = (int *)RL_MALLOC(bound*sizeof(int));
+    uint32_t    *ptrType   = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));
+    for (uint32_t k = 0; k < bound; k++) { idBinding[k] = -1; idLoc[k] = -1; }
+
+    struct { uint32_t structId, member; const char *name; } mnames[128]; int mnameCount = 0;
+    struct { uint32_t structId, member, offset; }            moffs [128]; int moffCount  = 0;
+    struct { uint32_t id, ptrTypeId, storage; }              vars  [128]; int varCount   = 0;
+
+    size_t i = 5;
+    while (i < wordCount)
+    {
+        uint32_t w = spv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        const uint32_t *a = spv + i + 1;
+        switch (op)
+        {
+            case SpvOpName:      if (a[0] < bound) idName[a[0]] = (const char *)&a[1]; break;
+            case SpvOpMemberName: if (mnameCount < 128) { mnames[mnameCount].structId = a[0]; mnames[mnameCount].member = a[1]; mnames[mnameCount].name = (const char *)&a[2]; mnameCount++; } break;
+            case SpvOpTypePointer: if (a[0] < bound) ptrType[a[0]] = a[2]; break;
+            case SpvOpVariable:  if (varCount < 128) { vars[varCount].id = a[1]; vars[varCount].ptrTypeId = a[0]; vars[varCount].storage = a[2]; varCount++; } break;
+            case SpvOpDecorate:
+                if (a[1] == SpvDecorationBinding  && a[0] < bound) idBinding[a[0]] = (int)a[2];
+                if (a[1] == SpvDecorationLocation && a[0] < bound) idLoc[a[0]]     = (int)a[2];
+                break;
+            case SpvOpMemberDecorate:
+                if (a[2] == SpvDecorationOffset && moffCount < 128) { moffs[moffCount].structId = a[0]; moffs[moffCount].member = a[1]; moffs[moffCount].offset = a[3]; moffCount++; }
+                break;
+            default: break;
+        }
+        i += len;
+    }
+
+    for (int v = 0; v < varCount; v++)
+    {
+        const char *name = (vars[v].id < bound) ? idName[vars[v].id] : NULL;
+        if (vars[v].storage == SpvStorageUniform)
+        {
+            uint32_t structId = (vars[v].ptrTypeId < bound) ? ptrType[vars[v].ptrTypeId] : 0;
+            const char *structName = (structId && structId < bound) ? idName[structId] : NULL;
+            if (structName && strcmp(structName, "gl_DefaultUniformBlock") == 0)
+            {
+                out->hasBlock = true;
+                out->blockBinding = (idBinding[vars[v].id] >= 0) ? (uint32_t)idBinding[vars[v].id] : 0;
+                uint32_t maxOff = 0;
+                for (int m = 0; m < moffCount; m++)
+                {
+                    if (moffs[m].structId != structId) continue;
+                    const char *mn = NULL;
+                    for (int n = 0; n < mnameCount; n++)
+                        if (mnames[n].structId == structId && mnames[n].member == moffs[m].member) { mn = mnames[n].name; break; }
+                    if (mn && out->memberCount < VKRL_MAX_SHADER_UNIFORMS)
+                    {
+                        strncpy(out->members[out->memberCount].name, mn, 63);
+                        out->members[out->memberCount].offset = moffs[m].offset;
+                        out->memberCount++;
+                    }
+                    if (moffs[m].offset > maxOff) maxOff = moffs[m].offset;
+                }
+                out->blockSize = maxOff + 64;   // conservative: largest member (mat4) after the last offset
+            }
+        }
+        else if (vars[v].storage == SpvStorageUniformConstant && idBinding[vars[v].id] >= 0)
+        {
+            if (name && out->samplerCount < VKRL_MAX_TEXTURE_UNITS)
+            {
+                strncpy(out->samplers[out->samplerCount].name, name, 63);
+                out->samplers[out->samplerCount].binding = idBinding[vars[v].id];
+                out->samplerCount++;
+            }
+        }
+        else if (vars[v].storage == SpvStorageInput && idLoc[vars[v].id] >= 0)
+        {
+            if (name && name[0] && strncmp(name, "gl_", 3) != 0 && out->inputCount < 16)
+            {
+                strncpy(out->inputs[out->inputCount].name, name, 63);
+                out->inputs[out->inputCount].location = idLoc[vars[v].id];
+                out->inputCount++;
+            }
+        }
+    }
+
+    RL_FREE(idName); RL_FREE(idBinding); RL_FREE(idLoc); RL_FREE(ptrType);
+}
+
+static int vkCanonicalAttribIndex(const char *name)
+{
+    if (strcmp(name, "vertexPosition")  == 0) return VKRL_ATTRIB_POSITION;
+    if (strcmp(name, "vertexTexCoord")  == 0) return VKRL_ATTRIB_TEXCOORD;
+    if (strcmp(name, "vertexNormal")    == 0) return VKRL_ATTRIB_NORMAL;
+    if (strcmp(name, "vertexColor")     == 0) return VKRL_ATTRIB_COLOR;
+    if (strcmp(name, "vertexTangent")   == 0) return VKRL_ATTRIB_TANGENT;
+    if (strcmp(name, "vertexTexCoord2") == 0) return VKRL_ATTRIB_TEXCOORD2;
+    return -1;
+}
+
+// Write into the CPU staging of whichever stage blocks contain this uniform
+static void vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, uint32_t bytes)
+{
+    if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount || !data) return;
+    VkRlUniform *u = &sh->uniforms[loc];
+    if (u->vsOffset >= 0 && sh->vsStage && (uint32_t)u->vsOffset + bytes <= sh->vsBlockSize) memcpy(sh->vsStage + u->vsOffset, data, bytes);
+    if (u->fsOffset >= 0 && sh->fsStage && (uint32_t)u->fsOffset + bytes <= sh->fsBlockSize) memcpy(sh->fsStage + u->fsOffset, data, bytes);
+}
+
+// Snapshot the shader's uniform staging into the per-frame arena (glUniform semantics: each draw
+// sees the values current at record time) and push the UBO descriptors.
+static void vkBindShaderUbos(VkCommandBuffer cb, VkRlShaderSlot *sh)
+{
+    if (!sh->usesUbo) return;
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
+    for (int stage = 0; stage < 2; stage++)
+    {
+        uint32_t size = stage ? sh->fsBlockSize : sh->vsBlockSize;
+        unsigned char *src = stage ? sh->fsStage : sh->vsStage;
+        if (!size || !src) continue;
+        VkDeviceSize off = (VKRL.arenaOffset[fi] + 255) & ~(VkDeviceSize)255;   // minUniformBufferOffsetAlignment
+        if (off + size > ar->sizeBytes) { TRACELOG(RL_LOG_WARNING, "VKRL: flush arena overflow (ubo) — raise VKRL_ARENA_SLOTS"); return; }
+        memcpy((char *)ar->mapped + off, src, size);
+        VKRL.arenaOffset[fi] = off + size;
+        vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout, 0, 1,
+            &(VkWriteDescriptorSet){
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstBinding      = stage ? (uint32_t)VKRL_UBO_BINDING_FS : (uint32_t)VKRL_UBO_BINDING_VS,
+                .descriptorCount = 1,
+                .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                .pBufferInfo     = &(VkDescriptorBufferInfo){ ar->buffer, off, size },
+            });
+    }
+}
+
+// Push every sampler binding above 0 (binding 0 = texture0 is pushed per draw by the caller):
+// explicit texture from rlSetUniformSampler wins, else the GL texture unit's bound texture.
+static void vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh)
+{
+    if (!sh->usesUbo) return;
+    for (int i = 0; i < sh->uniformCount; i++)
+    {
+        int b = sh->uniforms[i].samplerBinding;
+        if (b <= 0 || b >= VKRL_MAX_TEXTURE_UNITS) continue;
+        uint32_t tex = sh->bindingTexture[b];
+        if (tex == 0)
+        {
+            int unit = sh->bindingUnit[b];
+            if (unit >= 0 && unit < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) tex = VKRL.State.activeTextureSlots[unit];
+        }
+        if (tex == 0 || tex >= VKRL_MAX_TEXTURE_SLOTS || !VKRL.textureSlots[tex].view) tex = VKRL.defaultTextureSlot;
+        vkPushTexture(cb, (uint32_t)b, tex);
+    }
+}
+
 
 //==================================================================================
 // Module Functions Definition - Matrix operations
@@ -863,9 +1199,14 @@ void rlDisableVertexAttribute(unsigned int idx)  { (void)idx; }
 void rlEnableStatePointer(int t, void *b)        { (void)t; (void)b; }
 void rlDisableStatePointer(int t)                { (void)t; }
 
-void rlActiveTextureSlot(int slot)               { (void)slot; }
+void rlActiveTextureSlot(int slot)               { if (slot >= 0 && slot < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) VKRL.State.activeTextureUnit = slot; }
 
-void rlEnableTexture(unsigned int id)            { VKRL.State.currentTextureSlot = (id == 0) ? VKRL.defaultTextureSlot : id; }
+void rlEnableTexture(unsigned int id)
+{
+    uint32_t tex = (id == 0) ? VKRL.defaultTextureSlot : id;
+    VKRL.State.activeTextureSlots[VKRL.State.activeTextureUnit] = tex;
+    if (VKRL.State.activeTextureUnit == 0) VKRL.State.currentTextureSlot = tex;
+}
 void rlDisableTexture(void)                      { VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot; }
 void rlEnableTextureCubemap(unsigned int id)     { VKRL.State.currentTextureSlot = (id == 0) ? VKRL.defaultTextureSlot : id; }
 void rlDisableTextureCubemap(void)               { VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot; }
@@ -880,7 +1221,8 @@ void rlCubemapParameters(unsigned int id, int param, int value) { rlTextureParam
 void rlEnableShader(unsigned int id)
 {
     VKRL.State.currentShaderSlot = (id == 0) ? VKRL.defaultShaderSlot : id;
-    if (id != 0 && id < VKRL_MAX_SHADER_SLOTS) VKRL.State.currentShaderLocs = VKRL.shaderSlots[id].locs;
+    VKRL.State.currentShaderLocs = (id != 0 && id < VKRL_MAX_SHADER_SLOTS) ?
+        VKRL.shaderSlots[id].locs : VKRL.defaultShaderLocs;
 }
 void rlDisableShader(void) { VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot; VKRL.State.currentShaderLocs = VKRL.defaultShaderLocs; }
 
@@ -989,10 +1331,14 @@ void rlglInit(int width, int height)
     unsigned char whitePixel[4] = { 255, 255, 255, 255 };
     VKRL.defaultTextureSlot = rlLoadTexture(whitePixel, 1, 1, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
 
-    // Dummy attribute buffer for the divisor-0 broadcast trick: vec2(0,0) uv at offset 0,
-    // opaque-white color at offset 8 (missing mesh attributes read these constants)
-    struct { float uv[2]; unsigned int white; } dummyData = { { 0.0f, 0.0f }, 0xFFFFFFFFu };
+    // Dummy attribute buffer for the divisor-0 broadcast trick: missing attributes read these
+    // constants — uv = vec2(0,0) at offset 0, color = opaque white at 8, normal = +Z at 12
+    struct { float uv[2]; unsigned int white; float normal[3]; } dummyData = { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f } };
     VKRL.dummyAttribSlot = vkCreateVBO(&dummyData, sizeof(dummyData), false);
+
+    // Runtime GLSL: when shaderc is available, replace the embedded default shader with the stock
+    // raylib GLSL 330 default compiled at runtime (uniform reflection => custom-shader support)
+    vkInitRuntimeDefaultShader();
 
     VKRL.defaultShaderLocs       = VKRL.shaderSlots[VKRL.defaultShaderSlot].locs;
     VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot;
@@ -1141,9 +1487,9 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         VkCommandBuffer cb = VKRL.cmdBufs[fi];
 
         // Copy just this flush's used vertices into the per-frame bump arena (tightly packed
-        // pos | uv | colors | indices) and address them via BDA there. Normals are not read by the
-        // default shader, so they are not copied. This is what lets multiple flushes coexist in a
-        // frame and decouples the GPU reads (fence-gated arena) from the host-write backing buffer.
+        // pos | uv | normals | colors | indices), then bind them as REAL vertex buffers at this
+        // flush's offsets. This is what lets multiple flushes coexist in a frame and decouples the
+        // GPU reads (fence-gated arena) from the host-write backing buffer.
         rlVertexBuffer *srcvb = &batch->vertexBuffer[batch->currentBuffer];
         VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
         uint32_t vcount = (uint32_t)VKRL.State.vertexCounter;   // vertices written this flush
@@ -1151,12 +1497,14 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
 
         VkDeviceSize posBytes = (VkDeviceSize)vcount*3*sizeof(float);
         VkDeviceSize uvBytes  = (VkDeviceSize)vcount*2*sizeof(float);
+        VkDeviceSize nrmBytes = (VkDeviceSize)vcount*3*sizeof(float);
         VkDeviceSize colBytes = (VkDeviceSize)vcount*4*sizeof(unsigned char);
         VkDeviceSize idxBytes = (VkDeviceSize)icount*sizeof(unsigned int);
 
         VkDeviceSize posOff = (VKRL.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;   // 16-byte align
         VkDeviceSize uvOff  = posOff + posBytes;
-        VkDeviceSize colOff = uvOff + uvBytes;
+        VkDeviceSize nrmOff = uvOff + uvBytes;
+        VkDeviceSize colOff = nrmOff + nrmBytes;
         VkDeviceSize idxOff = colOff + colBytes;
         if (idxOff + idxBytes > ar->sizeBytes)
         {
@@ -1170,6 +1518,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         char *dst = (char *)ar->mapped;
         memcpy(dst + posOff, srcvb->vertices,  (size_t)posBytes);
         memcpy(dst + uvOff,  srcvb->texcoords, (size_t)uvBytes);
+        memcpy(dst + nrmOff, srcvb->normals,   (size_t)nrmBytes);
         memcpy(dst + colOff, srcvb->colors,    (size_t)colBytes);
         if (idxBytes) memcpy(dst + idxOff, srcvb->indices, (size_t)idxBytes);
 
@@ -1190,24 +1539,39 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
             (VkShaderEXT[]){ sh->vert, sh->frag });
 
-        // Real vertex input: pos/uv/color streams bound from the arena at this flush's offsets,
-        // at raylib's canonical attribute locations (0=position, 1=texcoord, 3=color)
-        vk.CmdSetVertexInputEXT(cb,
-            3, (VkVertexInputBindingDescription2EXT[]){
-                { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 3*sizeof(float),         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
-                { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 1, .stride = 2*sizeof(float),         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
-                { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 2, .stride = 4*sizeof(unsigned char), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
-            },
-            3, (VkVertexInputAttributeDescription2EXT[]){
-                { VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT },
-                { VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = 1, .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT },
-                { VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = 3, .binding = 2, .format = VK_FORMAT_R8G8B8A8_UNORM },
-            });
-        vkCmdBindVertexBuffers(cb, 0, 3,
-            (VkBuffer[]){ ar->buffer, ar->buffer, ar->buffer },
-            (VkDeviceSize[]){ posOff, uvOff, colOff });
+        // Real vertex input: pos/uv/normal/color streams from the arena at this flush's offsets,
+        // bound at the CURRENT SHADER's reflected attribute locations (skip attributes it lacks)
+        VkVertexInputBindingDescription2EXT vbinds[4] = {
+            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 3*sizeof(float),         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
+            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 1, .stride = 2*sizeof(float),         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
+            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 2, .stride = 3*sizeof(float),         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
+            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 3, .stride = 4*sizeof(unsigned char), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
+        };
+        VkVertexInputAttributeDescription2EXT vattrs[4]; uint32_t vattrCount = 0;
+        if (sh->attribLocs[VKRL_ATTRIB_POSITION] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT };
+        if (sh->attribLocs[VKRL_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
+        if (sh->attribLocs[VKRL_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
+        if (sh->attribLocs[VKRL_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
+        vk.CmdSetVertexInputEXT(cb, 4, vbinds, vattrCount, vattrs);
+        vkCmdBindVertexBuffers(cb, 0, 4,
+            (VkBuffer[]){ ar->buffer, ar->buffer, ar->buffer, ar->buffer },
+            (VkDeviceSize[]){ posOff, uvOff, nrmOff, colOff });
         vk.CmdBindIndexBuffer2(cb, ar->buffer, idxOff, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
-        vk.CmdPushConstants(cb, VKRL.pipelineLayout,
+
+        if (sh->usesUbo)
+        {
+            // glUniform semantics (mirrors rlgl's flush): write MVP + white colDiffuse into the
+            // current shader's staging, snapshot it into the arena, and push samplers > unit 0
+            int *L = VKRL.State.currentShaderLocs;
+            if (L)
+            {
+                if (L[SHADER_LOC_MATRIX_MVP]    >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_MATRIX_MVP], pc.mvp, 64);
+                if (L[SHADER_LOC_COLOR_DIFFUSE] >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_COLOR_DIFFUSE], pc.colDiffuse, 16);
+            }
+            vkBindShaderUbos(cb, sh);
+            vkBindShaderSamplers(cb, sh);
+        }
+        else vk.CmdPushConstants(cb, VKRL.pipelineLayout,
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
         // Same per-draw structure as the GL backend: LINES/TRIANGLES non-indexed, QUADS indexed.
@@ -1388,10 +1752,11 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
     uint32_t vbo = (VKRL.State.currentVBO < VKRL_MAX_BUFFER_SLOTS) ? VKRL.State.currentVBO : 0;
     switch (idx)   // idx is raylib's canonical attribute location
     {
-        case VKRL_ALOC_POSITION: a->posSlot   = vbo; a->posOffset   = (uint32_t)offset; break;
-        case VKRL_ALOC_TEXCOORD: a->uvSlot    = vbo; a->uvOffset    = (uint32_t)offset; break;
-        case VKRL_ALOC_COLOR:    a->colorSlot = vbo; a->colorOffset = (uint32_t)offset; break;
-        default: break;   // NORMAL etc. unused by the default material shader
+        case VKRL_ALOC_POSITION: a->posSlot    = vbo; a->posOffset    = (uint32_t)offset; break;
+        case VKRL_ALOC_TEXCOORD: a->uvSlot     = vbo; a->uvOffset     = (uint32_t)offset; break;
+        case VKRL_ALOC_NORMAL:   a->normalSlot = vbo; a->normalOffset = (uint32_t)offset; break;
+        case VKRL_ALOC_COLOR:    a->colorSlot  = vbo; a->colorOffset  = (uint32_t)offset; break;
+        default: break;   // tangent/texcoord2/bones not consumed yet
     }
 }
 void rlSetVertexAttributeDivisor(unsigned int idx, int d) { (void)idx;(void)d; }
@@ -1414,16 +1779,9 @@ static void vkDrawMesh(int offset, int count, bool indexed)
     uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
     VkCommandBuffer cb = VKRL.cmdBufs[fi];
 
-    VkRlPushConstants pc = { 0 };
-    Matrix m = VKRL.State.meshMVP;
-    pc.mvp[0]=m.m0;  pc.mvp[1]=m.m1;  pc.mvp[2]=m.m2;  pc.mvp[3]=m.m3;
-    pc.mvp[4]=m.m4;  pc.mvp[5]=m.m5;  pc.mvp[6]=m.m6;  pc.mvp[7]=m.m7;
-    pc.mvp[8]=m.m8;  pc.mvp[9]=m.m9;  pc.mvp[10]=m.m10; pc.mvp[11]=m.m11;
-    pc.mvp[12]=m.m12; pc.mvp[13]=m.m13; pc.mvp[14]=m.m14; pc.mvp[15]=m.m15;
-    memcpy(pc.colDiffuse, VKRL.State.meshColDiffuse, sizeof(float)*4);
-
-    bool hasUV    = (a->uvSlot != 0);
-    bool hasColor = (a->colorSlot != 0);
+    bool hasUV     = (a->uvSlot != 0);
+    bool hasNormal = (a->normalSlot != 0);
+    bool hasColor  = (a->colorSlot != 0);
     VkBuffer dummy = VKRL.bufferSlots[VKRL.dummyAttribSlot].buffer;
 
     vkApplyDrawState(cb);
@@ -1432,35 +1790,61 @@ static void vkDrawMesh(int offset, int count, bool indexed)
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
         (VkShaderEXT[]){ sh->vert, sh->frag });
 
-    vk.CmdSetVertexInputEXT(cb,
-        3, (VkVertexInputBindingDescription2EXT[]){
-            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 3*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
-            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 1,
-              .stride    = hasUV ? 2*sizeof(float) : 0,
-              .inputRate = hasUV ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
-              .divisor   = hasUV ? 1u : 0u },
-            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 2,
-              .stride    = hasColor ? 4*(uint32_t)sizeof(unsigned char) : 0,
-              .inputRate = hasColor ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
-              .divisor   = hasColor ? 1u : 0u },
-        },
-        3, (VkVertexInputAttributeDescription2EXT[]){
-            { VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT },
-            { VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = 1, .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT },
-            { VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = 3, .binding = 2, .format = VK_FORMAT_R8G8B8A8_UNORM },
-        });
-    vkCmdBindVertexBuffers(cb, 0, 3,
+    // pos/uv/normal/color streams at the shader's reflected locations; missing mesh attributes
+    // fall back to the divisor-0 broadcast constants in the dummy buffer
+    VkVertexInputBindingDescription2EXT vbinds[4] = {
+        { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 3*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
+        { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 1,
+          .stride    = hasUV ? 2*(uint32_t)sizeof(float) : 0,
+          .inputRate = hasUV ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
+          .divisor   = hasUV ? 1u : 0u },
+        { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 2,
+          .stride    = hasNormal ? 3*(uint32_t)sizeof(float) : 0,
+          .inputRate = hasNormal ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
+          .divisor   = hasNormal ? 1u : 0u },
+        { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 3,
+          .stride    = hasColor ? 4*(uint32_t)sizeof(unsigned char) : 0,
+          .inputRate = hasColor ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
+          .divisor   = hasColor ? 1u : 0u },
+    };
+    VkVertexInputAttributeDescription2EXT vattrs[4]; uint32_t vattrCount = 0;
+    if (sh->attribLocs[VKRL_ATTRIB_POSITION] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT };
+    if (sh->attribLocs[VKRL_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
+    if (sh->attribLocs[VKRL_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
+    if (sh->attribLocs[VKRL_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
+    vk.CmdSetVertexInputEXT(cb, 4, vbinds, vattrCount, vattrs);
+    vkCmdBindVertexBuffers(cb, 0, 4,
         (VkBuffer[]){
             VKRL.bufferSlots[a->posSlot].buffer,
-            hasUV    ? VKRL.bufferSlots[a->uvSlot].buffer    : dummy,
-            hasColor ? VKRL.bufferSlots[a->colorSlot].buffer : dummy,
+            hasUV     ? VKRL.bufferSlots[a->uvSlot].buffer     : dummy,
+            hasNormal ? VKRL.bufferSlots[a->normalSlot].buffer : dummy,
+            hasColor  ? VKRL.bufferSlots[a->colorSlot].buffer  : dummy,
         },
         (VkDeviceSize[]){
             a->posOffset,
-            hasUV    ? a->uvOffset    : 0,   // dummy offset 0 = vec2(0,0)
-            hasColor ? a->colorOffset : 8,   // dummy offset 8 = opaque white
+            hasUV     ? a->uvOffset     : 0,    // dummy offset  0 = vec2(0,0)
+            hasNormal ? a->normalOffset : 12,   // dummy offset 12 = +Z normal
+            hasColor  ? a->colorOffset  : 8,    // dummy offset  8 = opaque white
         });
-    vk.CmdPushConstants(cb, VKRL.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+
+    if (sh->usesUbo)
+    {
+        // Uniforms (mvp, colDiffuse, user values) were already written by DrawMesh via
+        // rlSetUniform* into the staging; snapshot and push, then the diffuse map at unit 0
+        vkBindShaderUbos(cb, sh);
+        vkBindShaderSamplers(cb, sh);
+    }
+    else
+    {
+        VkRlPushConstants pc = { 0 };
+        Matrix m = VKRL.State.meshMVP;
+        pc.mvp[0]=m.m0;  pc.mvp[1]=m.m1;  pc.mvp[2]=m.m2;  pc.mvp[3]=m.m3;
+        pc.mvp[4]=m.m4;  pc.mvp[5]=m.m5;  pc.mvp[6]=m.m6;  pc.mvp[7]=m.m7;
+        pc.mvp[8]=m.m8;  pc.mvp[9]=m.m9;  pc.mvp[10]=m.m10; pc.mvp[11]=m.m11;
+        pc.mvp[12]=m.m12; pc.mvp[13]=m.m13; pc.mvp[14]=m.m14; pc.mvp[15]=m.m15;
+        memcpy(pc.colDiffuse, VKRL.State.meshColDiffuse, sizeof(float)*4);
+        vk.CmdPushConstants(cb, VKRL.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+    }
     vkPushTexture(cb, 0, VKRL.State.currentTextureSlot);
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
@@ -1871,10 +2255,137 @@ unsigned int rlLoadShader(const char *code, int type)
 
 unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 {
-    (void)vsCode; (void)fsCode;
-    // TODO(vk): two VkShaderCreateInfoEXT in one vkCreateShadersEXT call, both flagged
-    //           VK_SHADER_CREATE_LINK_STAGE_BIT_EXT. Persist binary via vkGetShaderBinaryDataEXT.
-    return VKRL_INVALID_SLOT;
+    if (!isGpuReady) return 0;
+    if (!VKRL.shadercCompiler)
+    {
+        TRACELOG(RL_LOG_WARNING, "VKRL: custom shaders need shaderc_shared.dll (not found) — using default shader");
+        return VKRL.defaultShaderSlot;
+    }
+    if (!vsCode) vsCode = rlvkDefaultVShaderCode;
+    if (!fsCode) fsCode = rlvkDefaultFShaderCode;
+
+    uint32_t *vsSpv = NULL, *fsSpv = NULL; size_t vsWords = 0, fsWords = 0;
+    if (!vkCompileGlsl(vsCode, 0, &vsSpv, &vsWords)) return VKRL.defaultShaderSlot;
+    if (!vkCompileGlsl(fsCode, 1, &fsSpv, &fsWords)) { RL_FREE(vsSpv); return VKRL.defaultShaderSlot; }
+
+    VkRlSpvReflection vsRef, fsRef;
+    vkReflectSpv(vsSpv, vsWords, &vsRef);
+    vkReflectSpv(fsSpv, fsWords, &fsRef);
+
+    // Linked VS + FS shader objects against the shared pipeline layout
+    VkPushConstantRange pcRange = {
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkRlPushConstants) };
+    VkShaderCreateInfoEXT infos[2] = {
+        { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+          .stage = VK_SHADER_STAGE_VERTEX_BIT, .nextStage = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT, .codeSize = vsWords*4, .pCode = vsSpv, .pName = "main",
+          .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+          .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
+        { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+          .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT, .codeSize = fsWords*4, .pCode = fsSpv, .pName = "main",
+          .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+          .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
+    };
+    VkShaderEXT shaders[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkResult r = vk.CreateShadersEXT(VKRL.device, 2, infos, VK_ALLOC, shaders);
+    RL_FREE(vsSpv); RL_FREE(fsSpv);
+    if (r != VK_SUCCESS)
+    {
+        TRACELOG(RL_LOG_WARNING, "VKRL: vkCreateShadersEXT (custom shader) => %d", (int)r);
+        return VKRL.defaultShaderSlot;
+    }
+
+    uint32_t slot = vkAllocShaderSlot();
+    if (slot == VKRL_INVALID_SLOT) return VKRL.defaultShaderSlot;
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[slot];
+    sh->vert = shaders[0];
+    sh->frag = shaders[1];
+    for (int i = 0; i < RL_MAX_SHADER_LOCATIONS; i++) sh->locs[i] = -1;
+    for (int i = 0; i < VKRL_MAX_TEXTURE_UNITS; i++) { sh->bindingUnit[i] = i; sh->bindingTexture[i] = 0; }
+    for (int i = 0; i < VKRL_ATTRIB_COUNT; i++) sh->attribLocs[i] = -1;
+
+    // Merge the two stages' reflections into one uniform table ("location" = table index)
+    sh->uniforms = (VkRlUniform *)RL_CALLOC(VKRL_MAX_SHADER_UNIFORMS, sizeof(VkRlUniform));
+    sh->uniformCount = 0;
+    for (int stage = 0; stage < 2; stage++)
+    {
+        VkRlSpvReflection *ref = stage ? &fsRef : &vsRef;
+        for (int m = 0; m < ref->memberCount; m++)
+        {
+            int found = -1;
+            for (int u = 0; u < sh->uniformCount; u++)
+                if (strcmp(sh->uniforms[u].name, ref->members[m].name) == 0) { found = u; break; }
+            if (found < 0 && sh->uniformCount < VKRL_MAX_SHADER_UNIFORMS)
+            {
+                found = sh->uniformCount++;
+                strncpy(sh->uniforms[found].name, ref->members[m].name, 63);
+                sh->uniforms[found].vsOffset = -1; sh->uniforms[found].fsOffset = -1; sh->uniforms[found].samplerBinding = -1;
+            }
+            if (found >= 0) { if (stage) sh->uniforms[found].fsOffset = (int)ref->members[m].offset; else sh->uniforms[found].vsOffset = (int)ref->members[m].offset; }
+        }
+        for (int sm = 0; sm < ref->samplerCount; sm++)
+        {
+            int found = -1;
+            for (int u = 0; u < sh->uniformCount; u++)
+                if (strcmp(sh->uniforms[u].name, ref->samplers[sm].name) == 0) { found = u; break; }
+            if (found < 0 && sh->uniformCount < VKRL_MAX_SHADER_UNIFORMS)
+            {
+                found = sh->uniformCount++;
+                strncpy(sh->uniforms[found].name, ref->samplers[sm].name, 63);
+                sh->uniforms[found].vsOffset = -1; sh->uniforms[found].fsOffset = -1; sh->uniforms[found].samplerBinding = -1;
+            }
+            if (found >= 0) sh->uniforms[found].samplerBinding = ref->samplers[sm].binding;
+        }
+    }
+
+    // Vertex attribute locations by canonical raylib name
+    for (int a = 0; a < vsRef.inputCount; a++)
+    {
+        int c = vkCanonicalAttribIndex(vsRef.inputs[a].name);
+        if (c >= 0) sh->attribLocs[c] = vsRef.inputs[a].location;
+    }
+
+    // Per-stage default-uniform-block staging
+    sh->vsBlockSize = vsRef.hasBlock ? vsRef.blockSize : 0;
+    sh->fsBlockSize = fsRef.hasBlock ? fsRef.blockSize : 0;
+    sh->vsStage = sh->vsBlockSize ? (unsigned char *)RL_CALLOC(1, sh->vsBlockSize) : NULL;
+    sh->fsStage = sh->fsBlockSize ? (unsigned char *)RL_CALLOC(1, sh->fsBlockSize) : NULL;
+    sh->usesUbo = true;
+
+    TRACELOG(RL_LOG_INFO, "VKRL: [ID %u] shader program compiled (%d uniforms, VS block %uB at %u, FS block %uB at %u)",
+        slot, sh->uniformCount, sh->vsBlockSize, vsRef.blockBinding, sh->fsBlockSize, fsRef.blockBinding);
+    return slot;
+}
+
+// Compile the STOCK raylib default shader at runtime (uniform reflection => full glUniform
+// semantics + custom-shader support). Falls back to the embedded SPIR-V default when shaderc
+// is unavailable.
+static void vkInitRuntimeDefaultShader(void)
+{
+    if (!vkLoadShaderc())
+    {
+        TRACELOG(RL_LOG_INFO, "VKRL: shaderc_shared.dll not found — embedded default shader only (no custom shaders)");
+        return;
+    }
+    unsigned int slot = rlLoadShaderProgram(NULL, NULL);
+    if (slot == 0 || slot == VKRL.defaultShaderSlot) return;   // compile failed, keep fallback
+
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[slot];
+    int *L = sh->locs;
+    L[SHADER_LOC_VERTEX_POSITION]   = sh->attribLocs[VKRL_ATTRIB_POSITION];
+    L[SHADER_LOC_VERTEX_TEXCOORD01] = sh->attribLocs[VKRL_ATTRIB_TEXCOORD];
+    L[SHADER_LOC_VERTEX_NORMAL]     = sh->attribLocs[VKRL_ATTRIB_NORMAL];
+    L[SHADER_LOC_VERTEX_COLOR]      = sh->attribLocs[VKRL_ATTRIB_COLOR];
+    L[SHADER_LOC_MATRIX_MVP]        = rlGetLocationUniform(slot, "mvp");
+    L[SHADER_LOC_COLOR_DIFFUSE]     = rlGetLocationUniform(slot, "colDiffuse");
+    L[SHADER_LOC_MAP_DIFFUSE]       = rlGetLocationUniform(slot, "texture0");
+
+    VKRL.defaultShaderSlot       = slot;
+    VKRL.defaultShaderLocs       = L;
+    VKRL.State.currentShaderSlot = slot;
+    VKRL.State.currentShaderLocs = L;
+    TRACELOG(RL_LOG_INFO, "VKRL: default shader compiled from stock raylib GLSL (runtime path active)");
 }
 
 unsigned int rlLoadShaderProgramEx(unsigned int vsId, unsigned int fsId)        { (void)vsId;(void)fsId; return VKRL_INVALID_SLOT; }
@@ -1895,31 +2406,103 @@ void rlUnloadShaderProgram(unsigned int id) { rlUnloadShader(id); }
 
 int rlGetLocationUniform(unsigned int id, const char *name)
 {
-    (void)id; (void)name;
-    // TODO(vk): SPIR-V reflection at shader-load time builds a name->loc map. High-bit-set
-    // signals push-constant offset (decoded by rlSetUniform). -1 = unknown.
+    if (id == 0 || id >= VKRL_MAX_SHADER_SLOTS || !name) return -1;
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[id];
+    for (int i = 0; i < sh->uniformCount; i++)
+        if (strcmp(sh->uniforms[i].name, name) == 0) return i;
     return -1;
 }
-int rlGetLocationAttrib(unsigned int id, const char *name) { (void)id;(void)name; return -1; }
+int rlGetLocationAttrib(unsigned int id, const char *name)
+{
+    if (id == 0 || id >= VKRL_MAX_SHADER_SLOTS || !name) return -1;
+    int c = vkCanonicalAttribIndex(name);
+    return (c >= 0) ? VKRL.shaderSlots[id].attribLocs[c] : -1;
+}
 
-void rlSetUniform(int loc, const void *v, int t, int c)
+void rlSetUniform(int loc, const void *value, int uniformType, int count)
 {
-    (void)t; (void)c;
-    // DrawMesh sends the material tint here; captured for the mesh shader's colDiffuse.
-    if (loc == VKRL_ULOC_COLDIFFUSE && v) memcpy(VKRL.State.meshColDiffuse, v, sizeof(float)*4);
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    if (!sh->usesUbo)
+    {
+        // Embedded fallback shader: capture DrawMesh's colDiffuse (push-constant path)
+        if (loc == VKRL_ULOC_COLDIFFUSE && value) memcpy(VKRL.State.meshColDiffuse, value, sizeof(float)*4);
+        return;
+    }
+    if (loc < 0 || loc >= sh->uniformCount || !value) return;
+
+    uint32_t elemBytes = 0;
+    switch (uniformType)
+    {
+        case RL_SHADER_UNIFORM_FLOAT: case RL_SHADER_UNIFORM_INT: case RL_SHADER_UNIFORM_UINT: elemBytes = 4;  break;
+        case RL_SHADER_UNIFORM_VEC2:  case RL_SHADER_UNIFORM_IVEC2: case RL_SHADER_UNIFORM_UIVEC2: elemBytes = 8;  break;
+        case RL_SHADER_UNIFORM_VEC3:  case RL_SHADER_UNIFORM_IVEC3: case RL_SHADER_UNIFORM_UIVEC3: elemBytes = 12; break;
+        case RL_SHADER_UNIFORM_VEC4:  case RL_SHADER_UNIFORM_IVEC4: case RL_SHADER_UNIFORM_UIVEC4: elemBytes = 16; break;
+        case RL_SHADER_UNIFORM_SAMPLER2D:
+        {
+            // glUniform1i on a sampler: associates the sampler's binding with a GL texture unit
+            int b = sh->uniforms[loc].samplerBinding;
+            if (b >= 0 && b < VKRL_MAX_TEXTURE_UNITS) sh->bindingUnit[b] = *(const int *)value;
+            return;
+        }
+        default: return;
+    }
+
+    if (count <= 1) vkShaderWriteUniform(sh, loc, value, elemBytes);
+    else
+    {
+        // std140 array stride is 16 for scalar/vec2/vec3/vec4 elements; source data is packed
+        VkRlUniform *u = &sh->uniforms[loc];
+        for (int i = 0; i < count; i++)
+        {
+            const unsigned char *src = (const unsigned char *)value + (size_t)i*elemBytes;
+            if (u->vsOffset >= 0 && sh->vsStage && (uint32_t)u->vsOffset + i*16 + elemBytes <= sh->vsBlockSize) memcpy(sh->vsStage + u->vsOffset + i*16, src, elemBytes);
+            if (u->fsOffset >= 0 && sh->fsStage && (uint32_t)u->fsOffset + i*16 + elemBytes <= sh->fsBlockSize) memcpy(sh->fsStage + u->fsOffset + i*16, src, elemBytes);
+        }
+    }
 }
-void rlSetUniformMatrix(int loc, Matrix m)
+void rlSetUniformMatrix(int loc, Matrix mat)
 {
-    if (loc == VKRL_ULOC_MVP) VKRL.State.meshMVP = m;   // combined MVP from DrawMesh
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    if (!sh->usesUbo)
+    {
+        if (loc == VKRL_ULOC_MVP) VKRL.State.meshMVP = mat;   // fallback DrawMesh capture
+        return;
+    }
+    // rlMatrixToFloat order (column-major) == std140 mat4 memory layout
+    float f[16] = {
+        mat.m0, mat.m1, mat.m2, mat.m3, mat.m4, mat.m5, mat.m6, mat.m7,
+        mat.m8, mat.m9, mat.m10, mat.m11, mat.m12, mat.m13, mat.m14, mat.m15 };
+    vkShaderWriteUniform(sh, loc, f, sizeof(f));
 }
-void rlSetUniformMatrices(int loc, const Matrix *m, int c)          { (void)loc;(void)m;(void)c; }
-void rlSetUniformSampler(int loc, unsigned int textureId)           { (void)loc;(void)textureId; }
+void rlSetUniformMatrices(int loc, const Matrix *mat, int count)
+{
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount || !mat) return;
+    VkRlUniform *u = &sh->uniforms[loc];
+    for (int i = 0; i < count; i++)
+    {
+        float f[16] = {
+            mat[i].m0, mat[i].m1, mat[i].m2, mat[i].m3, mat[i].m4, mat[i].m5, mat[i].m6, mat[i].m7,
+            mat[i].m8, mat[i].m9, mat[i].m10, mat[i].m11, mat[i].m12, mat[i].m13, mat[i].m14, mat[i].m15 };
+        if (u->vsOffset >= 0 && sh->vsStage && (uint32_t)u->vsOffset + i*64 + 64 <= sh->vsBlockSize) memcpy(sh->vsStage + u->vsOffset + i*64, f, 64);
+        if (u->fsOffset >= 0 && sh->fsStage && (uint32_t)u->fsOffset + i*64 + 64 <= sh->fsBlockSize) memcpy(sh->fsStage + u->fsOffset + i*64, f, 64);
+    }
+}
+void rlSetUniformSampler(int loc, unsigned int textureId)
+{
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount) return;
+    int b = sh->uniforms[loc].samplerBinding;
+    if (b >= 0 && b < VKRL_MAX_TEXTURE_UNITS) sh->bindingTexture[b] = textureId;
+}
 
 void rlSetShader(unsigned int id, int *locs)
 {
-    rlEnableShader(id);
-    if (locs && id < VKRL_MAX_SHADER_SLOTS)
+    uint32_t slot = (id == 0) ? VKRL.defaultShaderSlot : id;
+    if (VKRL.State.currentShaderSlot != slot) rlDrawRenderBatch(VKRL.currentBatch);   // flush old-shader geometry (mirrors rlgl)
+    if (locs && id != 0 && id < VKRL_MAX_SHADER_SLOTS)
         memcpy(VKRL.shaderSlots[id].locs, locs, sizeof(int)*RL_MAX_SHADER_LOCATIONS);
+    rlEnableShader(id);
 }
 
 //==================================================================================
@@ -2173,7 +2756,7 @@ static void vkLoadEntrypoints(void)
 // — no descriptor pool, no persistent set, exact rlgl texture-unit semantics.
 static bool vkInitBindless(void)
 {
-    VkDescriptorSetLayoutBinding bindings[VKRL_MAX_TEXTURE_UNITS];
+    VkDescriptorSetLayoutBinding bindings[VKRL_SET0_BINDING_COUNT];
     for (uint32_t i = 0; i < VKRL_MAX_TEXTURE_UNITS; i++)
     {
         bindings[i] = (VkDescriptorSetLayoutBinding){
@@ -2183,11 +2766,17 @@ static bool vkInitBindless(void)
             .stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         };
     }
+    bindings[VKRL_UBO_BINDING_VS] = (VkDescriptorSetLayoutBinding){
+        .binding = VKRL_UBO_BINDING_VS, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT };
+    bindings[VKRL_UBO_BINDING_FS] = (VkDescriptorSetLayoutBinding){
+        .binding = VKRL_UBO_BINDING_FS, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
     VK_CHECK(vkCreateDescriptorSetLayout(VKRL.device,
         &(VkDescriptorSetLayoutCreateInfo){
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            .bindingCount = VKRL_MAX_TEXTURE_UNITS,
+            .bindingCount = VKRL_SET0_BINDING_COUNT,
             .pBindings    = bindings,
         }, VK_ALLOC, &VKRL.bindlessLayout));
     return true;
@@ -2266,6 +2855,15 @@ static bool vkInitDefaultShader(void)
     L[SHADER_LOC_MATRIX_MVP]        = VKRL_ULOC_MVP;
     L[SHADER_LOC_COLOR_DIFFUSE]     = VKRL_ULOC_COLDIFFUSE;
     L[SHADER_LOC_MAP_DIFFUSE]       = VKRL_ULOC_TEXTURE0;
+
+    // Embedded shader uses explicit layout locations 0/1/3 and push constants (usesUbo = false)
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[slot];
+    for (int i = 0; i < VKRL_ATTRIB_COUNT; i++) sh->attribLocs[i] = -1;
+    sh->attribLocs[VKRL_ATTRIB_POSITION] = 0;
+    sh->attribLocs[VKRL_ATTRIB_TEXCOORD] = 1;
+    sh->attribLocs[VKRL_ATTRIB_COLOR]    = 3;
+    for (int i = 0; i < VKRL_MAX_TEXTURE_UNITS; i++) { sh->bindingUnit[i] = i; sh->bindingTexture[i] = 0; }
+
     VKRL.defaultShaderSlot = slot;
     return true;
 }
@@ -2364,6 +2962,7 @@ static bool vkCreateBatchBacking(int bufferElements, VkRlBatchBackingBuffer *out
             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
                    | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
                    | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                   | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
                    | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         }, VK_ALLOC, &out->buffer));
@@ -2607,8 +3206,10 @@ static void vkBeginFrame(void)
             VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
             .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
             .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
-            .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
-            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+            .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+                           | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT
+                           | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         },
     });
 
