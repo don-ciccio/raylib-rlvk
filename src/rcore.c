@@ -600,6 +600,11 @@ void InitWindow(int width, int height, const char *title)
 {
     TRACELOG(LOG_INFO, "Initializing raylib %s", RAYLIB_VERSION);
 
+#if defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+    // Capture runs open/close hundreds of windows: don't steal keyboard focus from the user
+    CORE.Window.flags |= FLAG_WINDOW_UNFOCUSED;
+#endif
+
 #if defined(PLATFORM_DESKTOP_GLFW)
     TRACELOG(LOG_INFO, "Platform backend: DESKTOP (GLFW)");
 #elif defined(PLATFORM_DESKTOP_SDL)

@@ -1580,15 +1580,19 @@ void rlEnableFramebuffer(unsigned int id)
     VkRlTextureSlot *depth = f->hasDepth ? &VKRL.textureSlots[f->depthTexture] : NULL;
     if (depth && depth->image && depth->currentLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)
     {
+        // The depth texture may have been SAMPLED since the last bind (depth shaders)
         vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
             VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1,
             .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
                 VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                                  | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .srcAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 .dstStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                 .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+                .oldLayout        = (depth->currentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ?
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                 .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                 .image            = depth->image,
                 .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
@@ -1657,6 +1661,31 @@ void rlDisableFramebuffer(void)
         },
     });
     color->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    // The depth texture becomes sampleable too (depth-render / shadowmap shaders)
+    if (f->hasDepth)
+    {
+        VkRlTextureSlot *depth = &VKRL.textureSlots[f->depthTexture];
+        if (depth->image)
+        {
+            vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+                VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .imageMemoryBarrierCount = 1,
+                .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    .srcStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    .srcAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    .dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    .dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    .oldLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                    .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    .image            = depth->image,
+                    .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+                },
+            });
+            depth->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+    }
 
     // Resume the swapchain scope, preserving its content
     uint32_t imageIndex = VKRL.currentImageIndex;
@@ -2605,7 +2634,7 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
             .extent        = { (uint32_t)width, (uint32_t)height, 1 },
             .mipLevels     = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling        = VK_IMAGE_TILING_OPTIMAL,
-            .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         }, VK_ALLOC, &t->image));
     VkMemoryRequirements req;
@@ -2625,6 +2654,19 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
             .format           = t->format,
             .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
         }, VK_ALLOC, &t->view));
+    t->minFilter = VK_FILTER_NEAREST; t->magFilter = VK_FILTER_NEAREST;
+    t->wrapS = t->wrapT = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VK_CHECK(vkCreateSampler(VKRL.device,
+        &(VkSamplerCreateInfo){
+            VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = t->magFilter,
+            .minFilter    = t->minFilter,
+            .mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = t->wrapS,
+            .addressModeV = t->wrapT,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .maxLod       = 1.0f,
+        }, VK_ALLOC, &t->sampler));
     t->currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     return slot;
 }
