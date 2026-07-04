@@ -297,6 +297,7 @@ enum {
     VKRL_DEV_EXT_SHADER_OBJECT,
     VKRL_DEV_EXT_HOST_IMAGE_COPY,
     VKRL_DEV_EXT_DEPTH_CLIP_CONTROL,
+    VKRL_DEV_EXT_SAMPLE_LOCATIONS,
     VKRL_DEV_EXT_SWAPCHAIN,
     VKRL_DEV_EXT_COUNT,
 };
@@ -355,6 +356,8 @@ enum {
     PFN_FUNC(CmdSetLineStippleEnableEXT)                \
     PFN_FUNC(CmdSetLineWidth)                           \
     PFN_FUNC(CmdSetDepthClipNegativeOneToOneEXT)        \
+    PFN_FUNC(CmdSetSampleLocationsEnableEXT)            \
+    PFN_FUNC(CmdSetSampleLocationsEXT)                  \
     /* maintenance5 (1.4 core) */                       \
     PFN_FUNC(CmdBindIndexBuffer2)                       \
     /* push descriptors (1.4 core) */                   \
@@ -3997,6 +4000,7 @@ static bool vkInitLogicalDevice(void)
         [VKRL_DEV_EXT_SHADER_OBJECT     ] = VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
         [VKRL_DEV_EXT_HOST_IMAGE_COPY   ] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
         [VKRL_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+        [VKRL_DEV_EXT_SAMPLE_LOCATIONS  ] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
         [VKRL_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     };
 
@@ -4260,6 +4264,27 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     VkSampleCountFlagBits scopeSamples = (VKRL.scope.samples == 4) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
     vk.CmdSetRasterizationSamplesEXT(cb, scopeSamples);
     vk.CmdSetSampleMaskEXT     (cb, scopeSamples, (VkSampleMask[]){ 0xFFFFFFFFu });
+
+    // The negative-height viewport mirrors geometry in Y, but the standard 4x sample pattern is
+    // NOT symmetric under that mirror — edge coverage picks different samples than GL and every
+    // MSAA edge pixel drifts. Use the Y-MIRRORED standard pattern so flipped rasterization sees
+    // exactly the sample layout GL used on the unflipped geometry.
+    if (0)   // experiment: Y-mirrored sample pattern measured WORSE than the default (5484 vs 2034 px
+             // on basic_lighting) — the MSAA edge drift is not (only) sample-position mirroring
+    {
+        vk.CmdSetSampleLocationsEnableEXT(cb, VK_TRUE);
+        vk.CmdSetSampleLocationsEXT(cb, &(VkSampleLocationsInfoEXT){
+            VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
+            .sampleLocationsPerPixel = VK_SAMPLE_COUNT_4_BIT,
+            .sampleLocationGridSize  = { 1, 1 },
+            .sampleLocationsCount    = 4,
+            .pSampleLocations        = (VkSampleLocationEXT[]){
+                // standard: (.375,.125)(.875,.375)(.125,.625)(.625,.875) — mirrored y -> 1-y
+                { 0.375f, 0.875f }, { 0.875f, 0.625f }, { 0.125f, 0.375f }, { 0.625f, 0.125f },
+            },
+        });
+    }
+    else vk.CmdSetSampleLocationsEnableEXT(cb, VK_FALSE);
     vk.CmdSetAlphaToCoverageEnableEXT(cb, VK_FALSE);
 
     // Blend equation from the raylib blend mode (factor/equation sets mirror rlgl's glBlendFunc
