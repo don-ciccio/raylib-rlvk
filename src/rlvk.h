@@ -481,6 +481,7 @@ typedef struct VkRlVertexArray {
     uint32_t            uvSlot,     uvOffset;
     uint32_t            normalSlot, normalOffset;
     uint32_t            colorSlot,  colorOffset;
+    uint32_t            tangentSlot, tangentOffset; // vertexTangent (normal mapping / PBR)
     uint32_t            uv2Slot,    uv2Offset;    // vertexTexCoord2 (lightmaps)
     uint32_t            instSlot,   instOffset;   // mat4 instanceTransform stream (instance rate)
     uint32_t            boneIdSlot, boneIdOffset; // vertexBoneIds (u8x4, unscaled)
@@ -931,6 +932,13 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
                     out->members[out->memberCount].offset = mo;
                     out->memberCount++;
                 }
+                if (elemT)   // plain array: extend the block size to cover every element
+                {
+                    uint32_t stride = arrStride[T];
+                    uint32_t count  = (arrLenId[T] < bound) ? constVal[arrLenId[T]] : 0;
+                    uint32_t arrEnd = mo + count*stride;
+                    if (arrEnd > maxOff) maxOff = arrEnd;
+                }
             }
             out->blockSize = maxOff + 64;   // conservative tail padding (largest member is a mat4)
         }
@@ -1184,7 +1192,6 @@ static void vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh, bool in
         {
             int unit = sh->bindingUnit[b];
             if (unit >= 0 && unit < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) tex = VKRL.State.activeTextureSlots[unit];
-            if (tex == 0 && unit >= 1 && unit <= 4) tex = VKRL.State.samplerTextures[unit - 1];   // rlSetUniformSampler registration
             if (tex == 0 && b == 0) tex = VKRL.State.currentTextureSlot;   // mesh diffuse fallback
         }
         if (tex == 0 || tex >= VKRL_MAX_TEXTURE_SLOTS || !VKRL.textureSlots[tex].view) tex = VKRL.defaultTextureSlot;
@@ -2002,6 +2009,12 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
         pc.colDiffuse[0] = pc.colDiffuse[1] = pc.colDiffuse[2] = pc.colDiffuse[3] = 1.0f;
 
+        // rlgl binds rlSetUniformSampler registrations into GL units 1..4 at flush time; the
+        // registration table is cleared at the end of every flush (GL unit state persists)
+        for (int i = 0; i < 4; i++)
+            if (VKRL.State.samplerTextures[i] > 0 && (1 + i) < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS)
+                VKRL.State.activeTextureSlots[1 + i] = VKRL.State.samplerTextures[i];
+
         vkApplyDrawState(cb);
 
         VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
@@ -2081,7 +2094,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         batch->draws[i].vertexCount = 0;
         batch->draws[i].textureId   = VKRL.defaultTextureSlot;
     }
-    for (int i = 0; i < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS; i++) VKRL.State.activeTextureSlots[i] = 0;
+    for (int i = 0; i < 4; i++) VKRL.State.samplerTextures[i] = 0;   // registrations are per-flush (rlgl)
     batch->drawCounter = 1;
 }
 
@@ -2236,11 +2249,12 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
         case 1:  a->uvSlot     = vbo; a->uvOffset     = (uint32_t)offset; break;
         case 2:  a->normalSlot = vbo; a->normalOffset = (uint32_t)offset; break;
         case 3:  a->colorSlot  = vbo; a->colorOffset  = (uint32_t)offset; break;
+        case 4:  a->tangentSlot = vbo; a->tangentOffset = (uint32_t)offset; break;
         case 5:  a->uv2Slot    = vbo; a->uv2Offset    = (uint32_t)offset; break;
         case 7:  a->boneIdSlot = vbo; a->boneIdOffset = (uint32_t)offset; break;
         case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (uint32_t)offset; break;
         case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; } break;   // mat4 columns 9..12
-        default: break;   // tangent(4)/texcoord2(5) not consumed yet
+        default: break;
     }
 }
 void rlSetVertexAttributeDivisor(unsigned int idx, int d) { (void)idx;(void)d; }
@@ -2332,22 +2346,38 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
     }
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
-    // Lightmap texcoord2 stream (binding 6) when the shader consumes it and the mesh has it
-    if (a->uv2Slot && sh->attribLocs[VKRL_ATTRIB_TEXCOORD2] >= 0)
+    // Optional texcoord2 (binding 4) and tangent (binding 5) streams when the shader consumes
+    // them and the mesh provides them
+    bool wantUV2 = (a->uv2Slot != 0)     && (sh->attribLocs[VKRL_ATTRIB_TEXCOORD2] >= 0);
+    bool wantTan = (a->tangentSlot != 0) && (sh->attribLocs[VKRL_ATTRIB_TANGENT] >= 0);
+    if (wantUV2 || wantTan)
     {
-        vk.CmdSetVertexInputEXT(cb, 0, NULL, 0, NULL);   // rebuilt below with the extra stream
-        VkVertexInputBindingDescription2EXT ubind[7];
+        VkVertexInputBindingDescription2EXT ubind[6];
         VkVertexInputAttributeDescription2EXT uattr[8];
         memcpy(ubind, vbinds, sizeof(vbinds));
         memcpy(uattr, vattrs, vattrCount*sizeof(uattr[0]));
-        ubind[4] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
-            .binding = 4, .stride = 2*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
-        uint32_t un = vattrCount;
-        uattr[un++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD2], .binding = 4, .format = VK_FORMAT_R32G32_SFLOAT };
-        vk.CmdSetVertexInputEXT(cb, 5, ubind, un, uattr);
-        vkCmdBindVertexBuffers(cb, 4, 1,
-            (VkBuffer[]){ VKRL.bufferSlots[a->uv2Slot].buffer }, (VkDeviceSize[]){ a->uv2Offset });
+        uint32_t ub = 4, un = vattrCount;
+        VkBuffer    extraBufs[2]; VkDeviceSize extraOffs[2]; uint32_t extraCount = 0;
+        if (wantUV2)
+        {
+            ubind[ub] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+                .binding = ub, .stride = 2*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+            uattr[un++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+                .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD2], .binding = ub, .format = VK_FORMAT_R32G32_SFLOAT };
+            extraBufs[extraCount] = VKRL.bufferSlots[a->uv2Slot].buffer; extraOffs[extraCount] = a->uv2Offset;
+            ub++; extraCount++;
+        }
+        if (wantTan)
+        {
+            ubind[ub] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+                .binding = ub, .stride = 4*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+            uattr[un++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+                .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TANGENT], .binding = ub, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
+            extraBufs[extraCount] = VKRL.bufferSlots[a->tangentSlot].buffer; extraOffs[extraCount] = a->tangentOffset;
+            ub++; extraCount++;
+        }
+        vk.CmdSetVertexInputEXT(cb, ub, ubind, un, uattr);
+        vkCmdBindVertexBuffers(cb, 4, extraCount, extraBufs, extraOffs);
     }
 
     // GPU skinning: bone id/weight streams when the shader consumes them and the mesh has them
