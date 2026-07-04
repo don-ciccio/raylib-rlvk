@@ -788,8 +788,9 @@ typedef struct VkRlSpvReflection {
     struct { char name[64]; uint32_t offset; } members[VKRL_MAX_SHADER_UNIFORMS];
     struct { char name[64]; int binding; }     samplers[VKRL_MAX_TEXTURE_UNITS];
     struct { char name[64]; int location; }    inputs[16];
+    struct { char name[64]; int location; }    outputs[16];
     uint32_t blockBinding, blockSize;
-    int      memberCount, samplerCount, inputCount;
+    int      memberCount, samplerCount, inputCount, outputCount;
     bool     hasBlock;
 } VkRlSpvReflection;
 
@@ -800,7 +801,7 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
         SpvOpConstant = 43, SpvOpTypePointer = 32, SpvOpVariable = 59,
         SpvOpDecorate = 71, SpvOpMemberDecorate = 72,
         SpvDecorationArrayStride = 6, SpvDecorationLocation = 30, SpvDecorationBinding = 33, SpvDecorationOffset = 35,
-        SpvStorageUniformConstant = 0, SpvStorageInput = 1, SpvStorageUniform = 2,
+        SpvStorageUniformConstant = 0, SpvStorageInput = 1, SpvStorageUniform = 2, SpvStorageOutput = 3,
     };
     memset(out, 0, sizeof(*out));
     if (wordCount < 5 || spv[0] != 0x07230203) return;
@@ -946,6 +947,15 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
                 out->inputCount++;
             }
         }
+        else if (vars[v].storage == SpvStorageOutput && idLoc[vars[v].id] >= 0)
+        {
+            if (name && name[0] && strncmp(name, "gl_", 3) != 0 && out->outputCount < 16)
+            {
+                strncpy(out->outputs[out->outputCount].name, name, 63);
+                out->outputs[out->outputCount].location = idLoc[vars[v].id];
+                out->outputCount++;
+            }
+        }
     }
     #undef VKRL_FIND_STRUCT
     #undef VKRL_MEMBER_NAME
@@ -1038,6 +1048,49 @@ static void vkCanonicalizeInputLocations(uint32_t *spv, size_t wordCount)
         {
             int loc = vkCanonicalAttribLocation(idName[a[0]]);
             if (loc >= 0) a[2] = (uint32_t)loc;
+        }
+        i += len;
+    }
+    RL_FREE(idName); RL_FREE(isInput);
+}
+
+// GL links VS->FS varyings BY NAME; separately-compiled SPIR-V stages match BY LOCATION and
+// glslang's auto-map assigns declaration-order locations, which diverge when the FS declares
+// extra/reordered inputs. Rewrite each named FS input's Location to the same-named VS output's
+// location (unmatched inputs move above the used range so they can't alias a real varying).
+static void vkMatchStageInterface(uint32_t *fsSpv, size_t wordCount, const VkRlSpvReflection *vsRef)
+{
+    enum { SpvOpName = 5, SpvOpVariable = 59, SpvOpDecorate = 71,
+           SpvDecorationLocation = 30, SpvStorageInput = 1 };
+    if (wordCount < 5 || fsSpv[0] != 0x07230203) return;
+    uint32_t bound = fsSpv[3];
+    const char **idName    = (const char **)RL_CALLOC(bound, sizeof(char *));
+    unsigned char *isInput = (unsigned char *)RL_CALLOC(bound, 1);
+
+    size_t i = 5;
+    while (i < wordCount)
+    {
+        uint32_t w = fsSpv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        const uint32_t *a = fsSpv + i + 1;
+        if (op == SpvOpName && a[0] < bound) idName[a[0]] = (const char *)&a[1];
+        else if (op == SpvOpVariable && a[2] == SpvStorageInput && a[1] < bound) isInput[a[1]] = 1;
+        i += len;
+    }
+    int freeLoc = 16;   // park unmatched inputs above any real varying
+    i = 5;
+    while (i < wordCount)
+    {
+        uint32_t w = fsSpv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        uint32_t *a = fsSpv + i + 1;
+        if (op == SpvOpDecorate && a[1] == SpvDecorationLocation && a[0] < bound && isInput[a[0]] &&
+            idName[a[0]] && strncmp(idName[a[0]], "gl_", 3) != 0)
+        {
+            int matched = -1;
+            for (int o = 0; o < vsRef->outputCount; o++)
+                if (strcmp(vsRef->outputs[o].name, idName[a[0]]) == 0) { matched = vsRef->outputs[o].location; break; }
+            a[2] = (matched >= 0) ? (uint32_t)matched : (uint32_t)freeLoc++;
         }
         i += len;
     }
@@ -2989,10 +3042,12 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     if (!vkCompileGlsl(fsCode, 1, &fsSpv, &fsWords)) { RL_FREE(vsSpv); if (patchedFs) RL_FREE(patchedFs); return VKRL.defaultShaderSlot; }
     if (patchedFs) RL_FREE(patchedFs);
 
-    // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), then reflect
+    // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), reflect the
+    // VS, then rewrite the FS's input locations to match the VS outputs BY NAME (GL link rules)
     vkCanonicalizeInputLocations(vsSpv, vsWords);
     VkRlSpvReflection vsRef, fsRef;
     vkReflectSpv(vsSpv, vsWords, &vsRef);
+    vkMatchStageInterface(fsSpv, fsWords, &vsRef);
     vkReflectSpv(fsSpv, fsWords, &fsRef);
 
     // Linked VS + FS shader objects against the shared pipeline layout
