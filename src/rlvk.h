@@ -564,8 +564,10 @@ typedef struct rlvkData {
     struct {
         uint32_t        fbSlot;
         uint32_t        width, height;
+        uint32_t        colorCount;     // color attachments in the open scope (swapchain = 1)
         bool            flipY;
     } scope;
+    uint32_t                blitReadFb;         // rlBindFramebuffer(RL_READ_FRAMEBUFFER, ...) source
 
     bool                    frameActive;        // a swapchain image is acquired and the render scope is open
     bool                    frameConsumed;      // rlReadScreenPixels already ended+presented this frame
@@ -1582,24 +1584,29 @@ void rlDisableShader(void) { VKRL.State.currentShaderSlot = VKRL.defaultShaderSl
 // was already flushed by raylib's BeginTextureMode/EndTextureMode before this is called.
 void rlEnableFramebuffer(unsigned int id)
 {
-    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG enableFB id=%u cur=%u FA=%d fc=%llu", id, VKRL.State.currentFramebufferSlot, (int)VKRL.frameActive, (unsigned long long)VKRL.frameCounter);
-    if (id == VKRL.State.currentFramebufferSlot) return;
     VKRL.State.currentFramebufferSlot = id;
     if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
+    if (VKRL.scope.fbSlot == id && VKRL.frameActive) return;   // this framebuffer's scope is already open
 
     vkBeginFrame();                     // ensure a frame is active (opens the swapchain scope)
     if (!VKRL.frameActive) return;
     uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
     VkCommandBuffer cb = VKRL.cmdBufs[fi];
     VkRlFramebufferSlot *f = &VKRL.fbSlots[id];
-    VkRlTextureSlot *color = (f->colorCount > 0) ? &VKRL.textureSlots[f->colorTextures[0]] : NULL;
-    if (color && !color->image) color = NULL;
+    uint32_t colorCount = 0;
+    VkRlTextureSlot *colors[8] = { 0 };
+    for (uint32_t c = 0; c < f->colorCount && c < 8; c++)
+    {
+        VkRlTextureSlot *t = &VKRL.textureSlots[f->colorTextures[c]];
+        if (t->image) colors[colorCount++] = t;
+    }
+    VkRlTextureSlot *color = colorCount ? colors[0] : NULL;
     VkRlTextureSlot *fbDepth = f->hasDepth ? &VKRL.textureSlots[f->depthTexture] : NULL;
     if (!color && !(fbDepth && fbDepth->image)) return;   // nothing attached yet
 
     vk.CmdEndRendering(cb);
 
-    if (color)
+    for (uint32_t c = 0; c < colorCount; c++)
     {
         // Color texture: SHADER_READ_ONLY (its resting state) -> COLOR_ATTACHMENT
         vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -1613,11 +1620,11 @@ void rlEnableFramebuffer(unsigned int id)
                 .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .image            = color->image,
+                .image            = colors[c]->image,
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             },
         });
-        color->currentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colors[c]->currentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
 
     VkRlTextureSlot *depth = fbDepth;
@@ -1649,18 +1656,21 @@ void rlEnableFramebuffer(unsigned int id)
     // color attachment at all; depth must be STORED so it can be sampled afterwards.
     int fbW = color ? color->width : depth->width;
     int fbH = color ? color->height : depth->height;
+    VkRenderingAttachmentInfo colorInfos[8];
+    for (uint32_t c = 0; c < colorCount; c++)
+        colorInfos[c] = (VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = colors[c]->view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        };
     vk.CmdBeginRendering(cb, &(VkRenderingInfo){
         VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea           = { { 0, 0 }, { (uint32_t)fbW, (uint32_t)fbH } },
         .layerCount           = 1,
-        .colorAttachmentCount = color ? 1u : 0u,
-        .pColorAttachments    = color ? &(VkRenderingAttachmentInfo){
-            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = color->view,
-            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
-            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
-        } : NULL,
+        .colorAttachmentCount = colorCount,
+        .pColorAttachments    = colorCount ? colorInfos : NULL,
         .pDepthAttachment     = (depth && depth->image) ? &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView   = depth->view,
@@ -1673,27 +1683,27 @@ void rlEnableFramebuffer(unsigned int id)
     VKRL.scope.fbSlot = id;
     VKRL.scope.width  = (uint32_t)fbW;
     VKRL.scope.height = (uint32_t)fbH;
+    VKRL.scope.colorCount = colorCount;
     VKRL.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
 }
 
 // Back to the swapchain scope; the render texture becomes sampleable again
 void rlDisableFramebuffer(void)
 {
-    uint32_t id = VKRL.State.currentFramebufferSlot;
-    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG disableFB id=%u FA=%d fc=%llu", id, (int)VKRL.frameActive, (unsigned long long)VKRL.frameCounter);
+    uint32_t id = VKRL.scope.fbSlot;   // the scope actually open (bookkeeping may be stale)
     VKRL.State.currentFramebufferSlot = 0;
     if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS || !VKRL.frameActive) return;
 
     uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
     VkCommandBuffer cb = VKRL.cmdBufs[fi];
     VkRlFramebufferSlot *f = &VKRL.fbSlots[id];
-    VkRlTextureSlot *color = (f->colorCount > 0) ? &VKRL.textureSlots[f->colorTextures[0]] : NULL;
-    if (color && !color->image) color = NULL;
 
     vk.CmdEndRendering(cb);
 
-    if (color)
+    for (uint32_t c = 0; c < f->colorCount && c < 8; c++)
     {
+        VkRlTextureSlot *color = &VKRL.textureSlots[f->colorTextures[c]];
+        if (!color->image || color->currentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) continue;
         vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
             VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1,
@@ -1762,13 +1772,126 @@ void rlDisableFramebuffer(void)
     VKRL.scope.fbSlot = 0;
     VKRL.scope.width  = VKRL.swapchainExtent.width;
     VKRL.scope.height = VKRL.swapchainExtent.height;
+    VKRL.scope.colorCount = 1;
     VKRL.scope.flipY  = true;
     if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (unsigned long long)VKRL.frameCounter, VKRL.currentImageIndex);
 }
 unsigned int rlGetActiveFramebuffer(void)        { return VKRL.State.currentFramebufferSlot; }
 void rlActiveDrawBuffers(int count)              { (void)count; }
-void rlBlitFramebuffer(int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int mask) { (void)sx;(void)sy;(void)sw;(void)sh;(void)dx;(void)dy;(void)dw;(void)dh;(void)mask; }
-void rlBindFramebuffer(unsigned int target, unsigned int fb) { (void)target; rlEnableFramebuffer(fb); }
+// Depth-only blit (GL_DEPTH_BUFFER_BIT) from the READ framebuffer's depth texture into the
+// current scope's depth target — deferred rendering copies gbuffer depth to the backbuffer so
+// forward geometry depth-tests against it. Color blits unimplemented (nothing exercises them).
+void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh, int mask)
+{
+    (void)sx; (void)sy; (void)dx; (void)dy;
+    if (!(mask & 0x00000100)) return;                     // GL_DEPTH_BUFFER_BIT only
+    if (!VKRL.frameActive || VKRL.blitReadFb == 0 || VKRL.blitReadFb >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
+    VkRlFramebufferSlot *src = &VKRL.fbSlots[VKRL.blitReadFb];
+    if (!src->hasDepth) return;
+    VkRlTextureSlot *srcDepth = &VKRL.textureSlots[src->depthTexture];
+    if (!srcDepth->image) return;
+    if (VKRL.scope.fbSlot != 0) return;                   // only swapchain destination exercised
+
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    uint32_t imageIndex = VKRL.currentImageIndex;
+
+    vk.CmdEndRendering(cb);
+
+    // src depth (whatever state it rests in) -> TRANSFER_SRC; dst frame depth -> TRANSFER_DST
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 2,
+        .pImageMemoryBarriers = (VkImageMemoryBarrier2[]){
+            {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .srcAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .dstAccessMask    = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .oldLayout        = srcDepth->currentLayout,
+                .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .image            = srcDepth->image,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+            {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .srcAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .dstAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .image            = VKRL.depthImage[fi],
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+        },
+    });
+
+    vk.CmdBlitImage(cb, srcDepth->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VKRL.depthImage[fi], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+        &(VkImageBlit){
+            .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+            .srcOffsets     = { { 0, 0, 0 }, { sw, sh, 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+            .dstOffsets     = { { 0, 0, 0 }, { dw, dh, 1 } },
+        }, VK_FILTER_NEAREST);
+
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 2,
+        .pImageMemoryBarriers = (VkImageMemoryBarrier2[]){
+            {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .srcAccessMask    = VK_ACCESS_2_TRANSFER_READ_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .image            = srcDepth->image,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+            {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_BLIT_BIT,
+                .srcAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .image            = VKRL.depthImage[fi],
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+        },
+    });
+    srcDepth->currentLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+
+    // Resume the swapchain scope preserving content (color LOAD + depth LOAD)
+    vk.CmdBeginRendering(cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.swapchainViews[imageIndex],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        },
+        .pDepthAttachment     = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.depthView[fi],
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        },
+    });
+    VKRL.blitReadFb = 0;
+}
+void rlBindFramebuffer(unsigned int target, unsigned int fb)
+{
+    if (target == RL_READ_FRAMEBUFFER) VKRL.blitReadFb = fb;      // source for rlBlitFramebuffer
+    else if (fb == 0) rlDisableFramebuffer();
+    else rlEnableFramebuffer(fb);
+}
 
 void rlEnableColorBlend(void)         { VKRL.State.colorBlendEnabled = true; }
 void rlDisableColorBlend(void)        { VKRL.State.colorBlendEnabled = false; }
@@ -1816,14 +1939,15 @@ void rlClearScreenBuffers(void)
         hasColor = (f->colorCount > 0) && VKRL.textureSlots[f->colorTextures[0]].image;
         hasDepth = f->hasDepth && VKRL.textureSlots[f->depthTexture].image;
     }
-    VkClearAttachment clears[2];
+    VkClearAttachment clears[9];
     uint32_t clearCount = 0;
-    if (hasColor) clears[clearCount++] = (VkClearAttachment){
-        .aspectMask      = VK_IMAGE_ASPECT_COLOR_BIT,
-        .colorAttachment = 0,
-        .clearValue      = { .color = { .float32 = {
-            VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
-            VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } } };
+    if (hasColor) for (uint32_t c = 0; c < VKRL.scope.colorCount && c < 8; c++)
+        clears[clearCount++] = (VkClearAttachment){
+            .aspectMask      = VK_IMAGE_ASPECT_COLOR_BIT,
+            .colorAttachment = c,
+            .clearValue      = { .color = { .float32 = {
+                VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
+                VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } } };
     if (hasDepth) clears[clearCount++] = (VkClearAttachment){
         .aspectMask      = VK_IMAGE_ASPECT_DEPTH_BIT,
         .clearValue      = { .depthStencil = { 1.0f, 0 } } };
@@ -2726,7 +2850,8 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
             .extent        = { (uint32_t)width, (uint32_t)height, 1 },
             .mipLevels     = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling        = VK_IMAGE_TILING_OPTIMAL,
-            .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+                           | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         }, VK_ALLOC, &t->image));
     VkMemoryRequirements req;
@@ -3279,6 +3404,7 @@ bool rlFramebufferComplete(unsigned int fb)
 {
     if (fb == 0 || fb >= VKRL_MAX_FRAMEBUFFER_SLOTS) return false;
     VkRlFramebufferSlot *f = &VKRL.fbSlots[fb];
+    rlDisableFramebuffer();   // rlgl unbinds the framebuffer after the completeness check
     return f->inUse && (f->colorCount > 0 || f->hasDepth);
 }
 
@@ -3683,7 +3809,55 @@ void rlSetMatrixViewOffsetStereo(Matrix r, Matrix l) { VKRL.State.viewOffsetSter
 //==================================================================================
 
 void rlLoadDrawCube(void) {}
-void rlLoadDrawQuad(void) {}
+// Draw a fullscreen NDC quad (interleaved pos3+uv2, triangle strip) with the CURRENT shader —
+// used by post-processing / deferred lighting passes. The quad VBO is created once and cached.
+void rlLoadDrawQuad(void)
+{
+    if (!isGpuReady) return;
+    static const float quadVerts[] = {
+        -1.0f,  1.0f, 0.0f,   0.0f, 1.0f,
+        -1.0f, -1.0f, 0.0f,   0.0f, 0.0f,
+         1.0f,  1.0f, 0.0f,   1.0f, 1.0f,
+         1.0f, -1.0f, 0.0f,   1.0f, 0.0f,
+    };
+    static uint32_t quadVbo = 0;
+    if (quadVbo == 0) quadVbo = vkCreateVBO(quadVerts, (int)sizeof(quadVerts), false);
+    if (quadVbo == VKRL_INVALID_SLOT) return;
+
+    vkBeginFrame();
+    if (!VKRL.frameActive) return;
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+
+    vkApplyDrawState(cb);
+    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+    vk.CmdBindShadersEXT(cb, 2,
+        (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
+        (VkShaderEXT[]){ sh->vert, sh->frag });
+
+    // Interleaved pos+uv from one binding, at the shader's reflected locations
+    VkVertexInputAttributeDescription2EXT qattrs[2]; uint32_t qn = 0;
+    if (sh->attribLocs[VKRL_ATTRIB_POSITION] >= 0)
+        qattrs[qn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0 };
+    if (sh->attribLocs[VKRL_ATTRIB_TEXCOORD] >= 0)
+        qattrs[qn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD], .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 3*sizeof(float) };
+    vk.CmdSetVertexInputEXT(cb,
+        1, (VkVertexInputBindingDescription2EXT[]){
+            { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 5*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
+        }, qn, qattrs);
+    vkCmdBindVertexBuffers(cb, 0, 1,
+        (VkBuffer[]){ VKRL.bufferSlots[quadVbo].buffer }, (VkDeviceSize[]){ 0 });
+
+    if (sh->usesUbo)
+    {
+        vkBindShaderUbos(cb, sh);
+        vkBindShaderSamplers(cb, sh, true);
+    }
+    vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+    vk.CmdDraw(cb, 4, 1, 0, 0);
+}
 
 //==================================================================================
 // Internal helpers — Vulkan setup
@@ -4095,11 +4269,18 @@ static void vkApplyDrawState(VkCommandBuffer cb)
             break;
         default: break;
     }
-    vk.CmdSetColorBlendEnableEXT(cb, 0, 1, (VkBool32[]){ VK_TRUE });
-    vk.CmdSetColorBlendEquationEXT(cb, 0, 1, &be);
-    vk.CmdSetColorWriteMaskEXT(cb, 0, 1, (VkColorComponentFlags[]){
-        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT });
+    uint32_t caCount = (VKRL.scope.colorCount > 0) ? VKRL.scope.colorCount : 1;
+    VkBool32 blendOn[8]; VkColorBlendEquationEXT eqs[8]; VkColorComponentFlags masks[8];
+    for (uint32_t a = 0; a < caCount && a < 8; a++)
+    {
+        blendOn[a] = VK_TRUE;
+        eqs[a]     = be;
+        masks[a]   = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                     VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    }
+    vk.CmdSetColorBlendEnableEXT(cb, 0, caCount, blendOn);
+    vk.CmdSetColorBlendEquationEXT(cb, 0, caCount, eqs);
+    vk.CmdSetColorWriteMaskEXT(cb, 0, caCount, masks);
 
     // GL-style [-1,1] clip-z accepted natively — user gl_Position code needs no remap
     vk.CmdSetDepthClipNegativeOneToOneEXT(cb, VK_TRUE);
@@ -4341,7 +4522,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                 .extent        = { extent.width, extent.height, 1 },
                 .mipLevels     = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
                 .tiling        = VK_IMAGE_TILING_OPTIMAL,
-                .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             }, VK_ALLOC, &VKRL.depthImage[i]));
 
@@ -4462,6 +4643,7 @@ static void vkBeginFrame(void)
     VKRL.scope.fbSlot = 0;
     VKRL.scope.width  = VKRL.swapchainExtent.width;
     VKRL.scope.height = VKRL.swapchainExtent.height;
+    VKRL.scope.colorCount = 1;
     VKRL.scope.flipY  = true;
 
     VKRL.frameActive = true;
