@@ -255,6 +255,9 @@ enum {
     VKRL_ATTRIB_COLOR,
     VKRL_ATTRIB_TANGENT,
     VKRL_ATTRIB_TEXCOORD2,
+    VKRL_ATTRIB_INSTANCE_TX,    // mat4 instanceTransform (4 consecutive locations, instance rate)
+    VKRL_ATTRIB_BONEIDS,
+    VKRL_ATTRIB_BONEWEIGHTS,
     VKRL_ATTRIB_COUNT,
 };
 
@@ -477,6 +480,9 @@ typedef struct VkRlVertexArray {
     uint32_t            uvSlot,     uvOffset;
     uint32_t            normalSlot, normalOffset;
     uint32_t            colorSlot,  colorOffset;
+    uint32_t            instSlot,   instOffset;   // mat4 instanceTransform stream (instance rate)
+    uint32_t            boneIdSlot, boneIdOffset; // vertexBoneIds (u8x4, unscaled)
+    uint32_t            boneWtSlot, boneWtOffset; // vertexBoneWeights (f32x4)
     uint32_t            indexSlot;      // bufferSlots[] id holding the index buffer (0 = none)
     bool                inUse;
 } VkRlVertexArray;
@@ -919,6 +925,59 @@ static VkBlendOp vkBlendOpFromGL(int gleq)
     }
 }
 
+// Canonical raylib attribute LOCATIONS (mirrors rlgl's glBindAttribLocation calls)
+static int vkCanonicalAttribLocation(const char *name)
+{
+    if (strcmp(name, "vertexPosition")    == 0) return 0;   // RL_DEFAULT_SHADER_ATTRIB_LOCATION_POSITION
+    if (strcmp(name, "vertexTexCoord")    == 0) return 1;
+    if (strcmp(name, "vertexNormal")      == 0) return 2;
+    if (strcmp(name, "vertexColor")       == 0) return 3;
+    if (strcmp(name, "vertexTangent")     == 0) return 4;
+    if (strcmp(name, "vertexTexCoord2")   == 0) return 5;
+    if (strcmp(name, "vertexBoneIds")     == 0) return 7;   // RL_DEFAULT_SHADER_ATTRIB_LOCATION_BONEINDICES
+    if (strcmp(name, "vertexBoneWeights") == 0) return 8;
+    if (strcmp(name, "instanceTransform") == 0) return 9;   // mat4: locations 9..12
+    return -1;
+}
+
+// Rewrite the VS SPIR-V's input Location decorations so named raylib attributes land at their
+// canonical locations — the exact equivalent of rlgl's glBindAttribLocation before linking.
+// (glslang's auto-map assigns declaration-order locations, which differ per shader.)
+static void vkCanonicalizeInputLocations(uint32_t *spv, size_t wordCount)
+{
+    enum { SpvOpName = 5, SpvOpTypePointer = 32, SpvOpVariable = 59, SpvOpDecorate = 71,
+           SpvDecorationLocation = 30, SpvStorageInput = 1 };
+    if (wordCount < 5 || spv[0] != 0x07230203) return;
+    uint32_t bound = spv[3];
+    const char **idName  = (const char **)RL_CALLOC(bound, sizeof(char *));
+    unsigned char *isInput = (unsigned char *)RL_CALLOC(bound, 1);
+
+    size_t i = 5;
+    while (i < wordCount)
+    {
+        uint32_t w = spv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        const uint32_t *a = spv + i + 1;
+        if (op == SpvOpName && a[0] < bound) idName[a[0]] = (const char *)&a[1];
+        else if (op == SpvOpVariable && a[2] == SpvStorageInput && a[1] < bound) isInput[a[1]] = 1;
+        i += len;
+    }
+    i = 5;
+    while (i < wordCount)
+    {
+        uint32_t w = spv[i]; uint32_t op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        uint32_t *a = spv + i + 1;
+        if (op == SpvOpDecorate && a[1] == SpvDecorationLocation && a[0] < bound && isInput[a[0]] && idName[a[0]])
+        {
+            int loc = vkCanonicalAttribLocation(idName[a[0]]);
+            if (loc >= 0) a[2] = (uint32_t)loc;
+        }
+        i += len;
+    }
+    RL_FREE(idName); RL_FREE(isInput);
+}
+
 static int vkCanonicalAttribIndex(const char *name)
 {
     if (strcmp(name, "vertexPosition")  == 0) return VKRL_ATTRIB_POSITION;
@@ -927,6 +986,9 @@ static int vkCanonicalAttribIndex(const char *name)
     if (strcmp(name, "vertexColor")     == 0) return VKRL_ATTRIB_COLOR;
     if (strcmp(name, "vertexTangent")   == 0) return VKRL_ATTRIB_TANGENT;
     if (strcmp(name, "vertexTexCoord2") == 0) return VKRL_ATTRIB_TEXCOORD2;
+    if (strcmp(name, "instanceTransform") == 0) return VKRL_ATTRIB_INSTANCE_TX;
+    if (strcmp(name, "vertexBoneIds")     == 0) return VKRL_ATTRIB_BONEIDS;
+    if (strcmp(name, "vertexBoneWeights") == 0) return VKRL_ATTRIB_BONEWEIGHTS;
     return -1;
 }
 
@@ -2002,13 +2064,20 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
     if (!vao || vao >= VKRL_MAX_VAO_SLOTS) return;
     VkRlVertexArray *a = &VKRL.vertexArrays[vao];
     uint32_t vbo = (VKRL.State.currentVBO < VKRL_MAX_BUFFER_SLOTS) ? VKRL.State.currentVBO : 0;
-    switch (idx)   // idx is raylib's canonical attribute location
+
+    // idx is a canonical raylib attribute LOCATION: shaders are compiled with canonicalized
+    // locations (vkCanonicalizeInputLocations), so UploadMesh's fixed constants and DrawMesh's
+    // reflected shader locs are the same numbers — exact rlgl/glBindAttribLocation semantics.
+    switch (idx)
     {
-        case VKRL_ALOC_POSITION: a->posSlot    = vbo; a->posOffset    = (uint32_t)offset; break;
-        case VKRL_ALOC_TEXCOORD: a->uvSlot     = vbo; a->uvOffset     = (uint32_t)offset; break;
-        case VKRL_ALOC_NORMAL:   a->normalSlot = vbo; a->normalOffset = (uint32_t)offset; break;
-        case VKRL_ALOC_COLOR:    a->colorSlot  = vbo; a->colorOffset  = (uint32_t)offset; break;
-        default: break;   // tangent/texcoord2/bones not consumed yet
+        case 0:  a->posSlot    = vbo; a->posOffset    = (uint32_t)offset; break;
+        case 1:  a->uvSlot     = vbo; a->uvOffset     = (uint32_t)offset; break;
+        case 2:  a->normalSlot = vbo; a->normalOffset = (uint32_t)offset; break;
+        case 3:  a->colorSlot  = vbo; a->colorOffset  = (uint32_t)offset; break;
+        case 7:  a->boneIdSlot = vbo; a->boneIdOffset = (uint32_t)offset; break;
+        case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (uint32_t)offset; break;
+        case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; } break;   // mat4 columns 9..12
+        default: break;   // tangent(4)/texcoord2(5) not consumed yet
     }
 }
 void rlSetVertexAttributeDivisor(unsigned int idx, int d) { (void)idx;(void)d; }
@@ -2018,7 +2087,7 @@ void rlSetVertexAttributeDefault(int loc, const void *v, int t, int c) { (void)l
 // raylib's canonical locations; mvp/colDiffuse come from the uniforms captured by rlSetUniform*.
 // Missing uv/color attributes are satisfied by the divisor-0 broadcast trick (instance-rate
 // binding that never advances, reading a constant from the dummy attribute buffer).
-static void vkDrawMesh(int offset, int count, bool indexed)
+static void vkDrawMesh(int offset, int count, bool indexed, int instances)
 {
     if (!isGpuReady) return;
     uint32_t vao = VKRL.State.currentVAO;
@@ -2100,17 +2169,59 @@ static void vkDrawMesh(int offset, int count, bool indexed)
     vkPushTexture(cb, 0, VKRL.State.currentTextureSlot);
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
+    // GPU skinning: bone id/weight streams when the shader consumes them and the mesh has them
+    if (a->boneIdSlot && sh->attribLocs[VKRL_ATTRIB_BONEIDS] >= 0 &&
+        a->boneWtSlot && sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS] >= 0)
+    {
+        VkVertexInputBindingDescription2EXT bbind[6];
+        VkVertexInputAttributeDescription2EXT battr[8];
+        memcpy(bbind, vbinds, sizeof(vbinds));
+        memcpy(battr, vattrs, vattrCount*sizeof(battr[0]));
+        bbind[4] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+            .binding = 4, .stride = 4, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+        bbind[5] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+            .binding = 5, .stride = 4*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+        uint32_t bn = vattrCount;
+        battr[bn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_BONEIDS], .binding = 4, .format = VK_FORMAT_R8G8B8A8_USCALED };
+        battr[bn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS], .binding = 5, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
+        vk.CmdSetVertexInputEXT(cb, 6, bbind, bn, battr);
+        vkCmdBindVertexBuffers(cb, 4, 2,
+            (VkBuffer[]){ VKRL.bufferSlots[a->boneIdSlot].buffer, VKRL.bufferSlots[a->boneWtSlot].buffer },
+            (VkDeviceSize[]){ a->boneIdOffset, a->boneWtOffset });
+    }
+
+    // mat4 instanceTransform: 4 vec4 columns at consecutive locations, one binding at instance rate
+    if (instances > 1 && a->instSlot && sh->attribLocs[VKRL_ATTRIB_INSTANCE_TX] >= 0)
+    {
+        uint32_t base = (uint32_t)sh->attribLocs[VKRL_ATTRIB_INSTANCE_TX];
+        VkVertexInputBindingDescription2EXT ibind[5];
+        VkVertexInputAttributeDescription2EXT iattr[8];
+        memcpy(ibind, vbinds, sizeof(vbinds));
+        memcpy(iattr, vattrs, vattrCount*sizeof(iattr[0]));
+        ibind[4] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
+            .binding = 4, .stride = 16*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE, .divisor = 1 };
+        uint32_t n = vattrCount;
+        for (uint32_t col = 0; col < 4; col++)
+            iattr[n++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+                .location = base + col, .binding = 4, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = col*16 };
+        vk.CmdSetVertexInputEXT(cb, 5, ibind, n, iattr);
+        vkCmdBindVertexBuffers(cb, 4, 1,
+            (VkBuffer[]){ VKRL.bufferSlots[a->instSlot].buffer }, (VkDeviceSize[]){ a->instOffset });
+    }
+
     if (indexed && a->indexSlot && a->indexSlot < VKRL_MAX_BUFFER_SLOTS)
     {
         vk.CmdBindIndexBuffer2(cb, VKRL.bufferSlots[a->indexSlot].buffer, 0, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT16);
-        vk.CmdDrawIndexed(cb, count, 1, offset, 0, 0);
+        vk.CmdDrawIndexed(cb, count, (instances > 0) ? instances : 1, offset, 0, 0);
     }
-    else vk.CmdDraw(cb, count, 1, offset, 0);
+    else vk.CmdDraw(cb, count, (instances > 0) ? instances : 1, offset, 0);
 }
-void rlDrawVertexArray(int offset, int count)                        { vkDrawMesh(offset, count, false); }
-void rlDrawVertexArrayElements(int offset, int count, const void *b)  { (void)b; vkDrawMesh(offset, count, true); }
-void rlDrawVertexArrayInstanced(int o, int c, int i)                  { (void)o;(void)c;(void)i; }
-void rlDrawVertexArrayElementsInstanced(int o, int c, const void *b, int i) { (void)o;(void)c;(void)b;(void)i; }
+void rlDrawVertexArray(int offset, int count)                        { vkDrawMesh(offset, count, false, 1); }
+void rlDrawVertexArrayElements(int offset, int count, const void *b)  { (void)b; vkDrawMesh(offset, count, true, 1); }
+void rlDrawVertexArrayInstanced(int offset, int count, int instances)  { vkDrawMesh(offset, count, false, instances); }
+void rlDrawVertexArrayElementsInstanced(int offset, int count, const void *b, int instances) { (void)b; vkDrawMesh(offset, count, true, instances); }
 
 //==================================================================================
 // Module Functions Definition - Textures
@@ -2626,6 +2737,8 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     if (!vkCompileGlsl(vsCode, 0, &vsSpv, &vsWords)) return VKRL.defaultShaderSlot;
     if (!vkCompileGlsl(fsCode, 1, &fsSpv, &fsWords)) { RL_FREE(vsSpv); return VKRL.defaultShaderSlot; }
 
+    // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), then reflect
+    vkCanonicalizeInputLocations(vsSpv, vsWords);
     VkRlSpvReflection vsRef, fsRef;
     vkReflectSpv(vsSpv, vsWords, &vsRef);
     vkReflectSpv(fsSpv, fsWords, &fsRef);
