@@ -701,6 +701,7 @@ void InitWindow(int width, int height, const char *title)
 #if defined(GRAPHICS_API_VULKAN_14)
     // Vulkan: create the window surface + swapchain now that the instance exists (rlglInit created it),
     // so the swapchain is ready before the first frame is rendered/captured
+    if ((CORE.Window.flags & FLAG_MSAA_4X_HINT) > 0) rlvkSetMsaaSamples(4);
     InitVulkanSurface();
 #endif
 
