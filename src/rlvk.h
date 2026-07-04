@@ -237,7 +237,7 @@ __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *
 #endif
 // Reflected uniforms per shader (default-uniform-block members + samplers)
 #ifndef VKRL_MAX_SHADER_UNIFORMS
-    #define VKRL_MAX_SHADER_UNIFORMS     64
+    #define VKRL_MAX_SHADER_UNIFORMS     160
 #endif
 // Set-0 bindings for each stage's implicit default uniform block (gl_DefaultUniformBlock).
 // shaderc's relaxed Vulkan rules gather loose GLSL uniforms into this block; per-stage binding
@@ -794,24 +794,30 @@ typedef struct VkRlSpvReflection {
 static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflection *out)
 {
     enum {
-        SpvOpName = 5, SpvOpMemberName = 6, SpvOpTypePointer = 32, SpvOpVariable = 59,
+        SpvOpName = 5, SpvOpMemberName = 6, SpvOpTypeStruct = 30, SpvOpTypeArray = 28,
+        SpvOpConstant = 43, SpvOpTypePointer = 32, SpvOpVariable = 59,
         SpvOpDecorate = 71, SpvOpMemberDecorate = 72,
-        SpvDecorationLocation = 30, SpvDecorationBinding = 33, SpvDecorationOffset = 35,
+        SpvDecorationArrayStride = 6, SpvDecorationLocation = 30, SpvDecorationBinding = 33, SpvDecorationOffset = 35,
         SpvStorageUniformConstant = 0, SpvStorageInput = 1, SpvStorageUniform = 2,
     };
     memset(out, 0, sizeof(*out));
     if (wordCount < 5 || spv[0] != 0x07230203) return;
     uint32_t bound = spv[3];
 
-    const char **idName    = (const char **)RL_CALLOC(bound, sizeof(char *));
-    int         *idBinding = (int *)RL_MALLOC(bound*sizeof(int));
-    int         *idLoc     = (int *)RL_MALLOC(bound*sizeof(int));
-    uint32_t    *ptrType   = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));
+    const char **idName      = (const char **)RL_CALLOC(bound, sizeof(char *));
+    int         *idBinding   = (int *)RL_MALLOC(bound*sizeof(int));
+    int         *idLoc       = (int *)RL_MALLOC(bound*sizeof(int));
+    uint32_t    *ptrType     = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));
+    uint32_t    *arrElem     = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));   // OpTypeArray: element type
+    uint32_t    *arrLenId    = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));   // OpTypeArray: length const id
+    uint32_t    *arrStride   = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));   // ArrayStride decoration
+    uint32_t    *constVal    = (uint32_t *)RL_CALLOC(bound, sizeof(uint32_t));   // OpConstant value (word 3)
     for (uint32_t k = 0; k < bound; k++) { idBinding[k] = -1; idLoc[k] = -1; }
 
-    struct { uint32_t structId, member; const char *name; } mnames[128]; int mnameCount = 0;
-    struct { uint32_t structId, member, offset; }            moffs [128]; int moffCount  = 0;
+    struct { uint32_t structId, member; const char *name; } mnames[256]; int mnameCount = 0;
+    struct { uint32_t structId, member, offset; }            moffs [256]; int moffCount  = 0;
     struct { uint32_t id, ptrTypeId, storage; }              vars  [128]; int varCount   = 0;
+    struct { uint32_t id; uint32_t members[32]; uint32_t count; } structs[32]; int structCount = 0;
 
     size_t i = 5;
     while (i < wordCount)
@@ -821,21 +827,37 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
         const uint32_t *a = spv + i + 1;
         switch (op)
         {
-            case SpvOpName:      if (a[0] < bound) idName[a[0]] = (const char *)&a[1]; break;
-            case SpvOpMemberName: if (mnameCount < 128) { mnames[mnameCount].structId = a[0]; mnames[mnameCount].member = a[1]; mnames[mnameCount].name = (const char *)&a[2]; mnameCount++; } break;
+            case SpvOpName:       if (a[0] < bound) idName[a[0]] = (const char *)&a[1]; break;
+            case SpvOpMemberName: if (mnameCount < 256) { mnames[mnameCount].structId = a[0]; mnames[mnameCount].member = a[1]; mnames[mnameCount].name = (const char *)&a[2]; mnameCount++; } break;
+            case SpvOpTypeStruct:
+                if (structCount < 32)
+                {
+                    structs[structCount].id = a[0];
+                    structs[structCount].count = (len - 2 < 32) ? (len - 2) : 32;
+                    for (uint32_t m = 0; m < structs[structCount].count; m++) structs[structCount].members[m] = a[1 + m];
+                    structCount++;
+                }
+                break;
+            case SpvOpTypeArray:  if (a[0] < bound) { arrElem[a[0]] = a[1]; arrLenId[a[0]] = a[2]; } break;
+            case SpvOpConstant:   if (a[1] < bound) constVal[a[1]] = a[2]; break;
             case SpvOpTypePointer: if (a[0] < bound) ptrType[a[0]] = a[2]; break;
-            case SpvOpVariable:  if (varCount < 128) { vars[varCount].id = a[1]; vars[varCount].ptrTypeId = a[0]; vars[varCount].storage = a[2]; varCount++; } break;
+            case SpvOpVariable:   if (varCount < 128) { vars[varCount].id = a[1]; vars[varCount].ptrTypeId = a[0]; vars[varCount].storage = a[2]; varCount++; } break;
             case SpvOpDecorate:
-                if (a[1] == SpvDecorationBinding  && a[0] < bound) idBinding[a[0]] = (int)a[2];
-                if (a[1] == SpvDecorationLocation && a[0] < bound) idLoc[a[0]]     = (int)a[2];
+                if (a[1] == SpvDecorationBinding     && a[0] < bound) idBinding[a[0]] = (int)a[2];
+                if (a[1] == SpvDecorationLocation    && a[0] < bound) idLoc[a[0]]     = (int)a[2];
+                if (a[1] == SpvDecorationArrayStride && a[0] < bound) arrStride[a[0]] = a[2];
                 break;
             case SpvOpMemberDecorate:
-                if (a[2] == SpvDecorationOffset && moffCount < 128) { moffs[moffCount].structId = a[0]; moffs[moffCount].member = a[1]; moffs[moffCount].offset = a[3]; moffCount++; }
+                if (a[2] == SpvDecorationOffset && moffCount < 256) { moffs[moffCount].structId = a[0]; moffs[moffCount].member = a[1]; moffs[moffCount].offset = a[3]; moffCount++; }
                 break;
             default: break;
         }
         i += len;
     }
+
+    #define VKRL_FIND_STRUCT(_sid) ({ int _f = -1; for (int _t = 0; _t < structCount; _t++) if (structs[_t].id == (_sid)) { _f = _t; break; } _f; })
+    #define VKRL_MEMBER_NAME(_sid, _m) ({ const char *_n = NULL; for (int _t = 0; _t < mnameCount; _t++) if (mnames[_t].structId == (_sid) && mnames[_t].member == (_m)) { _n = mnames[_t].name; break; } _n; })
+    #define VKRL_MEMBER_OFF(_sid, _m)  ({ uint32_t _o = 0; for (int _t = 0; _t < moffCount; _t++) if (moffs[_t].structId == (_sid) && moffs[_t].member == (_m)) { _o = moffs[_t].offset; break; } _o; })
 
     for (int v = 0; v < varCount; v++)
     {
@@ -844,27 +866,65 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
         {
             uint32_t structId = (vars[v].ptrTypeId < bound) ? ptrType[vars[v].ptrTypeId] : 0;
             const char *structName = (structId && structId < bound) ? idName[structId] : NULL;
-            if (structName && strcmp(structName, "gl_DefaultUniformBlock") == 0)
+            if (!structName || strcmp(structName, "gl_DefaultUniformBlock") != 0) continue;
+
+            out->hasBlock = true;
+            out->blockBinding = (idBinding[vars[v].id] >= 0) ? (uint32_t)idBinding[vars[v].id] : 0;
+            int bs = VKRL_FIND_STRUCT(structId);
+            uint32_t maxOff = 0;
+            if (bs >= 0) for (uint32_t m = 0; m < structs[bs].count; m++)
             {
-                out->hasBlock = true;
-                out->blockBinding = (idBinding[vars[v].id] >= 0) ? (uint32_t)idBinding[vars[v].id] : 0;
-                uint32_t maxOff = 0;
-                for (int m = 0; m < moffCount; m++)
+                const char *mn = VKRL_MEMBER_NAME(structId, m);
+                uint32_t    mo = VKRL_MEMBER_OFF(structId, m);
+                if (mo > maxOff) maxOff = mo;
+                if (!mn) continue;
+                uint32_t T = structs[bs].members[m];
+
+                // Array of structs (e.g. "uniform Light lights[4]"): flatten to "lights[i].member",
+                // the composite names GL's glGetUniformLocation exposes and rlights.h queries.
+                uint32_t elemT = (T < bound) ? arrElem[T] : 0;
+                int es = elemT ? VKRL_FIND_STRUCT(elemT) : -1;
+                if (es >= 0)
                 {
-                    if (moffs[m].structId != structId) continue;
-                    const char *mn = NULL;
-                    for (int n = 0; n < mnameCount; n++)
-                        if (mnames[n].structId == structId && mnames[n].member == moffs[m].member) { mn = mnames[n].name; break; }
-                    if (mn && out->memberCount < VKRL_MAX_SHADER_UNIFORMS)
+                    uint32_t stride = arrStride[T];
+                    uint32_t count  = (arrLenId[T] < bound) ? constVal[arrLenId[T]] : 0;
+                    if (count > 16) count = 16;
+                    for (uint32_t e = 0; e < count; e++)
+                        for (uint32_t sm = 0; sm < structs[es].count; sm++)
+                        {
+                            const char *sn = VKRL_MEMBER_NAME(elemT, sm);
+                            if (!sn || out->memberCount >= VKRL_MAX_SHADER_UNIFORMS) continue;
+                            snprintf(out->members[out->memberCount].name, 64, "%s[%u].%s", mn, e, sn);
+                            out->members[out->memberCount].offset = mo + e*stride + VKRL_MEMBER_OFF(elemT, sm);
+                            out->memberCount++;
+                        }
+                    uint32_t arrEnd = mo + count*stride;
+                    if (arrEnd > maxOff) maxOff = arrEnd;
+                    continue;
+                }
+                // Plain struct member: flatten to "name.member"
+                int ms = (T < bound) ? VKRL_FIND_STRUCT(T) : -1;
+                if (ms >= 0 && idName[T] && strcmp(idName[T], "gl_DefaultUniformBlock") != 0)
+                {
+                    for (uint32_t sm = 0; sm < structs[ms].count; sm++)
                     {
-                        strncpy(out->members[out->memberCount].name, mn, 63);
-                        out->members[out->memberCount].offset = moffs[m].offset;
+                        const char *sn = VKRL_MEMBER_NAME(T, sm);
+                        if (!sn || out->memberCount >= VKRL_MAX_SHADER_UNIFORMS) continue;
+                        snprintf(out->members[out->memberCount].name, 64, "%s.%s", mn, sn);
+                        out->members[out->memberCount].offset = mo + VKRL_MEMBER_OFF(T, sm);
                         out->memberCount++;
                     }
-                    if (moffs[m].offset > maxOff) maxOff = moffs[m].offset;
+                    continue;
                 }
-                out->blockSize = maxOff + 64;   // conservative: largest member (mat4) after the last offset
+                // Scalar/vector/matrix or array thereof
+                if (out->memberCount < VKRL_MAX_SHADER_UNIFORMS)
+                {
+                    strncpy(out->members[out->memberCount].name, mn, 63);
+                    out->members[out->memberCount].offset = mo;
+                    out->memberCount++;
+                }
             }
+            out->blockSize = maxOff + 64;   // conservative tail padding (largest member is a mat4)
         }
         else if (vars[v].storage == SpvStorageUniformConstant && idBinding[vars[v].id] >= 0)
         {
@@ -885,8 +945,12 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
             }
         }
     }
+    #undef VKRL_FIND_STRUCT
+    #undef VKRL_MEMBER_NAME
+    #undef VKRL_MEMBER_OFF
 
     RL_FREE(idName); RL_FREE(idBinding); RL_FREE(idLoc); RL_FREE(ptrType);
+    RL_FREE(arrElem); RL_FREE(arrLenId); RL_FREE(arrStride); RL_FREE(constVal);
 }
 
 // GL blend enums -> Vulkan (rlSetBlendFactors* pass GL enums per the rlgl API contract)
@@ -992,6 +1056,8 @@ static int vkCanonicalAttribIndex(const char *name)
     return -1;
 }
 
+static void vkShaderWriteMatrixUniform(VkRlShaderSlot *sh, int loc, Matrix mat);
+
 // Write into the CPU staging of whichever stage blocks contain this uniform
 static void vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, uint32_t bytes)
 {
@@ -999,6 +1065,15 @@ static void vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, 
     VkRlUniform *u = &sh->uniforms[loc];
     if (u->vsOffset >= 0 && sh->vsStage && (uint32_t)u->vsOffset + bytes <= sh->vsBlockSize) memcpy(sh->vsStage + u->vsOffset, data, bytes);
     if (u->fsOffset >= 0 && sh->fsStage && (uint32_t)u->fsOffset + bytes <= sh->fsBlockSize) memcpy(sh->fsStage + u->fsOffset, data, bytes);
+}
+
+// Write a Matrix uniform in rlMatrixToFloat (column-major/std140) order
+static void vkShaderWriteMatrixUniform(VkRlShaderSlot *sh, int loc, Matrix mat)
+{
+    float f[16] = {
+        mat.m0, mat.m1, mat.m2, mat.m3, mat.m4, mat.m5, mat.m6, mat.m7,
+        mat.m8, mat.m9, mat.m10, mat.m11, mat.m12, mat.m13, mat.m14, mat.m15 };
+    vkShaderWriteUniform(sh, loc, f, sizeof(f));
 }
 
 // Snapshot the shader's uniform staging into the per-frame arena (glUniform semantics: each draw
@@ -1879,8 +1954,14 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             int *L = VKRL.State.currentShaderLocs;
             if (L)
             {
-                if (L[SHADER_LOC_MATRIX_MVP]    >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_MATRIX_MVP], pc.mvp, 64);
-                if (L[SHADER_LOC_COLOR_DIFFUSE] >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_COLOR_DIFFUSE], pc.colDiffuse, 16);
+                // Mirrors rlgl's rlDrawRenderBatch uniform uploads: MVP, projection, view,
+                // model (= State.transform), normal (= transpose(invert(transform))), colDiffuse
+                if (L[SHADER_LOC_MATRIX_MVP]        >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_MATRIX_MVP], pc.mvp, 64);
+                if (L[SHADER_LOC_MATRIX_PROJECTION] >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_PROJECTION], VKRL.State.projection);
+                if (L[SHADER_LOC_MATRIX_VIEW]       >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_VIEW], VKRL.State.modelview);
+                if (L[SHADER_LOC_MATRIX_MODEL]      >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_MODEL], VKRL.State.transform);
+                if (L[SHADER_LOC_MATRIX_NORMAL]     >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_NORMAL], matrixTranspose(matrixInvert(VKRL.State.transform)));
+                if (L[SHADER_LOC_COLOR_DIFFUSE]     >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_COLOR_DIFFUSE], pc.colDiffuse, 16);
             }
             vkBindShaderUbos(cb, sh);
             vkBindShaderSamplers(cb, sh);
