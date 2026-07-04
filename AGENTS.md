@@ -6,40 +6,38 @@ image-equivalence with the OpenGL backend across all examples.
 **Read [`rlvk-plan.md`](rlvk-plan.md) first** — it has the architecture decisions, build/test
 process, bug log, and the diagnosed remaining work. This file is the short tracker.
 
-## Current status (2026-07-03, post-pivot)
+## Current status (2026-07-04)
 
-Branch `vulkan-backend`. The pivot (real vertex input + push descriptors + depth clip control +
-runtime GLSL) is fully implemented. Stock raylib GLSL 330 — default AND custom shaders — compiles
-at runtime through shaderc relaxed Vulkan rules with SPIR-V reflection (composite uniforms
-included: "lights[0].position"), canonical attribute locations are forced by rewriting SPIR-V
-Location decorations (the Vulkan glBindAttribLocation), uniforms have exact glUniform semantics
-via per-shader staging + per-draw arena snapshots, and samplers map to GL texture units as
-push-descriptor bindings.
+Branch `vulkan-backend`. **410 / 646 image-equivalence frames pass** (9 at project start; run 20).
+Of the 218 failing frames: ~108 are <1000 px near-passes (line/curve rasterization + shader-math
+ULP tail), ~6 are crashes (2 examples), the rest are mid-range diffs under investigation.
 
-Working & verified pixel-exact: 2D/text (`core_basic_window` byte-identical), 3D + loaded models
-+ GPU skinning (`models_animation_gpu_skinning` 0 px), render textures (`core_window_letterbox`),
-blend modes (`textures_blend_modes`), custom shaders (`shaders_texture_waves` 402 px,
-`shaders_mesh_instancing` 267 px, `shaders_basic_lighting` 223603 -> 9434 px).
+The full post-pivot stack works: runtime GLSL 330 (stock default AND custom shaders via shaderc
+relaxed rules + SPIR-V reflection with composite/struct-array uniforms + canonical attribute
+locations via SPIR-V rewrite + VS->FS interface matching BY NAME + gl_FragCoord Y-flip injection +
+reserved-word sanitizer), real vertex input, push-descriptor texture units (16), UBO uniforms with
+glUniform semantics, render textures (color and DEPTH-ONLY/shadowmap), sampleable depth textures,
+cubemaps/skybox, mipmaps (CPU box filter + trilinear samplers), blend modes, scissor (clamped),
+point/wire polygon modes, instancing, GPU skinning, backface culling with per-scope winding
+(swapchain CCW / FBO CW), texture filter/wrap params, texture update/readback.
 
-Image-equivalence best measured: **324/646** (pre-framebuffer run); runs 8/9 were compromised by
-concurrent lib edits during capture — NEVER rebuild libraylib.a while a full run is capturing.
-Run 10 (clean, all features) pending at last update — see vk_diff10.log.
+Big recent fixes: stale draw-call pointer on mid-vertex flush (sheared ALL multi-flush frames),
+screenshot alpha=255 (rlgl parity), sampler unit-aliasing (rlSetUniformSampler(loc, UNIT)),
+16-unit table (MATERIAL_MAP_EMISSION at unit 5 was dropped), plain-array UBO sizing.
+Capture windows no longer steal focus (FLAG_WINDOW_UNFOCUSED under the capture define).
 
-Done since the pivot commit (77e5e307): pivot implementation (26288f3d) -> runtime GLSL
-(cc609a4e) -> framebuffers/blend/filter/update/readback (see log) -> canonical locations +
-instancing + skinning -> composite uniform reflection + full rlgl matrix uploads.
+## Remaining work
 
-## Remaining buckets
-
-- [ ] Line/curve rasterization residual (~88 near-pass frames <1000 px): Bresenham matches most,
-      curved outlines + horizontal 1px lines differ; a small pixel-budget tolerance in the diff
-      tool is likely the honest endgame for these.
-- [ ] Trig/lighting ULP residuals (shaders: waves 402 px, lighting 9434 px) — shader-compiler
-      precision differences, same tolerance question.
-- [ ] Cubemaps (`rlLoadTextureCubemap` stub) — skybox examples.
-- [ ] Compute shaders / SSBO ops (`rlLoadComputeShaderProgram`, `rlComputeShaderDispatch`).
-- [ ] Mipmaps (`rlGenTextureMipmaps`), some texture formats.
-- [ ] A few remaining crashers/hangs — see latest vk_diff/vk_capture logs.
+- [ ] ~108 near-pass frames: 1px Bresenham/curve tessellation + shader ULP — likely needs a
+      small pixel-budget tolerance policy decision rather than code
+- [ ] shaders_deferred_rendering: multiple render targets (gbuffer) — rlActiveDrawBuffers + MRT
+      scopes not implemented (renders, 183k off)
+- [ ] core_vr_simulator: stereo rendering (multiview) not implemented
+- [ ] shaders_spotlight_rendering (~35k): textured smileys render black — unexplained, parked
+- [ ] models_animation_blend_custom (~21k): custom bone-blend shader path
+- [ ] 2 crashers: shapes_logo_raylib_anim/textures_sprite_explosion fixed locally? verify vs run20
+      missing list; remainder in vk_diff20.log
+- [ ] Mid-range tail: work vk_diff20.log worst-first
 
 ## Build & test (quick)
 
