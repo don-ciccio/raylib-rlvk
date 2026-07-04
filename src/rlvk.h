@@ -1064,6 +1064,7 @@ static int vkCanonicalAttribLocation(const char *name)
     if (strcmp(name, "vertexTangent")     == 0) return 4;
     if (strcmp(name, "vertexTexCoord2")   == 0) return 5;
     if (strcmp(name, "vertexBoneIds")     == 0) return 7;   // RL_DEFAULT_SHADER_ATTRIB_LOCATION_BONEINDICES
+    if (strcmp(name, "vertexBoneIndices") == 0) return 7;   // alternate spelling used by stock skinning.vs
     if (strcmp(name, "vertexBoneWeights") == 0) return 8;
     if (strcmp(name, "instanceTransform") == 0) return 9;   // mat4: locations 9..12
     return -1;
@@ -1160,6 +1161,7 @@ static int vkCanonicalAttribIndex(const char *name)
     if (strcmp(name, "vertexTexCoord2") == 0) return VKRL_ATTRIB_TEXCOORD2;
     if (strcmp(name, "instanceTransform") == 0) return VKRL_ATTRIB_INSTANCE_TX;
     if (strcmp(name, "vertexBoneIds")     == 0) return VKRL_ATTRIB_BONEIDS;
+    if (strcmp(name, "vertexBoneIndices") == 0) return VKRL_ATTRIB_BONEIDS;
     if (strcmp(name, "vertexBoneWeights") == 0) return VKRL_ATTRIB_BONEWEIGHTS;
     return -1;
 }
@@ -2033,8 +2035,11 @@ void rlglInit(int width, int height)
     VKRL.defaultTextureSlot = rlLoadTexture(whitePixel, 1, 1, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
 
     // Dummy attribute buffer for the divisor-0 broadcast trick: missing attributes read these
-    // constants — uv = vec2(0,0) at offset 0, color = opaque white at 8, normal = +Z at 12
-    struct { float uv[2]; unsigned int white; float normal[3]; } dummyData = { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f } };
+    // constants — uv vec2(0,0) @0, opaque white @8, +Z normal @12, bone ids/weights @24/@28 both
+    // set to GL's generic vertex attribute DEFAULT (0,0,0,1): with SUPPORT_GPU_SKINNING=0 raylib
+    // never uploads bone buffers, and GL shaders read that default for the unbound attributes
+    struct { float uv[2]; unsigned int white; float normal[3]; unsigned char boneIds[4]; float boneW[4]; } dummyData =
+        { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 }, { 0.0f, 0.0f, 0.0f, 1.0f } };
     VKRL.dummyAttribSlot = vkCreateVBO(&dummyData, sizeof(dummyData), false);
 
     // Runtime GLSL: when shaderc is available, replace the embedded default shader with the stock
@@ -2504,8 +2509,12 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
         case 3:  a->colorSlot  = vbo; a->colorOffset  = (uint32_t)offset; break;
         case 4:  a->tangentSlot = vbo; a->tangentOffset = (uint32_t)offset; break;
         case 5:  a->uv2Slot    = vbo; a->uv2Offset    = (uint32_t)offset; break;
-        case 7:  a->boneIdSlot = vbo; a->boneIdOffset = (uint32_t)offset; break;
-        case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (uint32_t)offset; break;
+        case 7:  a->boneIdSlot = vbo; a->boneIdOffset = (uint32_t)offset;
+                 if (getenv("VKRL_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneIds vbo=%u", vao, vbo);
+                 break;
+        case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (uint32_t)offset;
+                 if (getenv("VKRL_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneWts vbo=%u", vao, vbo);
+                 break;
         case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; } break;   // mat4 columns 9..12
         default: break;
     }
@@ -2633,18 +2642,25 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
         vkCmdBindVertexBuffers(cb, 4, extraCount, extraBufs, extraOffs);
     }
 
-    // GPU skinning: bone id/weight streams when the shader consumes them and the mesh has them
-    if (a->boneIdSlot && sh->attribLocs[VKRL_ATTRIB_BONEIDS] >= 0 &&
-        a->boneWtSlot && sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS] >= 0)
+    // GPU skinning: bone id/weight streams whenever the shader consumes them; meshes without bone
+    // buffers get the divisor-0 broadcast defaults (ids 0, weights (1,0,0,0)) like GL's attribute
+    // defaults from rlSetVertexAttributeDefault
+    if (sh->attribLocs[VKRL_ATTRIB_BONEIDS] >= 0 && sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS] >= 0)
     {
+        bool hasBones = (a->boneIdSlot != 0) && (a->boneWtSlot != 0);
+        if (getenv("VKRL_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG draw vao=%u hasBones=%d idSlot=%u wtSlot=%u", VKRL.State.currentVAO, (int)hasBones, a->boneIdSlot, a->boneWtSlot);
         VkVertexInputBindingDescription2EXT bbind[6];
         VkVertexInputAttributeDescription2EXT battr[8];
         memcpy(bbind, vbinds, sizeof(vbinds));
         memcpy(battr, vattrs, vattrCount*sizeof(battr[0]));
         bbind[4] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
-            .binding = 4, .stride = 4, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+            .binding = 4, .stride = hasBones ? 4u : 0u,
+            .inputRate = hasBones ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
+            .divisor = hasBones ? 1u : 0u };
         bbind[5] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
-            .binding = 5, .stride = 4*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+            .binding = 5, .stride = hasBones ? 4*(uint32_t)sizeof(float) : 0u,
+            .inputRate = hasBones ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE,
+            .divisor = hasBones ? 1u : 0u };
         uint32_t bn = vattrCount;
         battr[bn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
             .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_BONEIDS], .binding = 4, .format = VK_FORMAT_R8G8B8A8_USCALED };
@@ -2652,8 +2668,10 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
             .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS], .binding = 5, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
         vk.CmdSetVertexInputEXT(cb, 6, bbind, bn, battr);
         vkCmdBindVertexBuffers(cb, 4, 2,
-            (VkBuffer[]){ VKRL.bufferSlots[a->boneIdSlot].buffer, VKRL.bufferSlots[a->boneWtSlot].buffer },
-            (VkDeviceSize[]){ a->boneIdOffset, a->boneWtOffset });
+            (VkBuffer[]){ hasBones ? VKRL.bufferSlots[a->boneIdSlot].buffer : dummy,
+                          hasBones ? VKRL.bufferSlots[a->boneWtSlot].buffer : dummy },
+            (VkDeviceSize[]){ hasBones ? (VkDeviceSize)a->boneIdOffset : 24,
+                              hasBones ? (VkDeviceSize)a->boneWtOffset : 28 });
     }
 
     // mat4 instanceTransform: 4 vec4 columns at consecutive locations, one binding at instance rate
