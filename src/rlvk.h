@@ -3114,7 +3114,11 @@ void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
 unsigned char *rlReadScreenPixels(int width, int height)
 {
     (void)width; (void)height;
-    if (!isGpuReady || !VKRL.swapchain || !VKRL.frameActive) return NULL;
+    if (!isGpuReady || !VKRL.swapchain) return NULL;
+    // A frame with no draws never opened the render scope: open it now (clears to the current
+    // clear color) so reading back an empty frame returns the cleared backbuffer, like glReadPixels
+    if (!VKRL.frameActive) vkBeginFrame();
+    if (!VKRL.frameActive) return NULL;
 
     uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
     VkCommandBuffer cb  = VKRL.cmdBufs[fi];
