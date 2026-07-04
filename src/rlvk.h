@@ -562,6 +562,7 @@ typedef struct rlvkData {
     // textures are BOTTOM-UP, so FBO scopes render without the Y-flip (flipY=false, CCW front);
     // raylib's negative-source-rect convention then displays them correctly.
     struct {
+        VkFormat        colorFormats[8];    // attachment formats (float formats disable blending)
         uint32_t        fbSlot;
         uint32_t        width, height;
         uint32_t        colorCount;     // color attachments in the open scope (swapchain = 1)
@@ -1684,6 +1685,7 @@ void rlEnableFramebuffer(unsigned int id)
     VKRL.scope.width  = (uint32_t)fbW;
     VKRL.scope.height = (uint32_t)fbH;
     VKRL.scope.colorCount = colorCount;
+    for (uint32_t c = 0; c < colorCount; c++) VKRL.scope.colorFormats[c] = colors[c]->format;
     VKRL.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
 }
 
@@ -1773,6 +1775,7 @@ void rlDisableFramebuffer(void)
     VKRL.scope.width  = VKRL.swapchainExtent.width;
     VKRL.scope.height = VKRL.swapchainExtent.height;
     VKRL.scope.colorCount = 1;
+    VKRL.scope.colorFormats[0] = VKRL.swapchainFormat;
     VKRL.scope.flipY  = true;
     if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (unsigned long long)VKRL.frameCounter, VKRL.currentImageIndex);
 }
@@ -4273,7 +4276,13 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     VkBool32 blendOn[8]; VkColorBlendEquationEXT eqs[8]; VkColorComponentFlags masks[8];
     for (uint32_t a = 0; a < caCount && a < 8; a++)
     {
-        blendOn[a] = VK_TRUE;
+        // Float attachments (gbuffers) don't blend: their shaders output vec3 with UNDEFINED
+        // alpha; NVIDIA GL behaves as alpha=1 (blend is a no-op), other drivers may see 0 and
+        // erase the attachment. Disabling blend reproduces the observed GL result exactly.
+        VkFormat cf = VKRL.scope.colorFormats[a];
+        bool isFloat = (cf == VK_FORMAT_R16G16B16A16_SFLOAT) || (cf == VK_FORMAT_R32G32B32A32_SFLOAT) ||
+                       (cf == VK_FORMAT_R16_SFLOAT) || (cf == VK_FORMAT_R32_SFLOAT);
+        blendOn[a] = (VKRL.State.colorBlendEnabled && !isFloat) ? VK_TRUE : VK_FALSE;
         eqs[a]     = be;
         masks[a]   = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -4644,6 +4653,7 @@ static void vkBeginFrame(void)
     VKRL.scope.width  = VKRL.swapchainExtent.width;
     VKRL.scope.height = VKRL.swapchainExtent.height;
     VKRL.scope.colorCount = 1;
+    VKRL.scope.colorFormats[0] = VKRL.swapchainFormat;
     VKRL.scope.flipY  = true;
 
     VKRL.frameActive = true;
