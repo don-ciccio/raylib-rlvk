@@ -148,6 +148,39 @@ then build Vulkan lib → build examples.
 7. **"missing"** = examples that crashed/hung hitting one of the above stubs. Now down to ~4 after
    the RGB→RGBA texture-format fix; each remaining one unlocks as its feature lands.
 
+## ARCHITECTURE PIVOT (2026-07-03) — converge on rlgl/GLSL compatibility
+
+User-approved revision of the original commitments, so stock raylib GLSL 330 (default AND custom
+shaders) runs essentially unmodified:
+
+1. **Real vertex input** replaces BDA vertex pull: bind the arena / mesh VBOs as actual vertex
+   buffers via `vkCmdSetVertexInputEXT` at raylib's canonical locations (0=pos, 1=uv, 2=normal,
+   3=color). Stock `default.vs` compiles as-is; `rlSetVertexAttribute` becomes literal
+   `VkVertexInputAttributeDescription2EXT`; instancing (locations 5–8 + divisor) falls out
+   naturally. Missing mesh attributes → instance-rate divisor-0 broadcast
+   (`vertexAttributeInstanceRateZeroDivisor`, 1.4 core).
+2. **Push-descriptor per-unit textures** replace bindless: set 0 = push-descriptor combined image
+   samplers, binding N = GL texture unit N (`texture0` → 0). `vkCmdPushDescriptorSet` per draw.
+   Rationale: rlSetTexture already split draws per texture (rlgl semantics), so bindless bought
+   nothing and its `texIndex` dialect broke stock-GLSL compatibility.
+3. **glslang relaxed Vulkan rules** for runtime compilation: `GLSLANG_SHADER_VULKAN_RULES_RELAXED +
+   AUTO_MAP_BINDINGS + AUTO_MAP_LOCATIONS` (confirmed present in the SDK's glslang C API; link
+   glslang from the SDK). Loose uniforms → implicit `gl_DefaultUniformBlock` (compile VS+FS as one
+   linked glslang *program* so the block merges across stages); SPIR-V reflection → name→offset for
+   `rlGetLocationUniform`; `rlSetUniform*` writes a per-shader host-mapped UBO, bump-versioned per
+   flush (glUniform semantics). Default shader compiles from stock raylib GLSL at init
+   (`rlvk_shaders.h` becomes fallback only).
+4. **`VK_EXT_depth_clip_control`** (`vkCmdSetDepthClipNegativeOneToOneEXT(cb, VK_TRUE)`) replaces
+   the shader clip-z remap, so user `gl_Position` code needs no modification. Y-flip stays at the
+   viewport level.
+
+Unchanged: shader objects, dynamic rendering, host image copy, sync2, per-frame bump arena, matrix
+state, readback, deterministic capture. BDA remains for SSBOs/bone matrices.
+
+Implementation order: vertex input + push descriptors + depth clip control (internal shaders
+rewritten to `in`-attribute style) → verify no regressions → glslang + reflection + UBO → custom
+shaders → full-suite iteration.
+
 ## Custom shaders — implementation plan (the ~34-example bucket)
 
 raylib custom shaders are GLSL 330 (OpenGL dialect) and follow strict conventions (fixed attribute

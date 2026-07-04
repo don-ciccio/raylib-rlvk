@@ -94,6 +94,7 @@ Initial skeleton. Real implementations: matrix stack, vertex submission hot path
 Required device extensions:
 - `VK_EXT_shader_object` — replaces all `VkPipeline` objects with `VkShaderEXT`. There are NO pipelines in this backend.
 - `VK_EXT_host_image_copy` — direct CPU→VkImage upload, no staging buffer dance.
+- `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively (`vkCmdSetDepthClipNegativeOneToOneEXT`), so shaders (including user shaders) need no clip-z remap.
 
 Required 1.4-core features (`VkPhysicalDeviceVulkan14Features`): `dynamicRenderingLocalRead`, `pushDescriptor`, `maintenance5`, `maintenance6`.
 
@@ -107,9 +108,11 @@ Required 1.1-core features: `multiview`.
 
 - **No `VkPipeline` objects.** Shader objects are bound via `vkCmdBindShadersEXT`. Linked stages use `VK_SHADER_CREATE_LINK_STAGE_BIT_EXT` for performance. `vkGetShaderBinaryDataEXT` persists per-shader binaries to disk for warm starts.
 - **No `VkRenderPass` / `VkFramebuffer` objects.** All rendering uses `vkCmdBeginRendering` / `vkCmdEndRendering`. `rlEnableFramebuffer` is bookkeeping; the rendering scope opens lazily at next draw.
-- **Bindless texture array.** One persistent `VkDescriptorSet` (set=0) sized at `VKRL_BINDLESS_MAX_TEXTURES` (16384). Every loaded texture gets a slot index. Texture changes within a batch do NOT split the draw; the per-vertex `texIndex` selects the texture in the fragment shader. Uses `VK_DESCRIPTOR_BINDING_*_BIT` flags for partially-bound, update-after-bind, variable-count.
-- **BDA for buffer data.** Bone matrices (`rlSetUniformMatrices`), SSBOs (`rlBindShaderBuffer`), instance data, and the per-frame vertex stream are all addressed via `VkDeviceAddress` pushed in push constants. NO descriptor sets for buffers. Shaders use `GL_EXT_buffer_reference`.
-- **Persistent-mapped vertex buffer.** `rlVertexBuffer.vertices/texcoords/normals/colors/indices` pointers point into a `HOST_VISIBLE | HOST_COHERENT | SHADER_DEVICE_ADDRESS_BIT` mapped buffer. `rlVertex3f` writes land directly in GPU memory — no transcode at flush. Vertex shader pulls attributes via BDA pointers from `gl_VertexIndex`.
+- **Per-unit push-descriptor textures.** (ARCHITECTURE PIVOT 2026-07-03, replaces the original bindless design.) Set 0 is a push-descriptor layout of combined image samplers, one binding per GL texture unit (binding 0 = `texture0`). Each draw pushes the textures its shader consumes via `vkCmdPushDescriptorSet`, matching rlgl's texture-unit model exactly; draws split per texture like rlgl (which the batch logic always did anyway).
+- **Real vertex input.** (PIVOT.) Batch and mesh vertex data are bound as actual vertex buffers via `vkCmdSetVertexInputEXT` at raylib's canonical attribute locations (0=position, 1=texcoord, 2=normal, 3=color), so stock raylib GLSL vertex shaders (`in vec3 vertexPosition;` …) compile unmodified. Missing mesh attributes are satisfied with the instance-rate divisor-0 broadcast trick (`vertexAttributeInstanceRateZeroDivisor`, 1.4 core).
+- **BDA for non-vertex buffer data.** Bone matrices (`rlSetUniformMatrices`) and SSBOs (`rlBindShaderBuffer`) remain `VkDeviceAddress`-based (`GL_EXT_buffer_reference`).
+- **Persistent-mapped vertex buffer.** `rlVertexBuffer.vertices/texcoords/normals/colors/indices` pointers point into a `HOST_VISIBLE | HOST_COHERENT` mapped buffer; each flush copies the used range into a per-frame bump arena that is bound as the vertex/index buffer (fence-gated reuse).
+- **Runtime GLSL via glslang relaxed rules.** (PIVOT.) `rlLoadShaderCode` compiles raylib's GLSL 330 with `GLSLANG_SHADER_VULKAN_RULES_RELAXED + AUTO_MAP_BINDINGS + AUTO_MAP_LOCATIONS`: loose `uniform`s are gathered into an implicit default uniform block backed by a per-shader host-mapped UBO (SPIR-V reflection provides name→offset for `rlGetLocationUniform`/`rlSetUniform*`); `sampler2D`s auto-bind to the push-descriptor set. The stock raylib default shader compiles at init through this same path.
 - **Synchronization2 only.** Every barrier is `VkDependencyInfo` consumed by `vkCmdPipelineBarrier2`. Every submit is `vkQueueSubmit2`. Timeline semaphores throughout.
 - **Multiview for stereo.** `viewMask = 0b11` in `VkRenderingInfo` when stereo is enabled. No per-eye recording loop.
 - **Negative-height viewport.** Y-axis flipped at the viewport level (`viewport.height = -h; viewport.y = h;`) so user shaders written for the GL backend continue to work without modification.
@@ -205,7 +208,8 @@ The Vulkan instance/device are created in `rlglInit`. The platform layer (`platf
 
 ### What's deliberately NOT used
 
-- `VK_EXT_descriptor_buffer` — BDA + a single bindless image set already covers everything needed; descriptor buffer would refactor without simplifying.
+- `VK_EXT_descriptor_buffer` — push descriptors + BDA cover everything needed; descriptor buffer would refactor without simplifying.
+- **Bindless texture array** — the original design; abandoned in the 2026-07-03 pivot. Draws were already split per texture (rlgl semantics), so bindless bought nothing and forced a `texIndex` dialect into every shader, breaking stock-GLSL compatibility.
 - `VK_EXT_graphics_pipeline_library` — obsoleted by shader objects.
 - `VkPipelineCache` — replaced by per-shader binary caching via `vkGetShaderBinaryDataEXT`.
 - Mesh shaders, descriptor buffer, fragment shading rate, ray tracing — out of scope for raylib's immediate-mode batched workload.

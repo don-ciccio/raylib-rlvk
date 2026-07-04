@@ -19,6 +19,12 @@ Done (committed, `[rlvk]`): device init (7eec5357) → cleared frame (5d90d249) 
 clip-z + matrix-stack fix + per-frame bump arena (854976c5) → RGB→RGBA texture expansion / crash
 fix (b7898b90) → **mesh rendering / loaded models** (08e0da4f). Crashed examples: 29 → 4.
 
+**ARCHITECTURE PIVOT (2026-07-03, user-approved):** converging on rlgl/stock-GLSL compatibility —
+real vertex input (`CmdSetVertexInputEXT`) instead of BDA pull, push-descriptor per-unit textures
+instead of bindless, glslang relaxed-rules runtime GLSL with implicit-UBO reflection, and
+`VK_EXT_depth_clip_control` instead of the shader clip-z remap. See rlvk-plan.md "ARCHITECTURE
+PIVOT" for details and order.
+
 ## Remaining buckets (see rlvk-plan.md for the fix per bucket)
 
 - [ ] **Custom shaders (~34, biggest)** — `rlLoadShader` stub; needs runtime GLSL→SPIR-V (shaderc)
