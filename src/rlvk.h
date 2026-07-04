@@ -408,6 +408,8 @@ typedef struct VkRlTextureSlot {
     int                 mipCount;
     int                 rlFormat;
     VkImageLayout       currentLayout;
+    VkFilter            minFilter, magFilter;
+    VkSamplerAddressMode wrapS, wrapT;
     uint32_t            bindlessIndex;
     bool                inUse;
 } VkRlTextureSlot;
@@ -543,6 +545,15 @@ typedef struct rlvkData {
         bool            pointMode;
         bool            smoothLines;
     } State;
+
+    // Current dynamic-rendering scope (0 = swapchain/backbuffer, else fbSlots[] id). GL render
+    // textures are BOTTOM-UP, so FBO scopes render without the Y-flip (flipY=false, CCW front);
+    // raylib's negative-source-rect convention then displays them correctly.
+    struct {
+        uint32_t        fbSlot;
+        uint32_t        width, height;
+        bool            flipY;
+    } scope;
 
     bool                    frameActive;        // a swapchain image is acquired and the render scope is open
     bool                    frameConsumed;      // rlReadScreenPixels already ended+presented this frame
@@ -870,6 +881,42 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
     }
 
     RL_FREE(idName); RL_FREE(idBinding); RL_FREE(idLoc); RL_FREE(ptrType);
+}
+
+// GL blend enums -> Vulkan (rlSetBlendFactors* pass GL enums per the rlgl API contract)
+static VkBlendFactor vkBlendFactorFromGL(int glf)
+{
+    switch (glf)
+    {
+        case 0:      return VK_BLEND_FACTOR_ZERO;                       // GL_ZERO
+        case 1:      return VK_BLEND_FACTOR_ONE;                        // GL_ONE
+        case 0x0300: return VK_BLEND_FACTOR_SRC_COLOR;                  // GL_SRC_COLOR
+        case 0x0301: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        case 0x0302: return VK_BLEND_FACTOR_SRC_ALPHA;
+        case 0x0303: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case 0x0304: return VK_BLEND_FACTOR_DST_ALPHA;
+        case 0x0305: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        case 0x0306: return VK_BLEND_FACTOR_DST_COLOR;
+        case 0x0307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case 0x0308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case 0x8001: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 0x8002: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case 0x8003: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case 0x8004: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        default:     return VK_BLEND_FACTOR_ONE;
+    }
+}
+static VkBlendOp vkBlendOpFromGL(int gleq)
+{
+    switch (gleq)
+    {
+        case 0x8006: return VK_BLEND_OP_ADD;                // GL_FUNC_ADD
+        case 0x8007: return VK_BLEND_OP_MIN;                // GL_MIN
+        case 0x8008: return VK_BLEND_OP_MAX;                // GL_MAX
+        case 0x800A: return VK_BLEND_OP_SUBTRACT;           // GL_FUNC_SUBTRACT
+        case 0x800B: return VK_BLEND_OP_REVERSE_SUBTRACT;   // GL_FUNC_REVERSE_SUBTRACT
+        default:     return VK_BLEND_OP_ADD;
+    }
 }
 
 static int vkCanonicalAttribIndex(const char *name)
@@ -1213,8 +1260,48 @@ void rlDisableTextureCubemap(void)               { VKRL.State.currentTextureSlot
 
 void rlTextureParameters(unsigned int id, int param, int value)
 {
-    // TODO(vk): rebuild VkSampler for slot keyed on (param, value); refresh bindless descriptor.
-    (void)id; (void)param; (void)value;
+    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return;
+    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (!t->image) return;
+
+    switch (param)
+    {
+        case RL_TEXTURE_MAG_FILTER:
+            t->magFilter = (value == RL_TEXTURE_FILTER_NEAREST) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+            break;
+        case RL_TEXTURE_MIN_FILTER:
+            t->minFilter = ((value == RL_TEXTURE_FILTER_NEAREST) || (value == RL_TEXTURE_FILTER_MIP_NEAREST) ||
+                            (value == RL_TEXTURE_FILTER_NEAREST_MIP_LINEAR)) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+            break;
+        case RL_TEXTURE_WRAP_S:
+        case RL_TEXTURE_WRAP_T:
+        {
+            VkSamplerAddressMode m = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            if (value == RL_TEXTURE_WRAP_CLAMP)         m = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            if (value == RL_TEXTURE_WRAP_MIRROR_REPEAT) m = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+            if (value == RL_TEXTURE_WRAP_MIRROR_CLAMP)  m = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            if (param == RL_TEXTURE_WRAP_S) t->wrapS = m; else t->wrapT = m;
+            break;
+        }
+        default: return;   // anisotropy / mipmap bias unsupported for now
+    }
+
+    // Recreate the sampler; it is pushed fresh each draw (push descriptors), so nothing else to
+    // update. If frames may be in flight referencing the old sampler, drain the GPU first
+    // (texture params virtually always change at load time, so this is cheap in practice).
+    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
+    if (t->sampler) vkDestroySampler(VKRL.device, t->sampler, VK_ALLOC);
+    VK_CHECK(vkCreateSampler(VKRL.device,
+        &(VkSamplerCreateInfo){
+            VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = t->magFilter,
+            .minFilter    = t->minFilter,
+            .mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = t->wrapS,
+            .addressModeV = t->wrapT,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .maxLod       = 1.0f,
+        }, VK_ALLOC, &t->sampler));
 }
 void rlCubemapParameters(unsigned int id, int param, int value) { rlTextureParameters(id, param, value); }
 
@@ -1226,8 +1313,149 @@ void rlEnableShader(unsigned int id)
 }
 void rlDisableShader(void) { VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot; VKRL.State.currentShaderLocs = VKRL.defaultShaderLocs; }
 
-void rlEnableFramebuffer(unsigned int id)        { VKRL.State.currentFramebufferSlot = id; }
-void rlDisableFramebuffer(void)                  { VKRL.State.currentFramebufferSlot = 0; }
+// Switch the dynamic-rendering scope to a user framebuffer (render texture). The pending batch
+// was already flushed by raylib's BeginTextureMode/EndTextureMode before this is called.
+void rlEnableFramebuffer(unsigned int id)
+{
+    if (id == VKRL.State.currentFramebufferSlot) return;
+    VKRL.State.currentFramebufferSlot = id;
+    if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
+
+    vkBeginFrame();                     // ensure a frame is active (opens the swapchain scope)
+    if (!VKRL.frameActive) return;
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    VkRlFramebufferSlot *f = &VKRL.fbSlots[id];
+    VkRlTextureSlot *color = &VKRL.textureSlots[f->colorTextures[0]];
+    if (!color->image) return;
+
+    vk.CmdEndRendering(cb);
+
+    // Color texture: SHADER_READ_ONLY (its resting state) -> COLOR_ATTACHMENT
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image            = color->image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        },
+    });
+    color->currentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkRlTextureSlot *depth = f->hasDepth ? &VKRL.textureSlots[f->depthTexture] : NULL;
+    if (depth && depth->image && depth->currentLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)
+    {
+        vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+            VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .dstStageMask     = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .image            = depth->image,
+                .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+            },
+        });
+        depth->currentLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    }
+
+    // GL semantics: framebuffer content persists across binds -> loadOp LOAD (ClearBackground
+    // inside the texture mode clears explicitly via rlClearScreenBuffers/CmdClearAttachments)
+    vk.CmdBeginRendering(cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { { 0, 0 }, { (uint32_t)color->width, (uint32_t)color->height } },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = color->view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        },
+        .pDepthAttachment     = (depth && depth->image) ? &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = depth->view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue  = { .depthStencil = { 1.0f, 0 } },
+        } : NULL,
+    });
+    VKRL.scope.fbSlot = id;
+    VKRL.scope.width  = (uint32_t)color->width;
+    VKRL.scope.height = (uint32_t)color->height;
+    VKRL.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
+}
+
+// Back to the swapchain scope; the render texture becomes sampleable again
+void rlDisableFramebuffer(void)
+{
+    uint32_t id = VKRL.State.currentFramebufferSlot;
+    VKRL.State.currentFramebufferSlot = 0;
+    if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS || !VKRL.frameActive) return;
+
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    VkRlFramebufferSlot *f = &VKRL.fbSlots[id];
+    VkRlTextureSlot *color = &VKRL.textureSlots[f->colorTextures[0]];
+
+    vk.CmdEndRendering(cb);
+
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image            = color->image,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        },
+    });
+    color->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    // Resume the swapchain scope, preserving its content
+    uint32_t imageIndex = VKRL.currentImageIndex;
+    vk.CmdBeginRendering(cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.swapchainViews[imageIndex],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        },
+        .pDepthAttachment     = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.depthView[fi],
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        },
+    });
+    VKRL.scope.fbSlot = 0;
+    VKRL.scope.width  = VKRL.swapchainExtent.width;
+    VKRL.scope.height = VKRL.swapchainExtent.height;
+    VKRL.scope.flipY  = true;
+}
 unsigned int rlGetActiveFramebuffer(void)        { return VKRL.State.currentFramebufferSlot; }
 void rlActiveDrawBuffers(int count)              { (void)count; }
 void rlBlitFramebuffer(int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int mask) { (void)sx;(void)sy;(void)sw;(void)sh;(void)dx;(void)dy;(void)dw;(void)dh;(void)mask; }
@@ -1265,7 +1493,23 @@ void rlClearColor(unsigned char r, unsigned char g, unsigned char b, unsigned ch
 
 void rlClearScreenBuffers(void)
 {
-    // TODO(vk): set per-attachment "needs clear" flag for next BeginRendering loadOp.
+    // Frame not open yet: the scope's loadOp CLEAR (with State.clear*) handles it lazily.
+    // Inside an active scope (e.g. ClearBackground inside BeginTextureMode): clear explicitly.
+    if (!VKRL.frameActive) return;
+    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    bool fboDepth = (VKRL.scope.fbSlot != 0) && VKRL.fbSlots[VKRL.scope.fbSlot].hasDepth;
+    VkClearAttachment clears[2] = {
+        {   .aspectMask      = VK_IMAGE_ASPECT_COLOR_BIT,
+            .colorAttachment = 0,
+            .clearValue      = { .color = { .float32 = {
+                VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
+                VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } } },
+        {   .aspectMask      = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .clearValue      = { .depthStencil = { 1.0f, 0 } } },
+    };
+    vkCmdClearAttachments(cb, (VKRL.scope.fbSlot == 0 || fboDepth) ? 2 : 1, clears,
+        1, &(VkClearRect){ { { 0, 0 }, { VKRL.scope.width, VKRL.scope.height } }, 0, 1 });
 }
 
 void rlCheckErrors(void)
@@ -1273,7 +1517,15 @@ void rlCheckErrors(void)
     // TODO(vk): drain VK_DEBUG_UTILS messenger callbacks.
 }
 
-void rlSetBlendMode(int mode)         { VKRL.State.blendMode = mode; }
+void rlSetBlendMode(int mode)
+{
+    if ((VKRL.State.blendMode != mode) || ((mode == RL_BLEND_CUSTOM || mode == RL_BLEND_CUSTOM_SEPARATE) && VKRL.State.customBlendModified))
+    {
+        rlDrawRenderBatch(VKRL.currentBatch);   // flush geometry drawn with the previous mode
+        VKRL.State.blendMode = mode;
+        VKRL.State.customBlendModified = false;
+    }
+}
 void rlSetBlendFactors(int srcF, int dstF, int eq)
 {
     VKRL.State.blendSrc = srcF; VKRL.State.blendDst = dstF; VKRL.State.blendEq = eq;
@@ -1931,7 +2183,8 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
             .arrayLayers   = 1,
             .samples       = VK_SAMPLE_COUNT_1_BIT,
             .tiling        = VK_IMAGE_TILING_OPTIMAL,
-            .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
+            .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
+                           | ((format < RL_PIXELFORMAT_COMPRESSED_DXT1_RGB) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         }, VK_ALLOC, &t->image));
 
@@ -1984,16 +2237,20 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         }, VK_ALLOC, &t->view));
 
-    // Default filter is point/clamp (matches the GL backend's default texture parameters)
+    // GL defaults: point filter + REPEAT wrap (rlgl sets GL_REPEAT at texture load)
+    t->minFilter = VK_FILTER_NEAREST;
+    t->magFilter = VK_FILTER_NEAREST;
+    t->wrapS     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    t->wrapT     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     VK_CHECK(vkCreateSampler(VKRL.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-            .magFilter    = VK_FILTER_NEAREST,
-            .minFilter    = VK_FILTER_NEAREST,
+            .magFilter    = t->magFilter,
+            .minFilter    = t->minFilter,
             .mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeU = t->wrapS,
+            .addressModeV = t->wrapT,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
             .maxLod       = 1.0f,
         }, VK_ALLOC, &t->sampler));
 
@@ -2004,19 +2261,84 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
 
 unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
 {
+    (void)useRenderBuffer;   // no renderbuffer concept: always a depth image
     if (!isGpuReady) return VKRL_INVALID_SLOT;
     uint32_t slot = vkAllocTextureSlot();
     if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
     VkRlTextureSlot *t = &VKRL.textureSlots[slot];
     t->width = width; t->height = height; t->mipCount = 1;
-    t->format = VK_FORMAT_D24_UNORM_S8_UINT;
-    (void)useRenderBuffer;
+    t->format = VK_FORMAT_D32_SFLOAT;
+
+    VK_CHECK(vkCreateImage(VKRL.device,
+        &(VkImageCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType     = VK_IMAGE_TYPE_2D,
+            .format        = t->format,
+            .extent        = { (uint32_t)width, (uint32_t)height, 1 },
+            .mipLevels     = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling        = VK_IMAGE_TILING_OPTIMAL,
+            .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        }, VK_ALLOC, &t->image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
+    VK_CHECK(vkAllocateMemory(VKRL.device,
+        &(VkMemoryAllocateInfo){
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize  = req.size,
+            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, VK_ALLOC, &t->memory));
+    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
+    VK_CHECK(vkCreateImageView(VKRL.device,
+        &(VkImageViewCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image            = t->image,
+            .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+            .format           = t->format,
+            .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
+        }, VK_ALLOC, &t->view));
+    t->currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     return slot;
 }
 
 unsigned int rlLoadTextureCubemap(const void *d, int s, int f, int m) { (void)d;(void)s;(void)f;(void)m; return VKRL_INVALID_SLOT; }
-void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int f, const void *d)
-{ (void)id;(void)x;(void)y;(void)w;(void)h;(void)f;(void)d; }
+void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, const void *data)
+{
+    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS || !data) return;
+    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (!t->image) return;
+
+    // GPU may still be reading the previous contents (host image copy is immediate)
+    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
+
+    // Match the load-time RGB->RGBA expansion (3-channel formats are not sampleable)
+    const void *uploadData = data;
+    void *converted = NULL;
+    if (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8)
+    {
+        size_t pixels = (size_t)w*h;
+        const unsigned char *src = (const unsigned char *)data;
+        unsigned char *dst = (unsigned char *)RL_MALLOC(pixels*4);
+        for (size_t i = 0; i < pixels; i++) { dst[i*4+0]=src[i*3+0]; dst[i*4+1]=src[i*3+1]; dst[i*4+2]=src[i*3+2]; dst[i*4+3]=255; }
+        converted = dst; uploadData = dst;
+    }
+
+    vk.CopyMemoryToImageEXT(VKRL.device,
+        &(VkCopyMemoryToImageInfoEXT){
+            VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+            .dstImage       = t->image,
+            .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .regionCount    = 1,
+            .pRegions       = &(VkMemoryToImageCopyEXT){
+                VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                .pHostPointer     = uploadData,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageOffset      = { x, y, 0 },
+                .imageExtent      = { (uint32_t)w, (uint32_t)h, 1 },
+            },
+        });
+    if (converted) RL_FREE(converted);
+}
 
 void rlGetGlTextureFormats(int format, unsigned int *glInternal, unsigned int *glFormat, unsigned int *glType)
 {
@@ -2081,7 +2403,43 @@ void rlUnloadTexture(unsigned int id)
 void rlGenTextureMipmaps(unsigned int id, int w, int h, int f, int *mipmaps)
 { (void)id;(void)w;(void)h;(void)f; if (mipmaps) *mipmaps = 1; }
 
-void *rlReadTexturePixels(unsigned int id, int w, int h, int f) { (void)id;(void)w;(void)h;(void)f; return NULL; }
+void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
+{
+    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return NULL;
+    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (!t->image) return NULL;
+
+    // The texture was loaded as RGBA when the rl format was RGB (3-channel expansion), so read
+    // back 4 channels and repack when the caller expects RGB
+    bool expanded = (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8) && (t->format == VK_FORMAT_R8G8B8A8_UNORM);
+    size_t pixels = (size_t)width*height;
+    size_t gpuBytes = expanded ? pixels*4 : (size_t)vkPixelDataSize(width, height, format);
+    void *gpuData = RL_MALLOC(gpuBytes);
+
+    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
+    vk.CopyImageToMemoryEXT(VKRL.device,
+        &(VkCopyImageToMemoryInfoEXT){
+            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+            .srcImage       = t->image,
+            .srcImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .regionCount    = 1,
+            .pRegions       = &(VkImageToMemoryCopyEXT){
+                VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+                .pHostPointer     = gpuData,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageExtent      = { (uint32_t)width, (uint32_t)height, 1 },
+            },
+        });
+
+    if (!expanded) return gpuData;
+
+    // Repack RGBA -> RGB for callers that asked for the original 3-channel format
+    unsigned char *rgb = (unsigned char *)RL_MALLOC(pixels*3);
+    const unsigned char *src = (const unsigned char *)gpuData;
+    for (size_t i = 0; i < pixels; i++) { rgb[i*3+0]=src[i*4+0]; rgb[i*3+1]=src[i*4+1]; rgb[i*3+2]=src[i*4+2]; }
+    RL_FREE(gpuData);
+    return rgb;
+}
 
 // Read the current color image back to CPU (used by TakeScreenshot / the deterministic capture hook).
 // Called mid-frame (after the batch flush, before SwapScreenBuffer): ends the render scope, copies the
@@ -2871,17 +3229,31 @@ static bool vkInitDefaultShader(void)
 // Set every dynamic state a shader-object draw requires (no VkPipeline to bake defaults into)
 static void vkApplyDrawState(VkCommandBuffer cb)
 {
-    // Negative-height viewport flips Y so GL-authored clip space (Y up) presents correctly
-    float w = (float)VKRL.swapchainExtent.width, h = (float)VKRL.swapchainExtent.height;
-    vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ 0.0f, h, w, -h, 0.0f, 1.0f });
-    vk.CmdSetScissorWithCount (cb, 1, &(VkRect2D){ { 0, 0 }, VKRL.swapchainExtent });
+    // Swapchain scope: negative-height viewport flips Y so GL-authored clip space (Y up)
+    // presents correctly. FBO scopes render WITHOUT the flip (GL render textures are bottom-up).
+    float vx = (float)VKRL.State.viewportX, vy = (float)VKRL.State.viewportY;
+    float vw = (float)VKRL.State.viewportW, vh = (float)VKRL.State.viewportH;
+    if (vw <= 0.0f || vh <= 0.0f) { vw = (float)VKRL.scope.width; vh = (float)VKRL.scope.height; }
+    if (VKRL.scope.flipY) vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ vx, vy + vh, vw, -vh, 0.0f, 1.0f });
+    else                  vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ vx, vy, vw, vh, 0.0f, 1.0f });
+
+    if (VKRL.State.scissorEnabled)
+    {
+        // rcore passes GL scissor coords (bottom-left origin); convert for top-down targets
+        int sy = VKRL.scope.flipY ? ((int)VKRL.scope.height - (VKRL.State.scissorY + VKRL.State.scissorH)) : VKRL.State.scissorY;
+        if (sy < 0) sy = 0;
+        vk.CmdSetScissorWithCount(cb, 1, &(VkRect2D){ { VKRL.State.scissorX, sy },
+            { (uint32_t)VKRL.State.scissorW, (uint32_t)VKRL.State.scissorH } });
+    }
+    else vk.CmdSetScissorWithCount(cb, 1, &(VkRect2D){ { 0, 0 }, { VKRL.scope.width, VKRL.scope.height } });
 
     vk.CmdSetRasterizerDiscardEnable(cb, VK_FALSE);
     VkCullModeFlags cullMode = VK_CULL_MODE_NONE;
     if (VKRL.State.cullEnabled) cullMode = (VKRL.State.cullMode == RL_CULL_FACE_FRONT) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
     vk.CmdSetCullMode          (cb, cullMode);
-    // Negative-height viewport flips Y (reversing winding), so CW keeps GL's CCW-front as front-facing
-    vk.CmdSetFrontFace         (cb, VK_FRONT_FACE_CLOCKWISE);
+    // The Y-flip (swapchain scope) reverses winding, so CW keeps GL's CCW-front as front-facing;
+    // FBO scopes have no flip and use CCW directly
+    vk.CmdSetFrontFace         (cb, VKRL.scope.flipY ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
     vk.CmdSetDepthTestEnable   (cb, VKRL.State.depthTest  ? VK_TRUE : VK_FALSE);
     vk.CmdSetDepthWriteEnable  (cb, VKRL.State.depthWrite ? VK_TRUE : VK_FALSE);
     vk.CmdSetDepthCompareOp    (cb, VK_COMPARE_OP_LESS_OR_EQUAL);
@@ -2893,15 +3265,59 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     vk.CmdSetSampleMaskEXT     (cb, VK_SAMPLE_COUNT_1_BIT, (VkSampleMask[]){ 0xFFFFFFFFu });
     vk.CmdSetAlphaToCoverageEnableEXT(cb, VK_FALSE);
 
-    // raylib default RL_BLEND_ALPHA
-    vk.CmdSetColorBlendEnableEXT(cb, 0, 1, (VkBool32[]){ VK_TRUE });
-    vk.CmdSetColorBlendEquationEXT(cb, 0, 1, &(VkColorBlendEquationEXT){
+    // Blend equation from the raylib blend mode (factor/equation sets mirror rlgl's glBlendFunc
+    // calls per mode; CUSTOM/CUSTOM_SEPARATE translate the stored GL enums)
+    VkColorBlendEquationEXT be = {
         .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         .colorBlendOp        = VK_BLEND_OP_ADD,
-        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
         .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-        .alphaBlendOp        = VK_BLEND_OP_ADD });
+        .alphaBlendOp        = VK_BLEND_OP_ADD };
+    switch (VKRL.State.blendMode)
+    {
+        case RL_BLEND_ALPHA: break;   // defaults above
+        case RL_BLEND_ADDITIVE:
+            be.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; be.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            be.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; be.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            break;
+        case RL_BLEND_MULTIPLIED:
+            be.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR; be.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            be.srcAlphaBlendFactor = VK_BLEND_FACTOR_DST_COLOR; be.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            break;
+        case RL_BLEND_ADD_COLORS:
+            be.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; be.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            be.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; be.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            break;
+        case RL_BLEND_SUBTRACT_COLORS:
+            be.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; be.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            be.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; be.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            be.colorBlendOp = VK_BLEND_OP_SUBTRACT; be.alphaBlendOp = VK_BLEND_OP_SUBTRACT;
+            break;
+        case RL_BLEND_ALPHA_PREMULTIPLY:
+            be.srcColorBlendFactor = VK_BLEND_FACTOR_ONE; be.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            be.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; be.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            break;
+        case RL_BLEND_CUSTOM:
+            be.srcColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendSrc);
+            be.dstColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendDst);
+            be.colorBlendOp        = vkBlendOpFromGL(VKRL.State.blendEq);
+            be.srcAlphaBlendFactor = be.srcColorBlendFactor;
+            be.dstAlphaBlendFactor = be.dstColorBlendFactor;
+            be.alphaBlendOp        = be.colorBlendOp;
+            break;
+        case RL_BLEND_CUSTOM_SEPARATE:
+            be.srcColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendSrcRGB);
+            be.dstColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendDstRGB);
+            be.colorBlendOp        = vkBlendOpFromGL(VKRL.State.blendEqRGB);
+            be.srcAlphaBlendFactor = vkBlendFactorFromGL(VKRL.State.blendSrcA);
+            be.dstAlphaBlendFactor = vkBlendFactorFromGL(VKRL.State.blendDstA);
+            be.alphaBlendOp        = vkBlendOpFromGL(VKRL.State.blendEqA);
+            break;
+        default: break;
+    }
+    vk.CmdSetColorBlendEnableEXT(cb, 0, 1, (VkBool32[]){ VK_TRUE });
+    vk.CmdSetColorBlendEquationEXT(cb, 0, 1, &be);
     vk.CmdSetColorWriteMaskEXT(cb, 0, 1, (VkColorComponentFlags[]){
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT });
@@ -3264,6 +3680,10 @@ static void vkBeginFrame(void)
             .clearValue  = { .depthStencil = { 1.0f, 0 } },
         },
     });
+    VKRL.scope.fbSlot = 0;
+    VKRL.scope.width  = VKRL.swapchainExtent.width;
+    VKRL.scope.height = VKRL.swapchainExtent.height;
+    VKRL.scope.flipY  = true;
 
     VKRL.frameActive = true;
 }
