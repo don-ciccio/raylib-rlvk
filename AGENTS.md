@@ -6,27 +6,28 @@ image-equivalence with the OpenGL backend across all examples.
 **Read [`rlvk-plan.md`](rlvk-plan.md) first** — it has the architecture decisions, build/test
 process, bug log, and the diagnosed remaining work. This file is the short tracker.
 
-## Current status (2026-07-05, run 25)
+## Current status (2026-07-05, run 26)
 
-Branch `vulkan-backend`. **504 / 646 frames pass** (project started at 9), **zero crashers**,
-with `spatial_tolerance 1` in the diff (absorbs 1px rasterization tie-break shifts; user-approved).
+Branch `vulkan-backend`. **504 / 646 frames pass** (from 9 at project start), **zero crashers**,
+`spatial_tolerance 1` active. MSAA 4x implemented (FLAG_MSAA_4X_HINT): per-frame multisampled
+color+depth resolved into the swapchain, per-scope sample state, rectangular lines under MSAA.
+The 20 MSAA-baseline examples dropped 3-5x in diff (basic_lighting 9440->2034, text_3d 15388->3319)
+but their AA edge gradients still differ at sample-coverage granularity (max delta ~71).
 
-Root causes fixed this stretch: float-attachment blending (deferred gbuffer erased by undefined
-vec3 alpha; NVIDIA GL acts as alpha=1 -> blend disabled for 16F/32F attachments), ACTIVE vs BATCH
-shader split (rlgl's rlEnableShader is bare glUseProgram; SetShaderValue before drawing hijacked
-the whole batch -> spotlight 39104->0), bone attributes fall back to GL's generic default (0,0,0,1)
-when SUPPORT_GPU_SKINNING=0 leaves them unbound (blend_custom 25251->0), MRT + rlLoadDrawQuad +
-depth blit + scope-keyed FBO binding, vertexBoneIndices spelling.
+## Remaining (124 frames) — decomposition
 
-## Remaining (124 frames, ~42 examples)
+- **MSAA edge gradients** (~40 frames, 1k-10k band): VK vs GL sample coverage on antialiased
+  edges. Y-mirrored VK_EXT_sample_locations was tried and measured WORSE (committed disabled).
+  Driver-level; needs tolerance policy (color tolerance ~8 or percent budget) if desired.
+- core_vr_simulator (52.9k): stereo/multiview — unimplemented feature.
+- shaders_eratosthenes_sieve (17.3k): per-pixel integer-math ULP, patterns visually identical.
+- deferred f10/f30 (11.5k): orbiting-light precision residual (f0 = 1363).
+- audio_module_playing (8.9k): uninvestigated.
+- Tail of 46 frames <100px + 24 at 100-1k: curve/AA remnants.
 
-- core_vr_simulator (52.9k): stereo rendering (multiview) — unimplemented feature
-- 3D perspective grid/wireframe lines (text_3d 15.4k, models tail): the tie-break class in
-  perspective, beyond the ortho-only +0.5px nudge and the 1px spatial tolerance
-- Shader-math precision (sieve 17.3k integer pattern, cel_shading, model_shader mip rounding,
-  basic_lighting 9.4k specular pow): visually identical, not bit-matchable
-- deferred 11.5k (frames 10/30 with orbiting lights — precision-class residual)
-- audio visualizations (module_playing 6.2k), misc small tail — see vk_diff25.log
+Recent root-cause fixes: float-attachment blend-off, active/batch shader split, bone attribute
+GL defaults (0,0,0,1), MSAA, spatial tolerance, horizontal-line tie-break nudge, empty-frame
+readback, depth-only FBOs, MRT, rlLoadDrawQuad, GLSL sanitizer, mipmaps, cubemaps.
 
 ## Build & test (quick)
 
