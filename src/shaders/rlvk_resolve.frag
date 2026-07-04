@@ -19,7 +19,9 @@ vec3 srgbEncode(vec3 c)
 
 void main()
 {
-    ivec2 p = ivec2(gl_FragCoord.xy);
+    // Y-FLIP while resolving: the scene renders unmirrored (GL memory orientation, bottom-up)
+    // so rasterization tie-breaks match GL exactly; presentation needs top-down.
+    ivec2 p = ivec2(int(gl_FragCoord.x), textureSize(msaaTex).y - 1 - int(gl_FragCoord.y));
     vec3 lin = vec3(0.0);
     float alpha = 0.0;
     for (int s = 0; s < 4; s++)
