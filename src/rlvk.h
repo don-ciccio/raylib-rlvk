@@ -177,6 +177,7 @@ RLAPI void rlvkPresent(void);
 #include <stdio.h>
 #include <math.h>
 #include <stdint.h>
+#include <ctype.h>
 
 #include "rlvk_shaders.h"       // Embedded SPIR-V for the default shader (fallback when shaderc is absent)
 #include <shaderc/shaderc.h>     // Types/enums only — functions are loaded from shaderc_shared.dll at runtime
@@ -412,6 +413,7 @@ typedef struct VkRlTextureSlot {
     int                 rlFormat;
     VkImageLayout       currentLayout;
     VkFilter            minFilter, magFilter;
+    VkSamplerMipmapMode mipMode;
     VkSamplerAddressMode wrapS, wrapT;
     uint32_t            bindlessIndex;
     bool                inUse;
@@ -516,7 +518,7 @@ typedef struct rlvkData {
         Matrix          meshMVP;                    // captured from rlSetUniformMatrix(MVP) by DrawMesh
 
         // 4B scalars and 4B-aligned arrays
-        uint32_t        activeTextureSlots[RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS];
+        uint32_t        activeTextureSlots[VKRL_MAX_TEXTURE_UNITS];   // GL texture units 0..15 (material maps use up to 10)
         int             scissorX, scissorY, scissorW, scissorH;
         int             viewportX, viewportY, viewportW, viewportH;
         int             framebufferWidth, framebufferHeight;
@@ -752,6 +754,40 @@ static const char *rlvkDefaultFShaderCode =
     "    vec4 texelColor = texture(texture0, fragTexCoord);   \n"
     "    finalColor = texelColor*colDiffuse*fragColor;        \n"
     "}                                  \n";
+
+// GL GLSL 330 allows identifiers that Vulkan GLSL reserves ("sampler" as a struct member in
+// fog.fs etc.). Rename whole-word occurrences so relaxed compilation accepts stock shaders.
+// Returns NULL when nothing needed renaming; else an RL_MALLOC'd rewritten copy.
+static char *vkSanitizeGlsl(const char *src)
+{
+    static const char *bad = "sampler";      // whole word only ("sampler2D" is untouched)
+    static const char *fix = "sampler_";
+    size_t badLen = strlen(bad), n = 0;
+    for (const char *c = strstr(src, bad); c; c = strstr(c + badLen, bad))
+    {
+        char prev = (c == src) ? 0 : c[-1], next = c[badLen];
+        bool prevId = (prev == '_') || isalnum((unsigned char)prev);
+        bool nextId = (next == '_') || isalnum((unsigned char)next);
+        if (!prevId && !nextId) n++;
+    }
+    if (n == 0) return NULL;
+    char *out = (char *)RL_MALLOC(strlen(src) + n*(strlen(fix) - badLen) + 1);
+    char *w = out;
+    const char *r = src;
+    while (*r)
+    {
+        if (strncmp(r, bad, badLen) == 0)
+        {
+            char prev = (r == src) ? 0 : r[-1], next = r[badLen];
+            bool prevId = (prev == '_') || isalnum((unsigned char)prev);
+            bool nextId = (next == '_') || isalnum((unsigned char)next);
+            if (!prevId && !nextId) { strcpy(w, fix); w += strlen(fix); r += badLen; continue; }
+        }
+        *w++ = *r++;
+    }
+    *w = 0;
+    return out;
+}
 
 // GLSL -> SPIR-V through shaderc with relaxed Vulkan rules. Optimization stays OFF so OpName /
 // OpMemberName debug info survives for reflection. Returned words are RL_MALLOC'd.
@@ -1191,7 +1227,7 @@ static void vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh, bool in
         if (tex == 0)
         {
             int unit = sh->bindingUnit[b];
-            if (unit >= 0 && unit < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) tex = VKRL.State.activeTextureSlots[unit];
+            if (unit >= 0 && unit < VKRL_MAX_TEXTURE_UNITS) tex = VKRL.State.activeTextureSlots[unit];
             if (tex == 0 && b == 0) tex = VKRL.State.currentTextureSlot;   // mesh diffuse fallback
         }
         if (tex == 0 || tex >= VKRL_MAX_TEXTURE_SLOTS || !VKRL.textureSlots[tex].view) tex = VKRL.defaultTextureSlot;
@@ -1468,7 +1504,7 @@ void rlDisableVertexAttribute(unsigned int idx)  { (void)idx; }
 void rlEnableStatePointer(int t, void *b)        { (void)t; (void)b; }
 void rlDisableStatePointer(int t)                { (void)t; }
 
-void rlActiveTextureSlot(int slot)               { if (slot >= 0 && slot < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) VKRL.State.activeTextureUnit = slot; }
+void rlActiveTextureSlot(int slot)               { if (slot >= 0 && slot < VKRL_MAX_TEXTURE_UNITS) VKRL.State.activeTextureUnit = slot; }
 
 void rlEnableTexture(unsigned int id)
 {
@@ -1499,6 +1535,8 @@ void rlTextureParameters(unsigned int id, int param, int value)
         case RL_TEXTURE_MIN_FILTER:
             t->minFilter = ((value == RL_TEXTURE_FILTER_NEAREST) || (value == RL_TEXTURE_FILTER_MIP_NEAREST) ||
                             (value == RL_TEXTURE_FILTER_NEAREST_MIP_LINEAR)) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+            t->mipMode   = ((value == RL_TEXTURE_FILTER_NEAREST_MIP_LINEAR) || (value == RL_TEXTURE_FILTER_MIP_LINEAR)) ?
+                            VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
             break;
         case RL_TEXTURE_WRAP_S:
         case RL_TEXTURE_WRAP_T:
@@ -1523,11 +1561,11 @@ void rlTextureParameters(unsigned int id, int param, int value)
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter    = t->magFilter,
             .minFilter    = t->minFilter,
-            .mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .mipmapMode   = t->mipMode,
             .addressModeU = t->wrapS,
             .addressModeV = t->wrapT,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            .maxLod       = 1.0f,
+            .maxLod       = (t->mipCount > 1) ? (float)t->mipCount : 1.0f,
         }, VK_ALLOC, &t->sampler));
 }
 void rlCubemapParameters(unsigned int id, int param, int value) { rlTextureParameters(id, param, value); }
@@ -2044,12 +2082,6 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
         pc.colDiffuse[0] = pc.colDiffuse[1] = pc.colDiffuse[2] = pc.colDiffuse[3] = 1.0f;
 
-        // rlgl binds rlSetUniformSampler registrations into GL units 1..4 at flush time; the
-        // registration table is cleared at the end of every flush (GL unit state persists)
-        for (int i = 0; i < 4; i++)
-            if (VKRL.State.samplerTextures[i] > 0 && (1 + i) < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS)
-                VKRL.State.activeTextureSlots[1 + i] = VKRL.State.samplerTextures[i];
-
         vkApplyDrawState(cb);
 
         VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
@@ -2129,7 +2161,6 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         batch->draws[i].vertexCount = 0;
         batch->draws[i].textureId   = VKRL.defaultTextureSlot;
     }
-    for (int i = 0; i < 4; i++) VKRL.State.samplerTextures[i] = 0;   // registrations are per-flush (rlgl)
     batch->drawCounter = 1;
 }
 
@@ -2876,8 +2907,141 @@ void rlUnloadTexture(unsigned int id)
     t->inUse = false;
 }
 
-void rlGenTextureMipmaps(unsigned int id, int w, int h, int f, int *mipmaps)
-{ (void)id;(void)w;(void)h;(void)f; if (mipmaps) *mipmaps = 1; }
+// Generate a full mip chain: read level 0 back, recreate the image with mipLevels, box-filter
+// each level on the CPU (matches GL glGenerateMipmap's conventional box filter), upload via host
+// image copy. RGBA8 only (every uncompressed load lands there via the RGB->RGBA expansion).
+void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps)
+{
+    if (mipmaps) *mipmaps = 1;
+    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return;
+    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (!t->image || t->format != VK_FORMAT_R8G8B8A8_UNORM) return;
+    (void)format;
+
+    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
+
+    // Read back level 0
+    unsigned char *level0 = (unsigned char *)RL_MALLOC((size_t)w*h*4);
+    vk.CopyImageToMemoryEXT(VKRL.device,
+        &(VkCopyImageToMemoryInfoEXT){
+            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+            .srcImage       = t->image,
+            .srcImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .regionCount    = 1,
+            .pRegions       = &(VkImageToMemoryCopyEXT){
+                VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+                .pHostPointer     = level0,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .imageExtent      = { (uint32_t)w, (uint32_t)h, 1 },
+            },
+        });
+
+    int mipCount = 1;
+    { int mw = w, mh = h; while (mw > 1 || mh > 1) { mw = (mw > 1) ? mw/2 : 1; mh = (mh > 1) ? mh/2 : 1; mipCount++; } }
+
+    // Recreate the image with the full chain
+    vkDestroyImageView(VKRL.device, t->view, VK_ALLOC);
+    vkDestroyImage(VKRL.device, t->image, VK_ALLOC);
+    vkFreeMemory(VKRL.device, t->memory, VK_ALLOC);
+    VK_CHECK(vkCreateImage(VKRL.device,
+        &(VkImageCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType     = VK_IMAGE_TYPE_2D,
+            .format        = t->format,
+            .extent        = { (uint32_t)w, (uint32_t)h, 1 },
+            .mipLevels     = (uint32_t)mipCount,
+            .arrayLayers   = 1,
+            .samples       = VK_SAMPLE_COUNT_1_BIT,
+            .tiling        = VK_IMAGE_TILING_OPTIMAL,
+            .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        }, VK_ALLOC, &t->image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
+    VK_CHECK(vkAllocateMemory(VKRL.device,
+        &(VkMemoryAllocateInfo){
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize  = req.size,
+            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, VK_ALLOC, &t->memory));
+    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
+    vk.TransitionImageLayoutEXT(VKRL.device, 1,
+        &(VkHostImageLayoutTransitionInfoEXT){
+            VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+            .image            = t->image,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)mipCount, 0, 1 },
+        });
+
+    // Upload level 0, then box-filter successive levels
+    unsigned char *src = level0;
+    int sw = w, sh = h;
+    for (int level = 0; level < mipCount; level++)
+    {
+        vk.CopyMemoryToImageEXT(VKRL.device,
+            &(VkCopyMemoryToImageInfoEXT){
+                VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                .dstImage       = t->image,
+                .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .regionCount    = 1,
+                .pRegions       = &(VkMemoryToImageCopyEXT){
+                    VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                    .pHostPointer     = src,
+                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)level, 0, 1 },
+                    .imageExtent      = { (uint32_t)sw, (uint32_t)sh, 1 },
+                },
+            });
+        if (level == mipCount - 1) break;
+        int dw = (sw > 1) ? sw/2 : 1, dh = (sh > 1) ? sh/2 : 1;
+        unsigned char *dst = (unsigned char *)RL_MALLOC((size_t)dw*dh*4);
+        for (int y = 0; y < dh; y++)
+        {
+            int y0 = y*2, y1 = (sh > 1) ? y*2 + 1 : y0;
+            for (int x = 0; x < dw; x++)
+            {
+                int x0 = x*2, x1 = (sw > 1) ? x*2 + 1 : x0;
+                for (int c = 0; c < 4; c++)
+                {
+                    int sum = src[(y0*sw + x0)*4 + c] + src[(y0*sw + x1)*4 + c]
+                            + src[(y1*sw + x0)*4 + c] + src[(y1*sw + x1)*4 + c];
+                    dst[(y*dw + x)*4 + c] = (unsigned char)((sum + 2)/4);
+                }
+            }
+        }
+        RL_FREE(src);
+        src = dst; sw = dw; sh = dh;
+    }
+    RL_FREE(src);
+
+    VK_CHECK(vkCreateImageView(VKRL.device,
+        &(VkImageViewCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image            = t->image,
+            .viewType         = VK_IMAGE_VIEW_TYPE_2D,
+            .format           = t->format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)mipCount, 0, 1 },
+        }, VK_ALLOC, &t->view));
+
+    // Sampler maxLod must cover the new chain (filters unchanged until SetTextureFilter)
+    t->mipCount = mipCount;
+    t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkDestroySampler(VKRL.device, t->sampler, VK_ALLOC);
+    VK_CHECK(vkCreateSampler(VKRL.device,
+        &(VkSamplerCreateInfo){
+            VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = t->magFilter,
+            .minFilter    = t->minFilter,
+            .mipmapMode   = t->mipMode,
+            .addressModeU = t->wrapS,
+            .addressModeV = t->wrapT,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .maxLod       = (float)mipCount,
+        }, VK_ALLOC, &t->sampler));
+
+    if (mipmaps) *mipmaps = mipCount;
+    TRACELOG(RL_LOG_INFO, "VKRL: [ID %u] mipmaps generated (%d levels)", id, mipCount);
+}
 
 void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
 {
@@ -3099,6 +3263,12 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     if (!vsCode) vsCode = rlvkDefaultVShaderCode;
     if (!fsCode) fsCode = rlvkDefaultFShaderCode;
 
+    // Rename identifiers Vulkan GLSL reserves (GL 330 allows them)
+    char *sanVs = vkSanitizeGlsl(vsCode);
+    char *sanFs = vkSanitizeGlsl(fsCode);
+    if (sanVs) vsCode = sanVs;
+    if (sanFs) fsCode = sanFs;
+
     // GL's gl_FragCoord origin is bottom-left; Vulkan's is top-left. When the FS reads it,
     // inject a wrapper after the #version line that flips Y by the target height (uniform,
     // written per draw from the current scope). The #define only rewrites code BELOW it.
@@ -3123,9 +3293,12 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     }
 
     uint32_t *vsSpv = NULL, *fsSpv = NULL; size_t vsWords = 0, fsWords = 0;
-    if (!vkCompileGlsl(vsCode, 0, &vsSpv, &vsWords)) { if (patchedFs) RL_FREE(patchedFs); return VKRL.defaultShaderSlot; }
-    if (!vkCompileGlsl(fsCode, 1, &fsSpv, &fsWords)) { RL_FREE(vsSpv); if (patchedFs) RL_FREE(patchedFs); return VKRL.defaultShaderSlot; }
+    bool vsOk = vkCompileGlsl(vsCode, 0, &vsSpv, &vsWords);
+    bool fsOk = vsOk && vkCompileGlsl(fsCode, 1, &fsSpv, &fsWords);
     if (patchedFs) RL_FREE(patchedFs);
+    if (sanVs) RL_FREE(sanVs);
+    if (sanFs) RL_FREE(sanFs);
+    if (!fsOk) { if (vsSpv) RL_FREE(vsSpv); return VKRL.defaultShaderSlot; }
 
     // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), reflect the
     // VS, then rewrite the FS's input locations to match the VS outputs BY NAME (GL link rules)
@@ -3371,17 +3544,18 @@ void rlSetUniformSampler(int loc, unsigned int textureId)
     int b = sh->uniforms[loc].samplerBinding;
     if (b < 0 || b >= VKRL_MAX_TEXTURE_UNITS) return;
 
-    // rlgl semantics: register the texture id into an internal unit (1..4) and point the sampler
-    // uniform at that unit. Some callers pass a unit index here directly (it lands in the table
-    // harmlessly; the unit's actually-bound texture wins at resolve time).
-    int slot = 0;
-    for (int i = 0; i < 4; i++)
+    // Some callers pass a texture UNIT index (rlSetUniformSampler(loc, 1) after binding at unit 1
+    // — GL resolves this by binding-model coincidence): a small value naming a unit that has a
+    // texture bound aliases that unit LIVE. Anything else is a texture id, bound directly.
+    if (textureId >= 1 && textureId <= 4 && VKRL.State.activeTextureSlots[textureId] != 0)
     {
-        if (VKRL.State.samplerTextures[i] == textureId || VKRL.State.samplerTextures[i] == 0) { slot = i; break; }
+        sh->bindingUnit[b] = (int)textureId;
+        sh->bindingTexture[b] = 0;
     }
-    VKRL.State.samplerTextures[slot] = textureId;
-    sh->bindingUnit[b] = 1 + slot;
-    sh->bindingTexture[b] = 0;
+    else
+    {
+        sh->bindingTexture[b] = textureId;
+    }
 }
 
 void rlSetShader(unsigned int id, int *locs)
