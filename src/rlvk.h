@@ -531,6 +531,7 @@ typedef struct rlvkData {
         uint32_t        currentFramebufferSlot;     // 0 = swapchain
         uint32_t        currentVAO;                 // mesh path: bound vertex array (0 = none)
         int             activeTextureUnit;          // GL glActiveTexture unit (rlActiveTextureSlot)
+        uint32_t        samplerTextures[4];         // rlSetUniformSampler registrations (units 1..4, rlgl semantics)
         uint32_t        currentVBO;                 // last bound vertex buffer (for rlSetVertexAttribute)
         float           meshColDiffuse[4];          // captured from rlSetUniform(COLOR_DIFFUSE) by DrawMesh
         float           texcoordx, texcoordy;
@@ -762,6 +763,10 @@ static bool vkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint
     p_shaderc_compile_options_set_auto_map_locations(opts, true);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_VS);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_fragment_shader, shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_FS);
+    // Vertex-stage samplers start at binding 8 so they never collide with FS samplers (0..7):
+    // both stages auto-bind from 0 otherwise (vertex texture fetch, e.g. displacement maps)
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_texture, 8);
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_sampler, 8);
 
     shaderc_shader_kind kind = (stage == 0) ? shaderc_vertex_shader : (stage == 1) ? shaderc_fragment_shader : shaderc_compute_shader;
     shaderc_compilation_result_t res = p_shaderc_compile_into_spv(
@@ -1179,6 +1184,7 @@ static void vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh, bool in
         {
             int unit = sh->bindingUnit[b];
             if (unit >= 0 && unit < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) tex = VKRL.State.activeTextureSlots[unit];
+            if (tex == 0 && unit >= 1 && unit <= 4) tex = VKRL.State.samplerTextures[unit - 1];   // rlSetUniformSampler registration
             if (tex == 0 && b == 0) tex = VKRL.State.currentTextureSlot;   // mesh diffuse fallback
         }
         if (tex == 0 || tex >= VKRL_MAX_TEXTURE_SLOTS || !VKRL.textureSlots[tex].view) tex = VKRL.defaultTextureSlot;
@@ -3025,7 +3031,8 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
             "uniform float rlvkFbHeight;\n"
             "vec4 rlvkFragCoord() { return vec4(gl_FragCoord.x, rlvkFbHeight - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w); }\n"
             "#define gl_FragCoord rlvkFragCoord()\n";
-        const char *nl = strchr(fsCode, '\n');   // end of the #version line
+        const char *ver = strstr(fsCode, "#version");
+        const char *nl = ver ? strchr(ver, '\n') : NULL;   // end of the #version line (comments may precede it)
         if (nl)
         {
             size_t head = (size_t)(nl - fsCode) + 1;
@@ -3284,7 +3291,19 @@ void rlSetUniformSampler(int loc, unsigned int textureId)
     VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
     if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount) return;
     int b = sh->uniforms[loc].samplerBinding;
-    if (b >= 0 && b < VKRL_MAX_TEXTURE_UNITS) sh->bindingTexture[b] = textureId;
+    if (b < 0 || b >= VKRL_MAX_TEXTURE_UNITS) return;
+
+    // rlgl semantics: register the texture id into an internal unit (1..4) and point the sampler
+    // uniform at that unit. Some callers pass a unit index here directly (it lands in the table
+    // harmlessly; the unit's actually-bound texture wins at resolve time).
+    int slot = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        if (VKRL.State.samplerTextures[i] == textureId || VKRL.State.samplerTextures[i] == 0) { slot = i; break; }
+    }
+    VKRL.State.samplerTextures[slot] = textureId;
+    sh->bindingUnit[b] = 1 + slot;
+    sh->bindingTexture[b] = 0;
 }
 
 void rlSetShader(unsigned int id, int *locs)
