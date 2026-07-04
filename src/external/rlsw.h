@@ -4111,13 +4111,35 @@ void swReadPixels(int x, int y, int w, int h, SWformat format, SWtype type, void
 
     if ((x >= w) || (y >= h)) return;
 
-    if ((pFormat == SW_FRAMEBUFFER_COLOR_FORMAT) && (x == 0) && (y == 0) && (w == RLSW.colorBuffer->width) && (h == RLSW.colorBuffer->height))
+    // GL convention: glReadPixels returns rows starting at (x,y) = BOTTOM-LEFT, ordered
+    // bottom-up — which is the internal color buffer's storage order — and in the REQUESTED
+    // format (no display swizzle). The sw_framebuffer_output_* helpers are DISPLAY paths
+    // (top-down rows + optional BGRA): routing readback through them made every consumer of
+    // glReadPixels semantics (rlgl's rlReadScreenPixels un-flips the GL order for screenshots)
+    // produce vertically mirrored images with red/blue swapped.
     {
-        sw_framebuffer_output_fast(pixels, RLSW.colorBuffer);
-    }
-    else
-    {
-        sw_framebuffer_output_copy(pixels, RLSW.colorBuffer, x, y, w, h, pFormat);
+        int stride = RLSW.colorBuffer->width;
+        int dstPixelSize = SW_PIXELFORMAT_SIZE[pFormat];
+        sw_pixel_write_color8_f setColor8 = sw_pixel_get_write_color8_func(pFormat);
+
+        const uint8_t *src = (const uint8_t *)(RLSW.colorBuffer->pixels) + ((size_t)y*stride + x)*SW_FRAMEBUFFER_COLOR_SIZE;
+        uint8_t *d = (uint8_t *)pixels;
+
+        for (int iy = 0; iy < h; iy++)
+        {
+            const uint8_t *line = src;
+            uint8_t *dline = d;
+            for (int ix = 0; ix < w; ix++)
+            {
+                uint8_t color[4];
+                SW_FRAMEBUFFER_COLOR8_GET(color, line, 0);
+                setColor8(dline, color, 0);
+                line += SW_FRAMEBUFFER_COLOR_SIZE;
+                dline += dstPixelSize;
+            }
+            src += (size_t)stride*SW_FRAMEBUFFER_COLOR_SIZE;
+            d += (size_t)w*dstPixelSize;
+        }
     }
 }
 
