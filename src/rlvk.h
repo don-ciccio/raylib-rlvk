@@ -2722,7 +2722,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
         out[i*4 + 0] = bgra ? src[i*4 + 2] : src[i*4 + 0];
         out[i*4 + 1] = src[i*4 + 1];
         out[i*4 + 2] = bgra ? src[i*4 + 0] : src[i*4 + 2];
-        out[i*4 + 3] = src[i*4 + 3];
+        out[i*4 + 3] = 255;   // opaque, like rlgl's rlReadScreenPixels (backbuffer alpha is not retrieved)
     }
 
     vkUnmapMemory(VKRL.device, rbMem);
