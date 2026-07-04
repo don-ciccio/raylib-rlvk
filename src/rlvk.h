@@ -566,7 +566,7 @@ typedef struct rlvkData {
     // Current dynamic-rendering scope (0 = swapchain/backbuffer, else fbSlots[] id). GL render
     // textures are BOTTOM-UP, so FBO scopes render without the Y-flip (flipY=false, CCW front);
     // raylib's negative-source-rect convention then displays them correctly.
-    struct {
+    struct VkRlScope {
         VkFormat        colorFormats[8];    // attachment formats (float formats disable blending)
         uint32_t        fbSlot;
         uint32_t        width, height;
@@ -613,9 +613,10 @@ typedef struct rlvkData {
     VkImage                 depthImage [VKRL_FRAME_INDEX_COUNT];   // one depth buffer per frame-in-flight
     VkImageView             depthView  [VKRL_FRAME_INDEX_COUNT];
     VkDeviceMemory          depthMemory[VKRL_FRAME_INDEX_COUNT];
-    VkImage                 msaaImage  [VKRL_FRAME_INDEX_COUNT];   // 4x color target (resolves to swapchain)
+    VkImage                 msaaImage  [VKRL_FRAME_INDEX_COUNT];   // 4x color target (resolved to swapchain)
     VkImageView             msaaView   [VKRL_FRAME_INDEX_COUNT];
     VkDeviceMemory          msaaMemory [VKRL_FRAME_INDEX_COUNT];
+    VkShaderEXT             resolveVert, resolveFrag;   // manual sRGB-correct MSAA resolve pass
     VkExtent2D              swapchainExtent;
     VkFormat                swapchainFormat;
     VkFormat                depthFormat;
@@ -674,6 +675,7 @@ static bool         vkInitLogicalDevice (void);
 static bool         vkInitDefaultShader (void);
 static void         vkBeginFrame        (void);
 static void         vkApplyDrawState    (VkCommandBuffer cb);
+static void         vkResolveMsaa       (VkCommandBuffer cb);
 static void         vkPushTexture       (VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot);
 static uint32_t     vkCreateVBO         (const void *data, int size, bool isIndex);
 static void         vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, uint32_t bytes);
@@ -1871,9 +1873,6 @@ void rlDisableFramebuffer(void)
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView          = (VKRL.msaaSamples > 1) ? VKRL.msaaView[fi] : VKRL.swapchainViews[imageIndex],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .resolveMode        = (VKRL.msaaSamples > 1) ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
-            .resolveImageView   = (VKRL.msaaSamples > 1) ? VKRL.swapchainViews[imageIndex] : VK_NULL_HANDLE,
-            .resolveImageLayout = (VKRL.msaaSamples > 1) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         },
@@ -1995,9 +1994,6 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView          = (VKRL.msaaSamples > 1) ? VKRL.msaaView[fi] : VKRL.swapchainViews[imageIndex],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .resolveMode        = (VKRL.msaaSamples > 1) ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
-            .resolveImageView   = (VKRL.msaaSamples > 1) ? VKRL.swapchainViews[imageIndex] : VK_NULL_HANDLE,
-            .resolveImageLayout = (VKRL.msaaSamples > 1) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         },
@@ -3471,6 +3467,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
     vkMapMemory(VKRL.device, rbMem, 0, sizeBytes, 0, &rbMapped);
 
     vk.CmdEndRendering(cb);
+    if (VKRL.msaaSamples > 1) vkResolveMsaa(cb);   // sRGB-correct manual resolve into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -4397,26 +4394,10 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     vk.CmdSetRasterizationSamplesEXT(cb, scopeSamples);
     vk.CmdSetSampleMaskEXT     (cb, scopeSamples, (VkSampleMask[]){ 0xFFFFFFFFu });
 
-    // The negative-height viewport mirrors geometry in Y, but the standard 4x sample pattern is
-    // NOT symmetric under that mirror — edge coverage picks different samples than GL and every
-    // MSAA edge pixel drifts. Use the Y-MIRRORED standard pattern so flipped rasterization sees
-    // exactly the sample layout GL used on the unflipped geometry.
-    if (0)   // experiment: Y-mirrored sample pattern measured WORSE than the default (5484 vs 2034 px
-             // on basic_lighting) — the MSAA edge drift is not (only) sample-position mirroring
-    {
-        vk.CmdSetSampleLocationsEnableEXT(cb, VK_TRUE);
-        vk.CmdSetSampleLocationsEXT(cb, &(VkSampleLocationsInfoEXT){
-            VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
-            .sampleLocationsPerPixel = VK_SAMPLE_COUNT_4_BIT,
-            .sampleLocationGridSize  = { 1, 1 },
-            .sampleLocationsCount    = 4,
-            .pSampleLocations        = (VkSampleLocationEXT[]){
-                // standard: (.375,.125)(.875,.375)(.125,.625)(.625,.875) — mirrored y -> 1-y
-                { 0.375f, 0.875f }, { 0.875f, 0.625f }, { 0.125f, 0.375f }, { 0.625f, 0.125f },
-            },
-        });
-    }
-    else vk.CmdSetSampleLocationsEnableEXT(cb, VK_FALSE);
+    // Default sample locations are correct: glGetMultisamplefv on the GL side reports the
+    // standard 4x pattern (identical physical positions once GL's y-up convention is flipped).
+    // The old MSAA edge drift was the RESOLVE, not the positions — see vkResolveMsaa (sRGB).
+    vk.CmdSetSampleLocationsEnableEXT(cb, VK_FALSE);
     vk.CmdSetAlphaToCoverageEnableEXT(cb, VK_FALSE);
 
     // Blend equation from the raylib blend mode (factor/equation sets mirror rlgl's glBlendFunc
@@ -4500,6 +4481,106 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     vk.CmdSetLineStippleEnableEXT(cb, VK_FALSE);
     vk.CmdSetLineRasterizationModeEXT(cb, (VKRL.scope.samples > 1) ?
         VK_LINE_RASTERIZATION_MODE_DEFAULT : VK_LINE_RASTERIZATION_MODE_BRESENHAM);
+}
+
+// Manual MSAA resolve: fullscreen-triangle pass fetching the 4 samples and averaging in LINEAR
+// space (sRGB decode -> mean -> encode), replicating the NVIDIA GL default-framebuffer resolve
+// bit-for-bit where the fixed-function AVERAGE resolve (raw byte mean) diverges on every AA edge.
+// Called with NO rendering scope open (caller just ended the msaa scope); leaves none open.
+// The swapchain image (untouched since its UNDEFINED->COLOR_ATTACHMENT transition at frame
+// start) receives the resolved image and stays in COLOR_ATTACHMENT_OPTIMAL for present/readback.
+static void vkResolveMsaa(VkCommandBuffer cb)
+{
+    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
+    uint32_t imageIndex = VKRL.currentImageIndex;
+
+    // msaa color: COLOR_ATTACHMENT -> SHADER_READ_ONLY (texelFetch source)
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image            = VKRL.msaaImage[fi],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        },
+    });
+
+    vk.CmdBeginRendering(cb, &(VkRenderingInfo){
+        VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &(VkRenderingAttachmentInfo){
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView   = VKRL.swapchainViews[imageIndex],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,   // fully overwritten
+            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+        },
+    });
+
+    // Full draw state through vkApplyDrawState with a temporary 1x swapchain-target scope and
+    // neutral raster state (no blend/depth/cull/scissor), restored after recording the draw
+    struct VkRlScope savedScope = VKRL.scope;
+    bool sBlend = VKRL.State.colorBlendEnabled, sDepth = VKRL.State.depthTest,
+         sCull = VKRL.State.cullEnabled, sScissor = VKRL.State.scissorEnabled,
+         sWire = VKRL.State.wireMode, sPoint = VKRL.State.pointMode;
+    int sVx = VKRL.State.viewportX, sVy = VKRL.State.viewportY,
+        sVw = VKRL.State.viewportW, sVh = VKRL.State.viewportH;
+    int sBlendMode = VKRL.State.blendMode;
+    VKRL.scope.fbSlot = 0;
+    VKRL.scope.width  = VKRL.swapchainExtent.width;
+    VKRL.scope.height = VKRL.swapchainExtent.height;
+    VKRL.scope.colorCount = 1;
+    VKRL.scope.colorFormats[0] = VKRL.swapchainFormat;
+    VKRL.scope.samples = 1;
+    VKRL.scope.flipY   = false;
+    VKRL.State.colorBlendEnabled = false;
+    VKRL.State.depthTest = false;
+    VKRL.State.cullEnabled = false;
+    VKRL.State.scissorEnabled = false;
+    VKRL.State.wireMode = false;
+    VKRL.State.pointMode = false;
+    VKRL.State.blendMode = RL_BLEND_ALPHA;
+    VKRL.State.viewportX = 0; VKRL.State.viewportY = 0;
+    VKRL.State.viewportW = (int)VKRL.swapchainExtent.width;
+    VKRL.State.viewportH = (int)VKRL.swapchainExtent.height;
+    vkApplyDrawState(cb);
+    VKRL.scope = savedScope;
+    VKRL.State.colorBlendEnabled = sBlend; VKRL.State.depthTest = sDepth;
+    VKRL.State.cullEnabled = sCull; VKRL.State.scissorEnabled = sScissor;
+    VKRL.State.wireMode = sWire; VKRL.State.pointMode = sPoint;
+    VKRL.State.blendMode = sBlendMode;
+    VKRL.State.viewportX = sVx; VKRL.State.viewportY = sVy;
+    VKRL.State.viewportW = sVw; VKRL.State.viewportH = sVh;
+
+    vk.CmdBindShadersEXT(cb, 2,
+        (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
+        (VkShaderEXT[]){ VKRL.resolveVert, VKRL.resolveFrag });
+    vk.CmdSetVertexInputEXT(cb, 0, NULL, 0, NULL);
+    vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+
+    vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout, 0, 1,
+        &(VkWriteDescriptorSet){
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstBinding      = 0,
+            .descriptorCount = 1,
+            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo      = &(VkDescriptorImageInfo){
+                .sampler     = VKRL.textureSlots[VKRL.defaultTextureSlot].sampler,   // texelFetch ignores it
+                .imageView   = VKRL.msaaView[fi],
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            },
+        });
+
+    vk.CmdDraw(cb, 3, 1, 0, 0);
+    vk.CmdEndRendering(cb);
 }
 
 static bool vkInitFrameRing(void)
@@ -4779,7 +4860,8 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                     .mipLevels     = 1, .arrayLayers = 1,
                     .samples       = VK_SAMPLE_COUNT_4_BIT,
                     .tiling        = VK_IMAGE_TILING_OPTIMAL,
-                    .usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    // SAMPLED: the manual resolve pass reads the samples with texelFetch
+                    .usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                 }, VK_ALLOC, &VKRL.msaaImage[i]));
             VkMemoryRequirements mreq;
@@ -4799,6 +4881,36 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                     .format           = VKRL.swapchainFormat,
                     .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
                 }, VK_ALLOC, &VKRL.msaaView[i]));
+        }
+
+        // Manual resolve pass shaders (linked fullscreen-triangle VS + sRGB-resolve FS).
+        // The fixed-function AVERAGE resolve averages raw values; NVIDIA GL's default-FB
+        // resolve decodes sRGB, averages linear, re-encodes — measured 137/188/225 for
+        // 1/4, 1/2, 3/4 white coverage where linear gives 64/128/191.
+        if (!VKRL.resolveVert)
+        {
+            VkPushConstantRange pcRange = {
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkRlPushConstants) };
+            VkShaderCreateInfoEXT infos[2] = {
+                { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+                  .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_VERTEX_BIT, .nextStage = VK_SHADER_STAGE_FRAGMENT_BIT,
+                  .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+                  .codeSize = sizeof(rlvkResolveVertSpv), .pCode = rlvkResolveVertSpv, .pName = "main",
+                  .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+                  .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
+                { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+                  .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+                  .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+                  .codeSize = sizeof(rlvkResolveFragSpv), .pCode = rlvkResolveFragSpv, .pName = "main",
+                  .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+                  .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
+            };
+            VkShaderEXT sh[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+            VK_CHECK(vk.CreateShadersEXT(VKRL.device, 2, infos, VK_ALLOC, sh));
+            VKRL.resolveVert = sh[0];
+            VKRL.resolveFrag = sh[1];
         }
     }
 
@@ -4901,9 +5013,6 @@ static void vkBeginFrame(void)
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView          = msaa ? VKRL.msaaView[fi] : VKRL.swapchainViews[imageIndex],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .resolveMode        = msaa ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
-            .resolveImageView   = msaa ? VKRL.swapchainViews[imageIndex] : VK_NULL_HANDLE,
-            .resolveImageLayout = msaa ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue  = { .color = { .float32 = {
@@ -4945,6 +5054,7 @@ void rlvkPresent(void)
     VkCommandBuffer cb  = VKRL.cmdBufs[fi];
 
     vk.CmdEndRendering(cb);
+    if (VKRL.msaaSamples > 1) vkResolveMsaa(cb);   // sRGB-correct manual resolve into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
