@@ -6,31 +6,27 @@ image-equivalence with the OpenGL backend across all examples.
 **Read [`rlvk-plan.md`](rlvk-plan.md) first** — it has the architecture decisions, build/test
 process, bug log, and the diagnosed remaining work. This file is the short tracker.
 
-## Current status (2026-07-04, run 23)
+## Current status (2026-07-05, run 25)
 
-Branch `vulkan-backend`. **438 / 646 image-equivalence frames pass bit-exact** (project started
-at 9). **Zero crashing examples.** All major subsystems work: runtime GLSL (default + custom
-shaders), MRT framebuffers, depth-only shadowmap FBOs + depth blit, fullscreen-quad passes,
-cubemaps, mipmaps, instancing, GPU skinning, blend modes, scissor, point/wire modes.
+Branch `vulkan-backend`. **504 / 646 frames pass** (project started at 9), **zero crashers**,
+with `spatial_tolerance 1` in the diff (absorbs 1px rasterization tie-break shifts; user-approved).
 
-The remaining 190 failing frames decompose as:
-- ~104 frames <1k px + most of the 1k-10k band + several >10k (e.g. shaders_model_shader, visually
-  identical): **cross-driver rasterization/precision differences** — curve/diagonal line
-  tie-breaks, mipmap box-filter rounding vs NVIDIA GL, pow()/exp() ULP in lighting shaders.
-  These are NOT bit-matchable from a different API against NVIDIA's GL rasterizer. Closing them
-  requires a tolerance POLICY (e.g. pass if <0.5% px differ and mean delta small), not code.
-- Real remaining work: deferred lighting contribution (gbuffer float sampling — geometry+albedo
-  composite works), core_vr_simulator (stereo/multiview unimplemented), shaders_spotlight
-  (textures render black — unexplained), models_animation_blend_custom, core_2d_camera_split_screen,
-  text_3d_drawing, shaders_ascii/cel_shading (likely mip/precision class).
+Root causes fixed this stretch: float-attachment blending (deferred gbuffer erased by undefined
+vec3 alpha; NVIDIA GL acts as alpha=1 -> blend disabled for 16F/32F attachments), ACTIVE vs BATCH
+shader split (rlgl's rlEnableShader is bare glUseProgram; SetShaderValue before drawing hijacked
+the whole batch -> spotlight 39104->0), bone attributes fall back to GL's generic default (0,0,0,1)
+when SUPPORT_GPU_SKINNING=0 leaves them unbound (blend_custom 25251->0), MRT + rlLoadDrawQuad +
+depth blit + scope-keyed FBO binding, vertexBoneIndices spelling.
 
-## Remaining work
-- [ ] Decide the tolerance policy with the user (pixel-budget pass criteria) for the
-      rasterization/ULP tail — the honest endgame for cross-API comparison
-- [ ] Deferred lighting: lights land in the UBO but contribute black — suspect gbuffer
-      position/normal sampling (RGBA16F attachments)
-- [ ] Stereo rendering (multiview) for core_vr_simulator
-- [ ] spotlight/blend_custom/split_screen-2d/text_3d individual diagnoses
+## Remaining (124 frames, ~42 examples)
+
+- core_vr_simulator (52.9k): stereo rendering (multiview) — unimplemented feature
+- 3D perspective grid/wireframe lines (text_3d 15.4k, models tail): the tie-break class in
+  perspective, beyond the ortho-only +0.5px nudge and the 1px spatial tolerance
+- Shader-math precision (sieve 17.3k integer pattern, cel_shading, model_shader mip rounding,
+  basic_lighting 9.4k specular pow): visually identical, not bit-matchable
+- deferred 11.5k (frames 10/30 with orbiting lights — precision-class residual)
+- audio visualizations (module_playing 6.2k), misc small tail — see vk_diff25.log
 
 ## Build & test (quick)
 
