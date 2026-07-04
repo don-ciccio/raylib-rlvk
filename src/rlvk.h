@@ -717,6 +717,7 @@ static uint32_t     vkFindMemoryType       (uint32_t typeBits, VkMemoryPropertyF
     SC_FUNC(shaderc_compile_options_set_auto_bind_uniforms)     \
     SC_FUNC(shaderc_compile_options_set_auto_map_locations)     \
     SC_FUNC(shaderc_compile_options_set_vulkan_rules_relaxed)   \
+    SC_FUNC(shaderc_compile_options_set_optimization_level)     \
     SC_FUNC(shaderc_compile_options_set_binding_base_for_stage) \
     SC_FUNC(shaderc_compile_into_spv)                           \
     SC_FUNC(shaderc_result_get_compilation_status)              \
@@ -814,6 +815,9 @@ static bool vkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint
     shaderc_compile_options_t opts = p_shaderc_compile_options_initialize();
     p_shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
     p_shaderc_compile_options_set_vulkan_rules_relaxed(opts, true);
+    // NOTE: do NOT enable shaderc_compile_options_set_optimization_level — spirv-opt
+    // restructures the implicit default uniform block and breaks the reflection contract
+    // (measured: even core_basic_window regressed to 1976 differing px).
     p_shaderc_compile_options_set_auto_bind_uniforms(opts, true);
     p_shaderc_compile_options_set_auto_map_locations(opts, true);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_VS);
