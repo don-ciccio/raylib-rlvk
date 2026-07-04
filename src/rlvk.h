@@ -1454,6 +1454,7 @@ void rlDisableShader(void) { VKRL.State.currentShaderSlot = VKRL.defaultShaderSl
 // was already flushed by raylib's BeginTextureMode/EndTextureMode before this is called.
 void rlEnableFramebuffer(unsigned int id)
 {
+    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG enableFB id=%u cur=%u FA=%d fc=%llu", id, VKRL.State.currentFramebufferSlot, (int)VKRL.frameActive, (unsigned long long)VKRL.frameCounter);
     if (id == VKRL.State.currentFramebufferSlot) return;
     VKRL.State.currentFramebufferSlot = id;
     if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
@@ -1539,6 +1540,7 @@ void rlEnableFramebuffer(unsigned int id)
 void rlDisableFramebuffer(void)
 {
     uint32_t id = VKRL.State.currentFramebufferSlot;
+    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG disableFB id=%u FA=%d fc=%llu", id, (int)VKRL.frameActive, (unsigned long long)VKRL.frameCounter);
     VKRL.State.currentFramebufferSlot = 0;
     if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS || !VKRL.frameActive) return;
 
@@ -1592,6 +1594,7 @@ void rlDisableFramebuffer(void)
     VKRL.scope.width  = VKRL.swapchainExtent.width;
     VKRL.scope.height = VKRL.swapchainExtent.height;
     VKRL.scope.flipY  = true;
+    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (unsigned long long)VKRL.frameCounter, VKRL.currentImageIndex);
 }
 unsigned int rlGetActiveFramebuffer(void)        { return VKRL.State.currentFramebufferSlot; }
 void rlActiveDrawBuffers(int count)              { (void)count; }
@@ -1690,7 +1693,8 @@ void rlglInit(int width, int height)
     // Defaults match GL backend
     VKRL.State.depthTest         = false;
     VKRL.State.depthWrite        = true;
-    VKRL.State.cullEnabled       = false;
+    VKRL.State.cullEnabled       = true;                // rlgl does glEnable(GL_CULL_FACE) at init
+    VKRL.State.cullMode          = RL_CULL_FACE_BACK;
     VKRL.State.cullMode          = RL_CULL_FACE_BACK;
     VKRL.State.colorBlendEnabled = true;
     VKRL.State.colorMask[0] = VKRL.State.colorMask[1] = VKRL.State.colorMask[2] = VKRL.State.colorMask[3] = true;
@@ -2731,6 +2735,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
 
     VKRL.frameActive   = false;
     VKRL.frameConsumed = true;
+    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameREADBACK fc=%llu", (unsigned long long)VKRL.frameCounter);
     return out;
 }
 
@@ -3445,16 +3450,19 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     VkCullModeFlags cullMode = VK_CULL_MODE_NONE;
     if (VKRL.State.cullEnabled) cullMode = (VKRL.State.cullMode == RL_CULL_FACE_FRONT) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
     vk.CmdSetCullMode          (cb, cullMode);
-    // The Y-flip (swapchain scope) reverses winding, so CW keeps GL's CCW-front as front-facing;
-    // FBO scopes have no flip and use CCW directly
-    vk.CmdSetFrontFace         (cb, VKRL.scope.flipY ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    // Winding in Vulkan's y-down framebuffer space: GL-CCW geometry through the swapchain's
+    // NEGATIVE-height viewport stays visually CCW (Vulkan y-down convention => CCW front);
+    // through an FBO's positive viewport it lands vertically mirrored => CW front. (Verified
+    // against GL: batch text quads culled with the opposite choice.)
+    vk.CmdSetFrontFace         (cb, VKRL.scope.flipY ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
     vk.CmdSetDepthTestEnable   (cb, VKRL.State.depthTest  ? VK_TRUE : VK_FALSE);
     vk.CmdSetDepthWriteEnable  (cb, VKRL.State.depthWrite ? VK_TRUE : VK_FALSE);
     vk.CmdSetDepthCompareOp    (cb, VK_COMPARE_OP_LESS_OR_EQUAL);
     vk.CmdSetDepthBiasEnable   (cb, VK_FALSE);
     vk.CmdSetStencilTestEnable (cb, VK_FALSE);
     vk.CmdSetPrimitiveRestartEnable(cb, VK_FALSE);
-    vk.CmdSetPolygonModeEXT        (cb, VK_POLYGON_MODE_FILL);
+    vk.CmdSetPolygonModeEXT        (cb, VKRL.State.pointMode ? VK_POLYGON_MODE_POINT :
+                                         VKRL.State.wireMode  ? VK_POLYGON_MODE_LINE  : VK_POLYGON_MODE_FILL);
     vk.CmdSetRasterizationSamplesEXT(cb, VK_SAMPLE_COUNT_1_BIT);
     vk.CmdSetSampleMaskEXT     (cb, VK_SAMPLE_COUNT_1_BIT, (VkSampleMask[]){ 0xFFFFFFFFu });
     vk.CmdSetAlphaToCoverageEnableEXT(cb, VK_FALSE);
@@ -3886,6 +3894,7 @@ static void vkBeginFrame(void)
 // SwapScreenBuffer. If nothing drew this frame, still present a cleared frame.
 void rlvkPresent(void)
 {
+    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG present FA=%d consumed=%d fc=%llu", (int)VKRL.frameActive, (int)VKRL.frameConsumed, (unsigned long long)VKRL.frameCounter);
     if (!isGpuReady || !VKRL.swapchain) return;
     if (VKRL.frameConsumed) { VKRL.frameConsumed = false; VKRL.frameCounter++; return; }  // rlReadScreenPixels already presented
     if (!VKRL.frameActive) vkBeginFrame();
