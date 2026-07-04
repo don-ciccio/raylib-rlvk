@@ -95,6 +95,7 @@ Required device extensions:
 - `VK_EXT_shader_object` — replaces all `VkPipeline` objects with `VkShaderEXT`. There are NO pipelines in this backend.
 - `VK_EXT_host_image_copy` — direct CPU→VkImage upload, no staging buffer dance.
 - `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively (`vkCmdSetDepthClipNegativeOneToOneEXT`), so shaders (including user shaders) need no clip-z remap.
+- `VK_EXT_sample_locations` — MSAA scopes set GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern) so edge coverage matches the GL backend bit-for-bit under unmirrored rendering.
 
 Required 1.4-core features (`VkPhysicalDeviceVulkan14Features`): `dynamicRenderingLocalRead`, `pushDescriptor`, `maintenance5`, `maintenance6`.
 
@@ -114,8 +115,8 @@ Required 1.1-core features: `multiview`.
 - **Persistent-mapped vertex buffer.** `rlVertexBuffer.vertices/texcoords/normals/colors/indices` pointers point into a `HOST_VISIBLE | HOST_COHERENT` mapped buffer; each flush copies the used range into a per-frame bump arena that is bound as the vertex/index buffer (fence-gated reuse).
 - **Runtime GLSL via glslang relaxed rules.** (PIVOT.) `rlLoadShaderCode` compiles raylib's GLSL 330 with `GLSLANG_SHADER_VULKAN_RULES_RELAXED + AUTO_MAP_BINDINGS + AUTO_MAP_LOCATIONS`: loose `uniform`s are gathered into an implicit default uniform block backed by a per-shader host-mapped UBO (SPIR-V reflection provides name→offset for `rlGetLocationUniform`/`rlSetUniform*`); `sampler2D`s auto-bind to the push-descriptor set. The stock raylib default shader compiles at init through this same path.
 - **Synchronization2 only.** Every barrier is `VkDependencyInfo` consumed by `vkCmdPipelineBarrier2`. Every submit is `vkQueueSubmit2`. Timeline semaphores throughout.
-- **Multiview for stereo.** `viewMask = 0b11` in `VkRenderingInfo` when stereo is enabled. No per-eye recording loop.
-- **Negative-height viewport.** Y-axis flipped at the viewport level (`viewport.height = -h; viewport.y = h;`) so user shaders written for the GL backend continue to work without modification.
+- **Stereo = rlgl's per-eye flush loop.** (PIVOT 2026-07-04, replaces multiview.) The batch flush repeats per eye with half-width viewports and per-eye view-offset/projection matrices, exactly like `rlgl.h` — required for pixel-equivalence with the GL backend's output.
+- **Unmirrored rendering + flip at present.** (PIVOT 2026-07-04, replaces the negative-height viewport.) Every scope — swapchain included — rasterizes with a POSITIVE viewport into a per-frame intermediate (or MSAA) image in GL's memory orientation, so rasterizer boundary tie-breaks (fill rule, Bresenham rows), `gl_FragCoord`, winding, and MSAA sample positions match GL natively. The frame is Y-flipped into the swapchain at present/readback: an exact row-swap blit, or the MSAA resolve pass. MSAA resolve is a manual fullscreen pass doing the sRGB-correct average (decode → linear mean → encode) that NVIDIA GL's resolve performs; `VK_RESOLVE_MODE_AVERAGE` averages raw bytes and cannot match. GL's 4x sample positions apply verbatim via `VK_EXT_sample_locations`.
 
 ### API compliance with `rlgl.h`
 

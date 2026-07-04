@@ -40,8 +40,12 @@
 *       - Vertex shaders pull attributes from BDA pointers (gl_VertexIndex). No vertex input
 *         fixed function, no vkCmdSetVertexInputEXT for the default batch path.
 *       - All sync via vkCmdPipelineBarrier2 / vkQueueSubmit2.
-*       - Multiview for stereo (viewMask = 0b11). No per-eye recording loop.
-*       - Negative-height viewport for GL-compatible Y-up clip space.
+*       - Stereo mirrors rlgl's per-eye flush loop (half-width viewports + per-eye matrices).
+*       - UNMIRRORED rendering: every scope rasterizes with a POSITIVE viewport in GL's memory
+*         orientation (boundary tie-breaks, gl_FragCoord, and sample positions then match GL
+*         natively); the frame is Y-flipped into the swapchain at present/readback — an exact
+*         row-swap blit, or the sRGB-correct manual MSAA resolve pass (NVIDIA GL resolves
+*         MSAA in LINEAR space; VK_RESOLVE_MODE_AVERAGE averages raw bytes and cannot match).
 *
 *   STYLE:
 *       - Vulkan struct construction uses compound literals with positional sType (and pNext

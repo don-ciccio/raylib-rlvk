@@ -6,28 +6,41 @@ image-equivalence with the OpenGL backend across all examples.
 **Read [`rlvk-plan.md`](rlvk-plan.md) first** — it has the architecture decisions, build/test
 process, bug log, and the diagnosed remaining work. This file is the short tracker.
 
-## Current status (2026-07-05, run 26)
+## Current status (2026-07-04, run 30)
 
-Branch `vulkan-backend`. **504 / 646 frames pass** (from 9 at project start), **zero crashers**,
-`spatial_tolerance 1` active. MSAA 4x implemented (FLAG_MSAA_4X_HINT): per-frame multisampled
-color+depth resolved into the swapchain, per-scope sample state, rectangular lines under MSAA.
-The 20 MSAA-baseline examples dropped 3-5x in diff (basic_lighting 9440->2034, text_3d 15388->3319)
-but their AA edge gradients still differ at sample-coverage granularity (max delta ~71).
+Branch `vulkan-backend`. **581 / 646 frames pass** (from 9 at project start), **zero crashers**,
+`spatial_tolerance 1` active. This session's root causes (runs 27-30, +77 frames):
 
-## Remaining (124 frames) — decomposition
+- **VR stereo** = rlgl's per-eye flush loop (52,893 -> 2 px residual).
+- **Deferred pixel-perfect (0/0/0)**: rlEnableTexture no longer selects the batch texture
+  (rlgl semantics: only rlSetTexture does); unmatched FS inputs are demoted to Private in
+  SPIR-V (an unused `in vec2 texCoord2` violated VUID-08743 and blacked the composite);
+  vkPushTexture substitutes the default texture when a slot is in attachment layout.
+- **sRGB-correct manual MSAA resolve**: NVIDIA GL resolves MSAA in LINEAR space (1/4,1/2,3/4
+  white coverage -> 137/188/225, not 64/128/191). Fullscreen sampler2DMS pass replicates it
+  bit-for-bit (probe: 0/360000). Erased the entire "MSAA edge gradient" class.
+- **UNMIRRORED rendering** (architecture pivot): all scopes rasterize with a positive viewport
+  in GL's memory orientation (per-frame 1x intermediate or msaa image), Y-flipped into the
+  swapchain at present/readback. Kills every mirrored tie-break (fill rule, Bresenham rows,
+  gl_FragCoord — wrapper deleted, line nudge deleted). GL's 4x sample positions apply verbatim
+  via VK_EXT_sample_locations. Also fixed the sieve (was misdiagnosed as "integer-math ULP").
+- **rlUpdateTexture orders with the command stream** when a frame is recording (game_of_life's
+  seed was erased by the deferred clear -> world simulated empty; now 0/0/0).
 
-- **MSAA edge gradients** (~40 frames, 1k-10k band): VK vs GL sample coverage on antialiased
-  edges. Y-mirrored VK_EXT_sample_locations was tried and measured WORSE (committed disabled).
-  Driver-level; needs tolerance policy (color tolerance ~8 or percent budget) if desired.
-- core_vr_simulator (52.9k): stereo/multiview — unimplemented feature.
-- shaders_eratosthenes_sieve (17.3k): per-pixel integer-math ULP, patterns visually identical.
-- deferred f10/f30 (11.5k): orbiting-light precision residual (f0 = 1363).
-- audio_module_playing (8.9k): uninvestigated.
-- Tail of 46 frames <100px + 24 at 100-1k: curve/AA remnants.
+## Remaining (47 frames, 19 examples) — all knife-edge numeric classes
 
-Recent root-cause fixes: float-attachment blend-off, active/batch shader split, bone attribute
-GL defaults (0,0,0,1), MSAA, spatial tolerance, horizontal-line tie-break nudge, empty-frame
-readback, depth-only FBOs, MRT, rlLoadDrawQuad, GLSL sanitizer, mipmaps, cubemaps.
+- **Fractal boundary ULP**: mandelbrot (663 px), julia (158) — escape-loop iteration counts
+  flip at 1-ULP differences between NVGL and glslang/SPIR-V codegen. Not bit-matchable.
+- **Silhouette/texel ties** (~25 frames, 1-51 px, delta up to 245): voxel (14), highdpi text
+  (51), loading, cubicmap, yaw_pitch_roll, text_3d, monitor_detector (1 px)... default-shader
+  clip coords differ from NVGL's by ~1 ULP -> snapped edges shift one 1/256 subpixel step on
+  specific edges, and half-pixel-centered text hits atlas texel boundaries. Fix would require
+  matching NVGL's ISA for the VS. spirv-opt experiment FAILED (breaks relaxed-mode reflection).
+- **Shading ULP just above tolerance** (~20 frames, deltas 3-28): normalmap, basic_lighting,
+  pbr, simple_mask, fog, shadowmap, custom_uniform, vr (2 px) — pow/normalize noise.
+
+A tolerance-policy decision (e.g. per-channel 4-8 on the shading class, or a 0.05% pixel
+budget) would take the suite to ~640+/646; not applied — the user owns that call.
 
 ## Build & test (quick)
 
