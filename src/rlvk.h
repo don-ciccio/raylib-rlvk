@@ -2089,6 +2089,41 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
 
         char *dst = (char *)ar->mapped;
         memcpy(dst + posOff, srcvb->vertices,  (size_t)posBytes);
+
+        // GL/Vulkan tie-break fix for EXACTLY horizontal 1px lines: the negative-height viewport
+        // mirrors Y, inverting the rasterizer's boundary tie-break, so lines landing exactly on a
+        // pixel boundary fill the row ABOVE GL's. Nudge only screen-horizontal line vertices
+        // (equal clip-space y, ortho w==1) by +0.5px in the ARENA copy — diagonals are untouched
+        // (the old global bias regressed them), user data is untouched, 3D perspective is skipped.
+        {
+            Matrix mvpFix = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
+            if (mvpFix.m5 != 0.0f)
+            {
+                float dyIn = -1.0f/((float)VKRL.scope.height*mvpFix.m5);   // input units per +0.5 screen px (flipped scope)
+                if (!VKRL.scope.flipY) dyIn = -dyIn;
+                float *pv = (float *)(dst + posOff);
+                for (int d = 0, voff = 0; d < batch->drawCounter; d++)
+                {
+                    rlDrawCall *dc = &batch->draws[d];
+                    if (dc->mode == RL_LINES)
+                    {
+                        for (int v = 0; v + 1 < dc->vertexCount; v += 2)
+                        {
+                            float *a = pv + (size_t)(voff + v)*3, *b = pv + (size_t)(voff + v + 1)*3;
+                            float wA = mvpFix.m3*a[0] + mvpFix.m7*a[1] + mvpFix.m11*a[2] + mvpFix.m15;
+                            float wB = mvpFix.m3*b[0] + mvpFix.m7*b[1] + mvpFix.m11*b[2] + mvpFix.m15;
+                            if (wA != 1.0f || wB != 1.0f) continue;   // ortho only
+                            float yA = mvpFix.m1*a[0] + mvpFix.m5*a[1] + mvpFix.m9*a[2] + mvpFix.m13;
+                            float yB = mvpFix.m1*b[0] + mvpFix.m5*b[1] + mvpFix.m9*b[2] + mvpFix.m13;
+                            float xA = mvpFix.m0*a[0] + mvpFix.m4*a[1] + mvpFix.m8*a[2] + mvpFix.m12;
+                            float xB = mvpFix.m0*b[0] + mvpFix.m4*b[1] + mvpFix.m8*b[2] + mvpFix.m12;
+                            if (yA == yB && xA != xB) { a[1] += dyIn; b[1] += dyIn; }
+                        }
+                    }
+                    voff += dc->vertexCount + dc->vertexAlignment;
+                }
+            }
+        }
         memcpy(dst + uvOff,  srcvb->texcoords, (size_t)uvBytes);
         memcpy(dst + nrmOff, srcvb->normals,   (size_t)nrmBytes);
         memcpy(dst + colOff, srcvb->colors,    (size_t)colBytes);
