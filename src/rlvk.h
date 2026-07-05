@@ -2057,6 +2057,7 @@ static void rlvkFlushFrame(void)
     vk.BeginCommandBuffer(cmdBuffer, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
     s_drawStateValid = false;   // fresh command buffer: dynamic state undefined, force re-apply
+    s_bindingValid   = false;
 
     // Host writes made after this point (arena bump continues) must be visible again
     vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
@@ -2570,6 +2571,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         memcpy(dst + colOff, srcvb->colors,    (size_t)colBytes);
         if (idxBytes) memcpy(dst + idxOff, srcvb->indices, (size_t)idxBytes);
 
+        s_bindingValid = false;   // batch flush rebinds shader/vertex-input outside the mesh-draw dedup cache
         rlvkShaderSlot *shader = &RLVK.shaderSlots[RLVK.State.currentShaderSlot];
         vk.CmdBindShadersEXT(cmdBuffer, 2,
             (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -2890,6 +2892,22 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
 
     rlvkApplyDrawState(cmdBuffer);
     rlvkShaderSlot *shader = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
+
+    // Binding-state dedup: skip the shader-object bind, vertex-input and buffer bindings when this
+    // draw binds exactly what the previous mesh draw did in this command buffer. Only push-constants
+    // / uniforms and the draw itself then run per repeated draw (e.g. thousands of DrawModel of one
+    // mesh). Invalidated on command-buffer restart and by the batch-flush / quad-blit paths.
+    int rlvkTexSlot = RLVK.State.activeTextureSlots[0] ? RLVK.State.activeTextureSlots[0] : RLVK.State.currentTextureSlot;
+    rlvkBindingSig bsig; memset(&bsig, 0, sizeof(bsig));
+    bsig.shaderSlot = (int)RLVK.State.activeShaderSlot; bsig.texSlot = rlvkTexSlot;
+    bsig.posSlot = (int)a->posSlot; bsig.uvSlot = (int)a->uvSlot; bsig.normalSlot = (int)a->normalSlot; bsig.colorSlot = (int)a->colorSlot;
+    bsig.uv2Slot = (int)a->uv2Slot; bsig.tangentSlot = (int)a->tangentSlot; bsig.boneIdSlot = (int)a->boneIdSlot; bsig.boneWtSlot = (int)a->boneWtSlot;
+    bsig.posOff = (unsigned long long)a->posOffset; bsig.uvOff = (unsigned long long)a->uvOffset; bsig.normalOff = (unsigned long long)a->normalOffset; bsig.colorOff = (unsigned long long)a->colorOffset;
+    bsig.uv2Off = (unsigned long long)a->uv2Offset; bsig.tangentOff = (unsigned long long)a->tangentOffset; bsig.boneIdOff = (unsigned long long)a->boneIdOffset; bsig.boneWtOff = (unsigned long long)a->boneWtOffset;
+    bool sameBinding = (s_bindingValid && (memcmp(&bsig, &s_bindingSig, sizeof(bsig)) == 0));
+    if (!sameBinding) { s_bindingSig = bsig; s_bindingValid = true; }
+
+    if (!sameBinding)
     vk.CmdBindShadersEXT(cmdBuffer, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
         (VkShaderEXT[]){ shader->vert, shader->frag });
@@ -2916,6 +2934,7 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     if (shader->attribLocs[RLVK_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)shader->attribLocs[RLVK_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
     if (shader->attribLocs[RLVK_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)shader->attribLocs[RLVK_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
     if (shader->attribLocs[RLVK_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)shader->attribLocs[RLVK_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
+    if (!sameBinding) {
     vk.CmdSetVertexInputEXT(cmdBuffer, 4, vbinds, vattrCount, vattrs);
     vkCmdBindVertexBuffers(cmdBuffer, 0, 4,
         (VkBuffer[]){
@@ -2930,13 +2949,14 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
             hasNormal ? a->normalOffset : 12,   // dummy offset 12 = +Z normal
             hasColor  ? a->colorOffset  : 8,    // dummy offset  8 = opaque white
         });
+    }
 
     if (shader->usesUbo)
     {
         // Uniforms (mvp, colDiffuse, user values) were already written by DrawMesh via
         // rlSetUniform* into the staging; snapshot, then resolve ALL sampler bindings (incl. 0)
         rlvkBindShaderUbos(cmdBuffer, shader);
-        rlvkBindShaderSamplers(cmdBuffer, shader, true);
+        if (!sameBinding) rlvkBindShaderSamplers(cmdBuffer, shader, true);   // samplers unchanged across identical binds
     }
     else
     {
@@ -2948,15 +2968,15 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
         pc.mvp[12]=m.m12; pc.mvp[13]=m.m13; pc.mvp[14]=m.m14; pc.mvp[15]=m.m15;
         memcpy(pc.colDiffuse, RLVK.State.meshColDiffuse, sizeof(float)*4);
         vk.CmdPushConstants(cmdBuffer, RLVK.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-        rlvkPushTexture(cmdBuffer, 0, RLVK.State.activeTextureSlots[0] ? RLVK.State.activeTextureSlots[0] : RLVK.State.currentTextureSlot);
+        if (!sameBinding) rlvkPushTexture(cmdBuffer, 0, rlvkTexSlot);
     }
-    vk.CmdSetPrimitiveTopology(cmdBuffer, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    if (!sameBinding) vk.CmdSetPrimitiveTopology(cmdBuffer, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
     // Optional texcoord2 (binding 4) and tangent (binding 5) streams when the shader consumes
     // them and the mesh provides them
     bool wantUV2 = (a->uv2Slot != 0)     && (shader->attribLocs[RLVK_ATTRIB_TEXCOORD2] >= 0);
     bool wantTan = (a->tangentSlot != 0) && (shader->attribLocs[RLVK_ATTRIB_TANGENT] >= 0);
-    if (wantUV2 || wantTan)
+    if (!sameBinding && (wantUV2 || wantTan))
     {
         VkVertexInputBindingDescription2EXT ubind[6];
         VkVertexInputAttributeDescription2EXT uattr[8];
@@ -2989,7 +3009,7 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     // GPU skinning: bone id/weight streams whenever the shader consumes them; meshes without bone
     // buffers get the divisor-0 broadcast defaults (ids 0, weights (1,0,0,0)) like GL's attribute
     // defaults from rlSetVertexAttributeDefault
-    if (shader->attribLocs[RLVK_ATTRIB_BONEIDS] >= 0 && shader->attribLocs[RLVK_ATTRIB_BONEWEIGHTS] >= 0)
+    if (!sameBinding && shader->attribLocs[RLVK_ATTRIB_BONEIDS] >= 0 && shader->attribLocs[RLVK_ATTRIB_BONEWEIGHTS] >= 0)
     {
         bool hasBones = (a->boneIdSlot != 0) && (a->boneWtSlot != 0);
         if (getenv("RLVK_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG draw vao=%u hasBones=%d idSlot=%u wtSlot=%u", RLVK.State.currentVAO, (int)hasBones, a->boneIdSlot, a->boneWtSlot);
@@ -4296,6 +4316,7 @@ void rlLoadDrawQuad(void)
     VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
 
     rlvkApplyDrawState(cmdBuffer);
+    s_bindingValid = false;   // quad blit rebinds shader/vertex-input outside the mesh-draw dedup cache
     rlvkShaderSlot *shader = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     vk.CmdBindShadersEXT(cmdBuffer, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
@@ -5603,6 +5624,7 @@ static void rlvkBeginFrame(void)
     vk.BeginCommandBuffer(cmdBuffer, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
     s_drawStateValid = false;   // fresh command buffer: dynamic state undefined, force re-apply
+    s_bindingValid   = false;
 
     RLVK.arenaOffset[frameIndex] = 0;   // reset this frame's bump arena (the frame fence gates reuse)
 
