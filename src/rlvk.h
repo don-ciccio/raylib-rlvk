@@ -3255,8 +3255,11 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
             .imageMemoryBarrierCount = 1,
             .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
                 VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                .srcAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                // Access mask matches the OLD layout (SHADER_READ_ONLY): prior use is
+                // sampling; any attachment write was already made visible by the FBO
+                // scope's own transition out of COLOR_ATTACHMENT
+                .srcStageMask     = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .srcAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 .dstStageMask     = VK_PIPELINE_STAGE_2_COPY_BIT,
                 .dstAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 .oldLayout        = t->currentLayout,
