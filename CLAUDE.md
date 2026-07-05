@@ -133,12 +133,12 @@ Required 1.1-core features: `multiview`.
 
 `rlvk.h` follows the same house patterns as `rlgl.h`/`rlsw.h` so it reads as a sibling backend: raylib banner format (DESCRIPTION/FEATURES/CONFIGURATION/DEPENDENCIES/zlib), `RLVK_VERSION`, `RLVKAPI` function specifier, `#undef RLVK_IMPLEMENTATION` inside the implementation block, and rlgl.h's exact section skeleton (`Defines and Macros` / `Types and Structures Definition` / `Global Variables Definition` / `Module Functions Declaration` / `Module Functions Definition - Matrix operations | Vertex level operations | OpenGL style functions | rlgl functionality` with rlgl's subsection headers / `Internal Functions Definition`). No em-dashes in comments.
 
-**Naming (mirrors rlsw: `sw*` public / `sw_*` internal / `SW_*` macros / `RLSW` context):**
-- Public hooks: `rlvkPascalCase` with `RLVKAPI` (`rlvkAttachSurface`, `rlvkPresent`).
-- Internal statics: `rlvk_snake_case` (`rlvk_begin_frame`, `rlvk_apply_draw_state`, `rlvk_alloc_memory`, `rlvk_matrix_multiply`).
-- Internal types: `rlvk_*_t` (`rlvk_texture_slot_t`, `rlvk_shader_slot_t`, `rlvk_dead_resource_t`).
+**Naming (mirrors rlgl.h: `rl*` camelCase functions, `rlVertexBuffer`-style types, `RLGL` context):**
+- Public hooks AND internal statics: `rlvk`-prefixed camelCase, exactly like rlgl's `rlLoadShaderDefault`/`rlMatrixMultiply` statics coexisting with its public API (`rlvkAttachSurface` public with `RLVKAPI`; `rlvkBeginFrame`, `rlvkApplyDrawState`, `rlvkAllocMemory`, `rlvkMatrixMultiply` static). rlgl-parallel names where an analog exists: `rlvkGetPixelDataSize` ≙ `rlGetPixelDataSize`, `rlvkGetVkTextureFormat` ≙ `rlGetGlTextureFormats`.
+- Internal types: unsuffixed camelCase like `rlVertexBuffer`/`rlglData`: `rlvkTextureSlot`, `rlvkShaderSlot`, `rlvkDeadResource`, `rlvkData` (the context type), `rlvkScope`.
 - Macros/constants/tunables: `RLVK_*` (`RLVK_CHECK`, `RLVK_ALLOC` = NULL, `RLVK_COUNTOF`, `RLVK_CHECK_LOG`).
-- Global context: `RLVK` (type `rlvk_data_t`). The `vk` prefix therefore means ONLY the real Vulkan API; `vk.*` is the runtime-loaded entry-point dispatch table (`RLVK_PFN_FUNCS` X-macro).
+- Global context: `RLVK` (type `rlvkData`, mirroring `RLGL`/`rlglData`). The `vk` prefix therefore means ONLY the real Vulkan API; `vk.*` is the runtime-loaded entry-point dispatch table (`RLVK_PFN_FUNCS` X-macro).
+- Locals: full-word camelCase in raylib voice (`queuePriority`, `cmdBuffer`, `frameIndex`, `memReq`, `shader`, `arena`, `drawCall`); public-API parameter names copied from rlgl.h's own declarations (`srcX`/`srcWidth`/`bufferMask` on `rlBlitFramebuffer`). Domain abbreviations rlgl itself uses (`vboId`, `fboId`, `cmd*`) are fine.
 
 **Compound literals for all Vulkan struct construction.** `sType` is the first positional value (no `.sType =`). `pNext` is the second positional value when non-NULL — when NULL, omit it entirely. All other fields use designated initializers, and ONLY when non-default:
 
