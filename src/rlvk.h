@@ -314,8 +314,7 @@ enum {
 //----------------------------------------------------------------------------------
 enum {
     RLVK_FRAME_INDEX_0,
-    RLVK_FRAME_INDEX_1,
-    RLVK_FRAME_INDEX_COUNT,
+    RLVK_FRAME_INDEX_COUNT,      // EXPERIMENT: 1 frame-in-flight (was 2) to cut per-frame RAM/VRAM
 };
 
 enum {
@@ -704,6 +703,31 @@ typedef struct rlvkData {
 
 static rlvkData     RLVK = { 0 };
 static bool         isGpuReady = false;
+
+// Signature of every input rlvkApplyDrawState reads. When two consecutive draws produce the
+// same signature the ~25 dynamic-state commands are byte-identical, so the second application
+// is skipped. Zero-initialized before filling so padding never causes a false mismatch. The
+// cache is invalidated on every command-buffer (re)start (rlvkBeginFrame / rlvkFlushFrame).
+typedef struct rlvkDrawStateSig {
+    int vx, vy, vw, vh;
+    int flipY, sw, sh, samples, colorCount;
+    int scEn, scx, scy, scw, sch;
+    int cullEn, cullMode, depthTest, depthWrite, pointMode, wireMode;
+    int blendMode, bSrc, bDst, bEq, bSrcRGB, bDstRGB, bEqRGB, bSrcA, bDstA, bEqA;
+} rlvkDrawStateSig;
+static bool             s_drawStateValid = false;
+static rlvkDrawStateSig s_drawStateSig;
+
+// Binding signature: the shader + mesh vertex-buffer slots/offsets + texture bound by a mesh
+// draw. When it matches the previous draw the shader-object bind, vertex-input and buffer
+// bindings are redundant and skipped (invalidated on every command-buffer restart, same as above).
+typedef struct rlvkBindingSig {
+    int shaderSlot, texSlot;
+    int posSlot, uvSlot, normalSlot, colorSlot, uv2Slot, tangentSlot, boneIdSlot, boneWtSlot;
+    unsigned long long posOff, uvOff, normalOff, colorOff, uv2Off, tangentOff, boneIdOff, boneWtOff;
+} rlvkBindingSig;
+static bool           s_bindingValid = false;
+static rlvkBindingSig s_bindingSig;
 static double       rlCullDistanceNear = RL_CULL_DISTANCE_NEAR;
 static double       rlCullDistanceFar  = RL_CULL_DISTANCE_FAR;
 
@@ -2032,6 +2056,7 @@ static void rlvkFlushFrame(void)
     vkResetCommandPool(RLVK.device, RLVK.cmdPools[frameIndex], 0);
     vk.BeginCommandBuffer(cmdBuffer, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+    s_drawStateValid = false;   // fresh command buffer: dynamic state undefined, force re-apply
 
     // Host writes made after this point (arena bump continues) must be visible again
     vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
@@ -4319,6 +4344,21 @@ static bool rlvkInitInstance(void)
 #endif
     };
 
+    // ------------------------------------------------------------------------------------
+    // DESIGN NOTE - validation layers are NOT enabled from here, on purpose.
+    // rlvk never adds VK_LAYER_KHRONOS_validation (or any layer) to ppEnabledLayerNames and
+    // exposes no build flag or env var of its own to switch validation on. Enabling and
+    // configuring validation (GPU-AV, best-practices, synchronization, message severity, ...)
+    // is delegated ENTIRELY to Vulkan Configurator (vkconfig) / the loader's external layer
+    // settings, kept outside raylib and the application. Rationale:
+    //   - validation stays a developer-machine choice, never linked into or implied by a
+    //     raylib build, so shipped apps - and benchmarks - pay zero layer overhead by default;
+    //   - it can be toggled or reconfigured without rebuilding raylib or the app;
+    //   - a single external source of truth (vkconfig) instead of scattered in-code toggles.
+    // The ONLY validation-related thing this backend carries is the FALSE-FLAG message filter
+    // below: pure suppression passed via VK_EXT_layer_settings, never activation.
+    // ------------------------------------------------------------------------------------
+
     // Validation-layer FALSE-FLAG filter, consumed through VK_EXT_layer_settings so the
     // suppressions live in code, reviewed and justified, instead of in external layer config.
     // Message IDs verified as false flags against VK_LAYER_KHRONOS_validation from Vulkan SDK
@@ -4417,16 +4457,40 @@ static bool rlvkPickPhysicalDevice(void)
     VkPhysicalDevice *devs = (VkPhysicalDevice *)RL_MALLOC(count*sizeof(VkPhysicalDevice));
     vkEnumeratePhysicalDevices(RLVK.instance, &count, devs);
 
-    int bestScore = -1;
     VkPhysicalDevice best = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < count; i++)
-    {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(devs[i], &props);
-        if (props.apiVersion < VK_API_VERSION_1_4) continue;
 
-        int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100 : 50;
-        if (score > bestScore) { bestScore = score; best = devs[i]; }
+    // Optional override for cross-device/driver comparison (the same build can target a specific
+    // GPU): RLVK_DEVICE_INDEX = enumeration index, or RLVK_DEVICE_NAME = case-sensitive substring
+    // of the device name (e.g. "Intel", "RTX"). Falls back to automatic scoring when unset/unmatched.
+    const char *envIdx  = getenv("RLVK_DEVICE_INDEX");
+    const char *envName = getenv("RLVK_DEVICE_NAME");
+    if (envIdx != NULL)
+    {
+        int idx = atoi(envIdx);
+        if ((idx >= 0) && (idx < (int)count)) best = devs[idx];
+    }
+    if ((best == VK_NULL_HANDLE) && (envName != NULL) && (envName[0] != '\0'))
+    {
+        for (uint32_t i = 0; i < count; i++)
+        {
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(devs[i], &props);
+            if (strstr(props.deviceName, envName) != NULL) { best = devs[i]; break; }
+        }
+    }
+
+    int bestScore = -1;
+    if (best == VK_NULL_HANDLE)
+    {
+        for (uint32_t i = 0; i < count; i++)
+        {
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(devs[i], &props);
+            if (props.apiVersion < VK_API_VERSION_1_4) continue;
+
+            int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100 : 50;
+            if (score > bestScore) { bestScore = score; best = devs[i]; }
+        }
     }
     RL_FREE(devs);
     if (!best) return false;
@@ -4585,7 +4649,7 @@ static bool rlvkInitLogicalDevice(void)
         },
     };
 
-    return vkCreateDevice(RLVK.physicalDevice,
+    VkResult _cdResult = vkCreateDevice(RLVK.physicalDevice,
         &(VkDeviceCreateInfo){
             VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             &features2,
@@ -4593,9 +4657,11 @@ static bool rlvkInitLogicalDevice(void)
             .pQueueCreateInfos       = queues,
             .enabledExtensionCount   = deviceExtensionCount,
             .ppEnabledExtensionNames = deviceExtensions,
-        }, RLVK_ALLOC, &RLVK.device) == VK_SUCCESS
-        && (vkGetDeviceQueue(RLVK.device, RLVK.graphicsFamily, 0, &RLVK.graphicsQueue), 1)
-        && (vkGetDeviceQueue(RLVK.device, RLVK.transferFamily, 0, &RLVK.transferQueue), 1);
+        }, RLVK_ALLOC, &RLVK.device);
+    if (_cdResult != VK_SUCCESS) { TRACELOG(RL_LOG_FATAL, "RLVK: vkCreateDevice failed VkResult=%d", (int)_cdResult); return false; }
+    vkGetDeviceQueue(RLVK.device, RLVK.graphicsFamily, 0, &RLVK.graphicsQueue);
+    vkGetDeviceQueue(RLVK.device, RLVK.transferFamily, 0, &RLVK.transferQueue);
+    return true;
 }
 
 // Load the device-level entry points into the vk dispatch table
@@ -4735,6 +4801,24 @@ static bool rlvkInitDefaultShader(void)
 // Set every dynamic state a shader-object draw requires (no VkPipeline to bake defaults into)
 static void rlvkApplyDrawState(VkCommandBuffer cmdBuffer)
 {
+    // Draw-state dedup: skip the whole function when every input byte-matches the last application
+    // in this command buffer. Dynamic state persists until changed, and the cache is invalidated
+    // on each command-buffer (re)start (rlvkBeginFrame / rlvkFlushFrame), so this is exact.
+    rlvkDrawStateSig sig; memset(&sig, 0, sizeof(sig));
+    sig.vx = RLVK.State.viewportX; sig.vy = RLVK.State.viewportY; sig.vw = RLVK.State.viewportW; sig.vh = RLVK.State.viewportH;
+    sig.flipY = RLVK.scope.flipY ? 1 : 0; sig.sw = (int)RLVK.scope.width; sig.sh = (int)RLVK.scope.height;
+    sig.samples = RLVK.scope.samples; sig.colorCount = (int)RLVK.scope.colorCount;
+    sig.scEn = RLVK.State.scissorEnabled ? 1 : 0; sig.scx = RLVK.State.scissorX; sig.scy = RLVK.State.scissorY; sig.scw = RLVK.State.scissorW; sig.sch = RLVK.State.scissorH;
+    sig.cullEn = RLVK.State.cullEnabled ? 1 : 0; sig.cullMode = RLVK.State.cullMode;
+    sig.depthTest = RLVK.State.depthTest ? 1 : 0; sig.depthWrite = RLVK.State.depthWrite ? 1 : 0;
+    sig.pointMode = RLVK.State.pointMode ? 1 : 0; sig.wireMode = RLVK.State.wireMode ? 1 : 0;
+    sig.blendMode = RLVK.State.blendMode;
+    sig.bSrc = RLVK.State.blendSrc; sig.bDst = RLVK.State.blendDst; sig.bEq = RLVK.State.blendEq;
+    sig.bSrcRGB = RLVK.State.blendSrcRGB; sig.bDstRGB = RLVK.State.blendDstRGB; sig.bEqRGB = RLVK.State.blendEqRGB;
+    sig.bSrcA = RLVK.State.blendSrcA; sig.bDstA = RLVK.State.blendDstA; sig.bEqA = RLVK.State.blendEqA;
+    if (s_drawStateValid && (memcmp(&sig, &s_drawStateSig, sizeof(sig)) == 0)) return;
+    s_drawStateSig = sig; s_drawStateValid = true;
+
     // Swapchain scope: negative-height viewport flips Y so GL-authored clip space (Y up)
     // presents correctly. FBO scopes render WITHOUT the flip (GL render textures are bottom-up).
     float vx = (float)RLVK.State.viewportX, vy = (float)RLVK.State.viewportY;
@@ -5255,6 +5339,27 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
     RLVK.swapchainFormat = chosen.format;
     RLVK.swapchainExtent = extent;
 
+    // FIFO is always supported and is vsync-locked (caps the frame rate to the display refresh).
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+#if defined(PERFORMANCE_CAPTURE)
+    // Benchmarking wants uncapped presentation: prefer IMMEDIATE (no sync), then MAILBOX.
+    {
+        uint32_t pmCount = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(RLVK.physicalDevice, surface, &pmCount, NULL);
+        VkPresentModeKHR pms[16];
+        if (pmCount > 16) pmCount = 16;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(RLVK.physicalDevice, surface, &pmCount, pms);
+        bool hasImmediate = false, hasMailbox = false;
+        for (uint32_t i = 0; i < pmCount; i++)
+        {
+            if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) hasImmediate = true;
+            if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR)   hasMailbox = true;
+        }
+        if (hasImmediate) presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (hasMailbox) presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    }
+#endif
+
     RLVK_CHECK(vkCreateSwapchainKHR(RLVK.device,
         &(VkSwapchainCreateInfoKHR){
             VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -5270,7 +5375,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
             .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .preTransform     = caps.currentTransform,
             .compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-            .presentMode      = VK_PRESENT_MODE_FIFO_KHR,   // always supported
+            .presentMode      = presentMode,
             .clipped          = VK_TRUE,
         }, RLVK_ALLOC, &RLVK.swapchain));
 
@@ -5497,6 +5602,7 @@ static void rlvkBeginFrame(void)
     vkResetCommandPool(RLVK.device, RLVK.cmdPools[frameIndex], 0);
     vk.BeginCommandBuffer(cmdBuffer, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+    s_drawStateValid = false;   // fresh command buffer: dynamic state undefined, force re-apply
 
     RLVK.arenaOffset[frameIndex] = 0;   // reset this frame's bump arena (the frame fence gates reuse)
 

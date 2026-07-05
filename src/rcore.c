@@ -605,6 +605,13 @@ void InitWindow(int width, int height, const char *title)
     CORE.Window.flags |= FLAG_WINDOW_UNFOCUSED;
 #endif
 
+#if defined(PERFORMANCE_CAPTURE)
+    // Benchmark at full speed: never steal focus across the repeated runs, and strip any
+    // vsync hint the example requested so presentation cannot cap the frame rate
+    CORE.Window.flags |= FLAG_WINDOW_UNFOCUSED;
+    CORE.Window.flags &= ~FLAG_VSYNC_HINT;
+#endif
+
 #if defined(PLATFORM_DESKTOP_GLFW)
     TRACELOG(LOG_INFO, "Platform backend: DESKTOP (GLFW)");
 #elif defined(PLATFORM_DESKTOP_SDL)
@@ -901,6 +908,10 @@ void BeginDrawing(void)
                                         // NOTE: Not required with OpenGL 3.3+
 }
 
+#if defined(PERFORMANCE_CAPTURE)
+    #include "rcore_performance_capture.h"   // Full-speed frame-time + CPU/RAM/VRAM benchmarking hook
+#endif
+
 // End canvas (framebuffer) drawing and swap buffers (double buffering)
 void EndDrawing(void)
 {
@@ -963,7 +974,7 @@ void EndDrawing(void)
 
     CORE.Time.frame = CORE.Time.update + CORE.Time.draw;
 
-#if !defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE)
+#if !defined(DETERMINISTIC_IMAGE_COMPARISON_CAPTURE) && !defined(PERFORMANCE_CAPTURE)
     // Wait for some milliseconds...
     if (CORE.Time.frame < CORE.Time.target)
     {
@@ -986,6 +997,10 @@ void EndDrawing(void)
         TakeScreenshot(TextFormat("screenshot%03i.png", screenshotCounter));
         screenshotCounter++;
     }
+#endif
+
+#if defined(PERFORMANCE_CAPTURE)
+    PerfCapture_Tick();     // Record frame time + sample resources; writes stats and exits after the run
 #endif
 
     CORE.Time.frameCounter++;
