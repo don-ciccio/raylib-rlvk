@@ -1,75 +1,96 @@
 /**********************************************************************************************
 *
-*   rlvk.h v0.1 — Vulkan 1.4 backend implementation of rlgl.h
+*   rlvk v1.0 - A Vulkan 1.4 backend implementation of the rlgl API
 *
-*   USAGE:
-*       This is a single-header library. Include it normally everywhere you need its
-*       declarations, and define RLVK_IMPLEMENTATION in EXACTLY ONE translation unit
-*       before including it to compile the implementation.
+*   DESCRIPTION:
+*       rlvk is an alternative backend for the rlgl abstraction layer, implementing the
+*       complete rlgl API on Vulkan 1.4, becoming a direct replacement for the OpenGL
+*       backends when a Vulkan-only environment is required. It plays the same role for
+*       Vulkan that rlsw plays for software rendering: same rl* API, different rasterizer.
 *
-*           // In one .c file:
-*           #define RLVK_IMPLEMENTATION
-*           #include "rlvk.h"
+*       rlgl.h is included verbatim and NEVER modified; this header provides function
+*       bodies for every RLAPI symbol rlgl.h declares
 *
-*           // Elsewhere (e.g. platform glue):
-*           #include "rlvk.h"
+*   FEATURES:
+*       - Full rlgl API: matrix stack, immediate-mode vertex submission, render batch,
+*         textures (incl. cubemaps and mipmaps), shaders, framebuffers (MRT), blend modes,
+*         scissor/viewport, instancing, GPU skinning, stereo (VR) rendering
+*       - Runtime GLSL 330 compilation through shaderc relaxed Vulkan rules: stock raylib
+*         shaders compile unmodified (loose uniforms gathered into an implicit block,
+*         samplers auto-bound, locations auto-mapped, uniforms resolved by reflection)
+*       - Shader objects only (VK_EXT_shader_object): no VkPipeline, no VkRenderPass,
+*         no VkFramebuffer; all rendering through vkCmdBeginRendering
+*       - Pixel-for-pixel equivalence with the OpenGL backend: unmirrored rasterization
+*         (GL memory orientation, Y-flip at present), GL sample positions for MSAA
+*         (VK_EXT_sample_locations), sRGB-correct manual MSAA resolve, GL-style [-1,1]
+*         clip-z accepted natively (VK_EXT_depth_clip_control)
+*       - Persistent-mapped batch vertex buffer with a fence-gated per-frame bump arena
+*       - Synchronization2 only: every barrier is vkCmdPipelineBarrier2, every submit
+*         is vkQueueSubmit2, timeline semaphores throughout
 *
-*       Including this header automatically:
-*           - defines GRAPHICS_API_VULKAN_14 (so consumers can detect the active backend)
-*           - defines GRAPHICS_API_OPENGL_33 (purely to fix rlgl.h's rlVertexBuffer struct
-*             layout to use 32-bit indices; rlgl.h itself is unmodified)
-*           - includes rlgl.h
+*   ADDITIONAL NOTES:
+*       Including this header automatically defines GRAPHICS_API_VULKAN_14 (so other modules
+*       can detect the active backend) and GRAPHICS_API_OPENGL_33 (ONLY to fix rlgl.h's
+*       rlVertexBuffer struct layout to 32-bit indices), then includes rlgl.h
 *
-*       NEVER define RLGL_IMPLEMENTATION in the same build as RLVK_IMPLEMENTATION — the GL
-*       implementation in rlgl.h conflicts with this one. An #error guards this case.
+*       NEVER define RLGL_IMPLEMENTATION in the same build as RLVK_IMPLEMENTATION, the GL
+*       implementation in rlgl.h conflicts with this one; an #error guards this case
 *
-*   DESIGN COMMITMENTS (do not relitigate without reading the discussion):
-*       - Vulkan 1.4 minimum (dynamicRendering, synchronization2, dynamicRenderingLocalRead,
-*         pushDescriptor, maintenance5/6 all core).
-*       - Required device extensions: VK_EXT_shader_object, VK_EXT_host_image_copy.
-*       - Required 1.2 features: bufferDeviceAddress, descriptorIndexing, runtimeDescriptorArray,
-*         shaderSampledImageArrayNonUniformIndexing, descriptorBindingPartiallyBound,
-*         descriptorBindingSampledImageUpdateAfterBind.
-*       - NO VkPipeline anywhere. Shader objects (VkShaderEXT) bound via vkCmdBindShadersEXT.
-*       - NO render pass / framebuffer objects. vkCmdBeginRendering only.
-*       - Bindless texture array (one persistent VkDescriptorSet, set=0) sized at limit.
-*       - Buffer data via BDA (push GPU pointers in push constants, dereference via
-*         GL_EXT_buffer_reference in shaders). No descriptor sets for buffers.
-*       - rlVertexBuffer's public pointers (vertices/texcoords/normals/colors/indices) point
-*         into a persistently-mapped HOST_VISIBLE buffer with SHADER_DEVICE_ADDRESS_BIT usage.
-*       - Vertex shaders pull attributes from BDA pointers (gl_VertexIndex). No vertex input
-*         fixed function, no vkCmdSetVertexInputEXT for the default batch path.
-*       - All sync via vkCmdPipelineBarrier2 / vkQueueSubmit2.
-*       - Stereo mirrors rlgl's per-eye flush loop (half-width viewports + per-eye matrices).
-*       - UNMIRRORED rendering: every scope rasterizes with a POSITIVE viewport in GL's memory
-*         orientation (boundary tie-breaks, gl_FragCoord, and sample positions then match GL
-*         natively); the frame is Y-flipped into the swapchain at present/readback — an exact
-*         row-swap blit, or the sRGB-correct manual MSAA resolve pass (NVIDIA GL resolves
-*         MSAA in LINEAR space; VK_RESOLVE_MODE_AVERAGE averages raw bytes and cannot match).
+*       The Vulkan instance/device are created in rlglInit(). The platform layer creates the
+*       VkSurfaceKHR and attaches it through rlvkAttachSurface(); frames are presented from
+*       SwapScreenBuffer() through rlvkPresent(). These hooks are NOT part of rlgl.h's API
 *
-*   STYLE:
-*       - Vulkan struct construction uses compound literals with positional sType (and pNext
-*         when non-NULL). Designated initializers only for non-default fields.
-*       - Anonymous enums with _COUNT for fixed lookup tables and array sizes.
-*       - PFN_FUNCS X-macro to declare and load device entry points.
-*       - Struct fields ordered descending by type alignment; bools at the bottom.
-*       - C99-compatible.
+*   CONFIGURATION:
+*       #define RLVK_IMPLEMENTATION
+*           Generates the implementation of the library into the included file
+*           If not defined, the library is in header only mode and can be included in other headers
+*           or source files without problems. But only ONE file should hold the implementation
 *
-*   API COMPLIANCE:
-*       rlgl.h is included verbatim and not modified. Every RLAPI function is implemented.
-*       rlGetVersion() returns RL_OPENGL_43. rlGetGlTextureFormats() preserves GL-enum
-*       compatibility lookup. rlGetProcAddress() returns NULL.
+*       rlvk capabilities could be customized defining some internal
+*       values before library inclusion (default values listed):
 *
-*   PLATFORM INTEGRATION:
-*       Instance/device created in rlglInit. Surface attached by platform layer through the
-*       hook rlvkAttachSurface(VkSurfaceKHR), declared in the public section below. This is
-*       NOT part of rlgl.h's public API — it lives only in this header.
-*       Swapchain creation and frame submission are stubbed for the initial.
+*           #define RLVK_MAX_TEXTURE_SLOTS          16384   // Maximum texture slot table size
+*           #define RLVK_MAX_SHADER_SLOTS             256   // Maximum shader slot table size
+*           #define RLVK_MAX_FRAMEBUFFER_SLOTS         64   // Maximum framebuffer slot table size
+*           #define RLVK_MAX_BUFFER_SLOTS            4096   // Maximum buffer slot table size
+*
+*   DEPENDENCIES:
+*       - Vulkan 1.4 loader and headers (vulkan-1.dll / libvulkan.so, <vulkan/vulkan.h>)
+*       - Required device extensions: VK_EXT_shader_object, VK_EXT_host_image_copy,
+*         VK_EXT_depth_clip_control, VK_EXT_sample_locations, VK_KHR_swapchain
+*       - shaderc_shared.dll (loaded at runtime) for GLSL->SPIR-V; when absent, only the
+*         embedded default shader is available (rlvk_shaders.h)
+*
+*   LICENSE: zlib/libpng
+*
+*   Copyright (c) 2026 Ramon Santamaria (@raysan5)
+*
+*   This software is provided "as-is", without any express or implied warranty. In no event
+*   will the authors be held liable for any damages arising from the use of this software.
+*
+*   Permission is granted to anyone to use this software for any purpose, including commercial
+*   applications, and to alter it and redistribute it freely, subject to the following restrictions:
+*
+*     1. The origin of this software must not be misrepresented; you must not claim that you
+*     wrote the original software. If you use this software in a product, an acknowledgment
+*     in the product documentation would be appreciated but is not required.
+*
+*     2. Altered source versions must be plainly marked as such, and must not be misrepresented
+*     as being the original software.
+*
+*     3. This notice may not be removed or altered from any source distribution.
 *
 **********************************************************************************************/
 
 #ifndef RLVK_H
 #define RLVK_H
+
+#define RLVK_VERSION  "1.0"
+
+// Function specifiers definition
+#ifndef RLVKAPI
+    #define RLVKAPI     // Functions defined as 'extern' by default (implicit specifiers)
+#endif
 
 // Mark the Vulkan backend active. Other modules can detect this with #if defined.
 #ifndef GRAPHICS_API_VULKAN_14
@@ -89,7 +110,7 @@
 
 // rlgl.h gates these default shader-name string macros behind #if defined(RLGL_IMPLEMENTATION).
 // rcore.c / rmodels.c use them OUTSIDE that guard, so we pre-define them here. The matching
-// #ifndef guards inside rlgl.h see they're already set and skip — values stay public.
+// #ifndef guards inside rlgl.h see they're already set and skip - values stay public.
 #ifndef RL_DEFAULT_SHADER_ATTRIB_NAME_POSITION
     #define RL_DEFAULT_SHADER_ATTRIB_NAME_POSITION          "vertexPosition"
 #endif
@@ -152,17 +173,16 @@
 #include <vulkan/vulkan.h>
 
 #if defined(__cplusplus)
-extern "C" {
+extern "C" {            // Prevents name mangling of functions
 #endif
 
-// Platform-layer hooks (intentionally NOT in rlgl.h):
-//  - rlvkGetInstance: the platform needs the VkInstance to create a surface (glfwCreateWindowSurface).
-//  - rlvkAttachSurface: the platform passes the created VkSurfaceKHR here; the swapchain is built.
-//  - rlvkPresent: the platform calls this from SwapScreenBuffer to acquire/clear/submit/present a frame.
-RLAPI VkInstance rlvkGetInstance(void);
-RLAPI void rlvkAttachSurface(VkSurfaceKHR surface);
-RLAPI void rlvkSetMsaaSamples(int samples);     // call BEFORE rlvkAttachSurface (FLAG_MSAA_4X_HINT)
-RLAPI void rlvkPresent(void);
+//------------------------------------------------------------------------------------
+// Functions Declaration - Platform-layer hooks (intentionally NOT part of rlgl.h)
+//------------------------------------------------------------------------------------
+RLVKAPI VkInstance rlvkGetInstance(void);           // Get the VkInstance (the platform needs it to create a surface)
+RLVKAPI void rlvkAttachSurface(VkSurfaceKHR surface); // Attach the platform-created surface, builds the swapchain
+RLVKAPI void rlvkSetMsaaSamples(int samples);       // Set MSAA sample count, call BEFORE rlvkAttachSurface (FLAG_MSAA_4X_HINT)
+RLVKAPI void rlvkPresent(void);                     // Present the current frame, called from SwapScreenBuffer()
 
 #if defined(__cplusplus)
 }
@@ -170,12 +190,15 @@ RLAPI void rlvkPresent(void);
 
 #endif // RLVK_H
 
-//==================================================================================
-//
-//   RLVK IMPLEMENTATION
-//
-//==================================================================================
+/***********************************************************************************
+*
+*   RLVK IMPLEMENTATION
+*
+************************************************************************************/
+
 #if defined(RLVK_IMPLEMENTATION)
+
+#undef RLVK_IMPLEMENTATION  // Undef to allow template expanding without implementation redefinition
 
 #include <stdlib.h>
 #include <string.h>
@@ -185,7 +208,7 @@ RLAPI void rlvkPresent(void);
 #include <ctype.h>
 
 #include "rlvk_shaders.h"       // Embedded SPIR-V for the default shader (fallback when shaderc is absent)
-#include <shaderc/shaderc.h>     // Types/enums only — functions are loaded from shaderc_shared.dll at runtime
+#include <shaderc/shaderc.h>     // Types/enums only - functions are loaded from shaderc_shared.dll at runtime
 
 #if defined(_WIN32) && !defined(_WINDOWS_)
 // Minimal kernel32 decls so we can load shaderc_shared.dll without pulling in windows.h
@@ -195,222 +218,222 @@ __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *
 #endif
 
 //----------------------------------------------------------------------------------
-// Convenience macros
+// Defines and Macros
 //----------------------------------------------------------------------------------
-#define VK_ALLOC        NULL
-#define COUNT(arr)      ((uint32_t)(sizeof(arr)/sizeof((arr)[0])))
+#define RLVK_ALLOC        NULL
+#define RLVK_COUNTOF(arr)      ((uint32_t)(sizeof(arr)/sizeof((arr)[0])))
 
-#define VK_CHECK(expr) do {                                              \
+#define RLVK_CHECK(expr) do {                                              \
     VkResult _r = (expr);                                                \
     if (_r != VK_SUCCESS) TRACELOG(RL_LOG_ERROR, "VK: " #expr " => %d", (int)_r); \
 } while (0)
 
-#define CHECK(cond, msg) do {                                            \
+#define RLVK_CHECK_LOG(cond, msg) do {                                            \
     if (cond) TRACELOG(RL_LOG_ERROR, "VK: " msg);                        \
 } while (0)
 
 //----------------------------------------------------------------------------------
-// Tunables
+// Tunables, overridable at build time (see CONFIGURATION in the header banner)
 //----------------------------------------------------------------------------------
-#ifndef VKRL_BINDLESS_MAX_TEXTURES
-    #define VKRL_BINDLESS_MAX_TEXTURES   16384
+#ifndef RLVK_BINDLESS_MAX_TEXTURES
+    #define RLVK_BINDLESS_MAX_TEXTURES   16384
 #endif
-#ifndef VKRL_MAX_TEXTURE_SLOTS
-    #define VKRL_MAX_TEXTURE_SLOTS       VKRL_BINDLESS_MAX_TEXTURES
+#ifndef RLVK_MAX_TEXTURE_SLOTS
+    #define RLVK_MAX_TEXTURE_SLOTS       RLVK_BINDLESS_MAX_TEXTURES
 #endif
-#ifndef VKRL_MAX_SHADER_SLOTS
-    #define VKRL_MAX_SHADER_SLOTS        256
+#ifndef RLVK_MAX_SHADER_SLOTS
+    #define RLVK_MAX_SHADER_SLOTS        256
 #endif
-#ifndef VKRL_MAX_FRAMEBUFFER_SLOTS
-    #define VKRL_MAX_FRAMEBUFFER_SLOTS   64
+#ifndef RLVK_MAX_FRAMEBUFFER_SLOTS
+    #define RLVK_MAX_FRAMEBUFFER_SLOTS   64
 #endif
-#ifndef VKRL_MAX_BUFFER_SLOTS
-    #define VKRL_MAX_BUFFER_SLOTS        4096
+#ifndef RLVK_MAX_BUFFER_SLOTS
+    #define RLVK_MAX_BUFFER_SLOTS        4096
 #endif
-#ifndef VKRL_MAX_SWAPCHAIN_IMAGES
-    #define VKRL_MAX_SWAPCHAIN_IMAGES    8
+#ifndef RLVK_MAX_SWAPCHAIN_IMAGES
+    #define RLVK_MAX_SWAPCHAIN_IMAGES    8
 #endif
 // Per-frame flush arena capacity, as a multiple of one batch buffer (covers many flushes per frame)
-#ifndef VKRL_ARENA_SLOTS
-    #define VKRL_ARENA_SLOTS             8
+#ifndef RLVK_ARENA_SLOTS
+    #define RLVK_ARENA_SLOTS             8
 #endif
-#ifndef VKRL_MAX_VAO_SLOTS
-    #define VKRL_MAX_VAO_SLOTS           2048
+#ifndef RLVK_MAX_VAO_SLOTS
+    #define RLVK_MAX_VAO_SLOTS           2048
 #endif
 // GL texture units exposed as push-descriptor bindings in set 0 (binding N = texture unit N)
-#ifndef VKRL_MAX_TEXTURE_UNITS
-    #define VKRL_MAX_TEXTURE_UNITS       16
+#ifndef RLVK_MAX_TEXTURE_UNITS
+    #define RLVK_MAX_TEXTURE_UNITS       16
 #endif
 // Reflected uniforms per shader (default-uniform-block members + samplers)
-#ifndef VKRL_MAX_SHADER_UNIFORMS
-    #define VKRL_MAX_SHADER_UNIFORMS     160
+#ifndef RLVK_MAX_SHADER_UNIFORMS
+    #define RLVK_MAX_SHADER_UNIFORMS     160
 #endif
 // Set-0 bindings for each stage's implicit default uniform block (gl_DefaultUniformBlock).
 // shaderc's relaxed Vulkan rules gather loose GLSL uniforms into this block; per-stage binding
 // bases keep the VS and FS blocks from colliding. Samplers auto-bind from 0 (= GL texture units).
 enum {
-    VKRL_UBO_BINDING_VS = VKRL_MAX_TEXTURE_UNITS,
-    VKRL_UBO_BINDING_FS,
-    VKRL_SET0_BINDING_COUNT,
+    RLVK_UBO_BINDING_VS = RLVK_MAX_TEXTURE_UNITS,
+    RLVK_UBO_BINDING_FS,
+    RLVK_SET0_BINDING_COUNT,
 };
-// Canonical raylib vertex attributes (indices into VkRlShaderSlot.attribLocs)
+// Canonical raylib vertex attributes (indices into rlvk_shader_slot_t.attribLocs)
 enum {
-    VKRL_ATTRIB_POSITION,
-    VKRL_ATTRIB_TEXCOORD,
-    VKRL_ATTRIB_NORMAL,
-    VKRL_ATTRIB_COLOR,
-    VKRL_ATTRIB_TANGENT,
-    VKRL_ATTRIB_TEXCOORD2,
-    VKRL_ATTRIB_INSTANCE_TX,    // mat4 instanceTransform (4 consecutive locations, instance rate)
-    VKRL_ATTRIB_BONEIDS,
-    VKRL_ATTRIB_BONEWEIGHTS,
-    VKRL_ATTRIB_COUNT,
+    RLVK_ATTRIB_POSITION,
+    RLVK_ATTRIB_TEXCOORD,
+    RLVK_ATTRIB_NORMAL,
+    RLVK_ATTRIB_COLOR,
+    RLVK_ATTRIB_TANGENT,
+    RLVK_ATTRIB_TEXCOORD2,
+    RLVK_ATTRIB_INSTANCE_TX,    // mat4 instanceTransform (4 consecutive locations, instance rate)
+    RLVK_ATTRIB_BONEIDS,
+    RLVK_ATTRIB_BONEWEIGHTS,
+    RLVK_ATTRIB_COUNT,
 };
 
 // Fixed uniform/attribute "locations" for the default (mesh) shader. DrawMesh reads these out of
 // material.shader.locs[] (which rlvk fills from defaultShaderLocs) and passes them back to
 // rlSetUniform*/rlSetVertexAttribute, where they are decoded. Non-zero, distinct values.
 enum {
-    VKRL_ALOC_POSITION = 0,
-    VKRL_ALOC_TEXCOORD = 1,
-    VKRL_ALOC_NORMAL   = 2,
-    VKRL_ALOC_COLOR    = 3,
-    VKRL_ULOC_MVP        = 100,
-    VKRL_ULOC_COLDIFFUSE = 101,
-    VKRL_ULOC_TEXTURE0   = 102,
+    RLVK_ALOC_POSITION = 0,
+    RLVK_ALOC_TEXCOORD = 1,
+    RLVK_ALOC_NORMAL   = 2,
+    RLVK_ALOC_COLOR    = 3,
+    RLVK_ULOC_MVP        = 100,
+    RLVK_ULOC_COLDIFFUSE = 101,
+    RLVK_ULOC_TEXTURE0   = 102,
 };
 
-#define VKRL_INVALID_SLOT 0u
+#define RLVK_INVALID_SLOT 0u
 
 //----------------------------------------------------------------------------------
-// Anonymous enums (with _COUNT)
+// Internal Constants Definition
 //----------------------------------------------------------------------------------
 enum {
-    VKRL_FRAME_INDEX_0,
-    VKRL_FRAME_INDEX_1,
-    VKRL_FRAME_INDEX_COUNT,
+    RLVK_FRAME_INDEX_0,
+    RLVK_FRAME_INDEX_1,
+    RLVK_FRAME_INDEX_COUNT,
 };
 
 enum {
-    VKRL_QUEUE_GRAPHICS,
-    VKRL_QUEUE_TRANSFER,
-    VKRL_QUEUE_COUNT,
+    RLVK_QUEUE_GRAPHICS,
+    RLVK_QUEUE_TRANSFER,
+    RLVK_QUEUE_COUNT,
 };
 
 enum {
-    VKRL_DEV_EXT_SHADER_OBJECT,
-    VKRL_DEV_EXT_HOST_IMAGE_COPY,
-    VKRL_DEV_EXT_DEPTH_CLIP_CONTROL,
-    VKRL_DEV_EXT_SAMPLE_LOCATIONS,
-    VKRL_DEV_EXT_SWAPCHAIN,
-    VKRL_DEV_EXT_COUNT,
+    RLVK_DEV_EXT_SHADER_OBJECT,
+    RLVK_DEV_EXT_HOST_IMAGE_COPY,
+    RLVK_DEV_EXT_DEPTH_CLIP_CONTROL,
+    RLVK_DEV_EXT_SAMPLE_LOCATIONS,
+    RLVK_DEV_EXT_SWAPCHAIN,
+    RLVK_DEV_EXT_COUNT,
 };
 
 enum {
-    VKRL_BINDLESS_BINDING_TEXTURES,
-    VKRL_BINDLESS_BINDING_COUNT,
+    RLVK_BINDLESS_BINDING_TEXTURES,
+    RLVK_BINDLESS_BINDING_COUNT,
 };
 
 //----------------------------------------------------------------------------------
-// PFN function pointer table — declared and loaded via X-macro.
+// PFN function pointer table - declared and loaded via X-macro.
 // Hot-path command-buffer entry points and EXT functions go through this; init-time
 // API funcs (vkCreateInstance, vkCreateDevice, etc.) are called via the loader directly.
 //----------------------------------------------------------------------------------
-#define PFN_FUNCS                                       \
+#define RLVK_PFN_FUNCS                                       \
     /* shader_object */                                 \
-    PFN_FUNC(CreateShadersEXT)                          \
-    PFN_FUNC(DestroyShaderEXT)                          \
-    PFN_FUNC(GetShaderBinaryDataEXT)                    \
-    PFN_FUNC(CmdBindShadersEXT)                         \
+    RLVK_PFN_FUNC(CreateShadersEXT)                          \
+    RLVK_PFN_FUNC(DestroyShaderEXT)                          \
+    RLVK_PFN_FUNC(GetShaderBinaryDataEXT)                    \
+    RLVK_PFN_FUNC(CmdBindShadersEXT)                         \
     /* host_image_copy */                               \
-    PFN_FUNC(CopyMemoryToImageEXT)                      \
-    PFN_FUNC(CopyImageToMemoryEXT)                      \
-    PFN_FUNC(TransitionImageLayoutEXT)                  \
+    RLVK_PFN_FUNC(CopyMemoryToImageEXT)                      \
+    RLVK_PFN_FUNC(CopyImageToMemoryEXT)                      \
+    RLVK_PFN_FUNC(TransitionImageLayoutEXT)                  \
     /* dynamic rendering / sync2 (1.3 core, loaded for hot path) */ \
-    PFN_FUNC(CmdBeginRendering)                         \
-    PFN_FUNC(CmdEndRendering)                           \
-    PFN_FUNC(CmdPipelineBarrier2)                       \
-    PFN_FUNC(QueueSubmit2)                              \
+    RLVK_PFN_FUNC(CmdBeginRendering)                         \
+    RLVK_PFN_FUNC(CmdEndRendering)                           \
+    RLVK_PFN_FUNC(CmdPipelineBarrier2)                       \
+    RLVK_PFN_FUNC(QueueSubmit2)                              \
     /* dynamic_rendering_local_read (1.4 core, un-suffixed names) */ \
-    PFN_FUNC(CmdSetRenderingAttachmentLocations)        \
-    PFN_FUNC(CmdSetRenderingInputAttachmentIndices)     \
+    RLVK_PFN_FUNC(CmdSetRenderingAttachmentLocations)        \
+    RLVK_PFN_FUNC(CmdSetRenderingInputAttachmentIndices)     \
     /* extended dynamic state (1.3 core, used heavily) */\
-    PFN_FUNC(CmdSetCullMode)                            \
-    PFN_FUNC(CmdSetFrontFace)                           \
-    PFN_FUNC(CmdSetDepthTestEnable)                     \
-    PFN_FUNC(CmdSetDepthWriteEnable)                    \
-    PFN_FUNC(CmdSetDepthCompareOp)                      \
-    PFN_FUNC(CmdSetPrimitiveTopology)                   \
-    PFN_FUNC(CmdSetPrimitiveRestartEnable)              \
-    PFN_FUNC(CmdSetRasterizerDiscardEnable)             \
-    PFN_FUNC(CmdSetStencilTestEnable)                   \
-    PFN_FUNC(CmdSetDepthBiasEnable)                     \
-    PFN_FUNC(CmdSetViewportWithCount)                   \
-    PFN_FUNC(CmdSetScissorWithCount)                    \
+    RLVK_PFN_FUNC(CmdSetCullMode)                            \
+    RLVK_PFN_FUNC(CmdSetFrontFace)                           \
+    RLVK_PFN_FUNC(CmdSetDepthTestEnable)                     \
+    RLVK_PFN_FUNC(CmdSetDepthWriteEnable)                    \
+    RLVK_PFN_FUNC(CmdSetDepthCompareOp)                      \
+    RLVK_PFN_FUNC(CmdSetPrimitiveTopology)                   \
+    RLVK_PFN_FUNC(CmdSetPrimitiveRestartEnable)              \
+    RLVK_PFN_FUNC(CmdSetRasterizerDiscardEnable)             \
+    RLVK_PFN_FUNC(CmdSetStencilTestEnable)                   \
+    RLVK_PFN_FUNC(CmdSetDepthBiasEnable)                     \
+    RLVK_PFN_FUNC(CmdSetViewportWithCount)                   \
+    RLVK_PFN_FUNC(CmdSetScissorWithCount)                    \
     /* EDS3 (pulled in by shader_object) */             \
-    PFN_FUNC(CmdSetPolygonModeEXT)                      \
-    PFN_FUNC(CmdSetRasterizationSamplesEXT)             \
-    PFN_FUNC(CmdSetSampleMaskEXT)                       \
-    PFN_FUNC(CmdSetAlphaToCoverageEnableEXT)            \
-    PFN_FUNC(CmdSetColorBlendEnableEXT)                 \
-    PFN_FUNC(CmdSetColorBlendEquationEXT)               \
-    PFN_FUNC(CmdSetColorWriteMaskEXT)                   \
-    PFN_FUNC(CmdSetVertexInputEXT)                      \
-    PFN_FUNC(CmdSetLineRasterizationModeEXT)            \
-    PFN_FUNC(CmdSetLineStippleEnableEXT)                \
-    PFN_FUNC(CmdSetLineWidth)                           \
-    PFN_FUNC(CmdSetDepthClipNegativeOneToOneEXT)        \
-    PFN_FUNC(CmdSetSampleLocationsEnableEXT)            \
-    PFN_FUNC(CmdSetSampleLocationsEXT)                  \
+    RLVK_PFN_FUNC(CmdSetPolygonModeEXT)                      \
+    RLVK_PFN_FUNC(CmdSetRasterizationSamplesEXT)             \
+    RLVK_PFN_FUNC(CmdSetSampleMaskEXT)                       \
+    RLVK_PFN_FUNC(CmdSetAlphaToCoverageEnableEXT)            \
+    RLVK_PFN_FUNC(CmdSetColorBlendEnableEXT)                 \
+    RLVK_PFN_FUNC(CmdSetColorBlendEquationEXT)               \
+    RLVK_PFN_FUNC(CmdSetColorWriteMaskEXT)                   \
+    RLVK_PFN_FUNC(CmdSetVertexInputEXT)                      \
+    RLVK_PFN_FUNC(CmdSetLineRasterizationModeEXT)            \
+    RLVK_PFN_FUNC(CmdSetLineStippleEnableEXT)                \
+    RLVK_PFN_FUNC(CmdSetLineWidth)                           \
+    RLVK_PFN_FUNC(CmdSetDepthClipNegativeOneToOneEXT)        \
+    RLVK_PFN_FUNC(CmdSetSampleLocationsEnableEXT)            \
+    RLVK_PFN_FUNC(CmdSetSampleLocationsEXT)                  \
     /* maintenance5 (1.4 core) */                       \
-    PFN_FUNC(CmdBindIndexBuffer2)                       \
+    RLVK_PFN_FUNC(CmdBindIndexBuffer2)                       \
     /* push descriptors (1.4 core) */                   \
-    PFN_FUNC(CmdPushDescriptorSet)                      \
+    RLVK_PFN_FUNC(CmdPushDescriptorSet)                      \
     /* general hot path */                              \
-    PFN_FUNC(BeginCommandBuffer)                        \
-    PFN_FUNC(EndCommandBuffer)                          \
-    PFN_FUNC(ResetCommandBuffer)                        \
-    PFN_FUNC(CmdPushConstants)                          \
-    PFN_FUNC(CmdBindDescriptorSets)                     \
-    PFN_FUNC(CmdBindVertexBuffers)                      \
-    PFN_FUNC(CmdDraw)                                   \
-    PFN_FUNC(CmdDrawIndexed)                            \
-    PFN_FUNC(CmdDispatch)                               \
-    PFN_FUNC(CmdBlitImage)                              \
-    PFN_FUNC(CmdCopyImageToBuffer)                      \
-    PFN_FUNC(UpdateDescriptorSets)                      \
-    PFN_FUNC(WaitSemaphores)                            \
-    PFN_FUNC(SignalSemaphore)                           \
-    PFN_FUNC(GetSemaphoreCounterValue)                  \
+    RLVK_PFN_FUNC(BeginCommandBuffer)                        \
+    RLVK_PFN_FUNC(EndCommandBuffer)                          \
+    RLVK_PFN_FUNC(ResetCommandBuffer)                        \
+    RLVK_PFN_FUNC(CmdPushConstants)                          \
+    RLVK_PFN_FUNC(CmdBindDescriptorSets)                     \
+    RLVK_PFN_FUNC(CmdBindVertexBuffers)                      \
+    RLVK_PFN_FUNC(CmdDraw)                                   \
+    RLVK_PFN_FUNC(CmdDrawIndexed)                            \
+    RLVK_PFN_FUNC(CmdDispatch)                               \
+    RLVK_PFN_FUNC(CmdBlitImage)                              \
+    RLVK_PFN_FUNC(CmdCopyImageToBuffer)                      \
+    RLVK_PFN_FUNC(UpdateDescriptorSets)                      \
+    RLVK_PFN_FUNC(WaitSemaphores)                            \
+    RLVK_PFN_FUNC(SignalSemaphore)                           \
+    RLVK_PFN_FUNC(GetSemaphoreCounterValue)                  \
     /* swapchain (loaded once surface is attached) */   \
-    PFN_FUNC(AcquireNextImageKHR)                       \
-    PFN_FUNC(QueuePresentKHR)                           \
+    RLVK_PFN_FUNC(AcquireNextImageKHR)                       \
+    RLVK_PFN_FUNC(QueuePresentKHR)                           \
 
 // Function pointers live inside a struct so their names don't collide with the actual
 // Vulkan API symbols declared in vulkan.h. Call as `vk.CmdBindShadersEXT(...)`.
 static struct {
-#define PFN_FUNC(_func) PFN_vk##_func _func;
-    PFN_FUNCS
-#undef PFN_FUNC
+#define RLVK_PFN_FUNC(_func) PFN_vk##_func _func;
+    RLVK_PFN_FUNCS
+#undef RLVK_PFN_FUNC
 } vk;
 
 //----------------------------------------------------------------------------------
-// Internal slot types
+// Module Types and Structures Definition
 //----------------------------------------------------------------------------------
 
 // One persistently-mapped buffer per frame-in-flight that backs ALL rlVertexBuffers in a
 // render batch for that frame. Public rlVertexBuffer.{vertices,texcoords,normals,colors,
 // indices} pointers point into mapped slices. User's rlVertex3f writes land directly in
 // GPU-visible memory; no transcode at flush.
-typedef struct VkRlBatchBackingBuffer {
+typedef struct rlvk_batch_backing_t {
     VkBuffer            buffer;
     VkDeviceMemory      memory;
     void               *mapped;
     VkDeviceAddress     baseAddr;
     uint32_t            sizeBytes;
-} VkRlBatchBackingBuffer;
+} rlvk_batch_backing_t;
 
-typedef struct VkRlTextureSlot {
+typedef struct rlvk_texture_slot_t {
     VkImage             image;
     VkImageView         view;
     VkSampler           sampler;
@@ -425,34 +448,34 @@ typedef struct VkRlTextureSlot {
     VkSamplerAddressMode wrapS, wrapT;
     uint32_t            bindlessIndex;
     bool                inUse;
-} VkRlTextureSlot;
+} rlvk_texture_slot_t;
 
 // One reflected uniform: a member of a stage's default uniform block and/or a sampler.
-typedef struct VkRlUniform {
+typedef struct rlvk_uniform_t {
     char                name[64];
     int                 vsOffset, fsOffset;     // byte offset in that stage's default block (-1 = absent)
     int                 samplerBinding;         // >= 0: sampler uniform at this set-0 binding
-} VkRlUniform;
+} rlvk_uniform_t;
 
-typedef struct VkRlShaderSlot {
+typedef struct rlvk_shader_slot_t {
     VkShaderEXT         vert;
     VkShaderEXT         frag;
     VkShaderEXT         comp;
-    VkRlUniform        *uniforms;               // reflected uniform table ("location" = index here)
+    rlvk_uniform_t        *uniforms;               // reflected uniform table ("location" = index here)
     unsigned char      *vsStage;                // CPU staging for the VS default uniform block
     unsigned char      *fsStage;                // CPU staging for the FS default uniform block
     int                 locs[RL_MAX_SHADER_LOCATIONS];
     VkPushConstantRange pcRange;
-    uint32_t            bindingTexture[VKRL_MAX_TEXTURE_UNITS]; // sampler binding -> explicit texture (rlSetUniformSampler)
-    int                 bindingUnit[VKRL_MAX_TEXTURE_UNITS];    // sampler binding -> GL texture unit (glUniform1i)
-    int                 attribLocs[VKRL_ATTRIB_COUNT];          // canonical attribute -> shader input location (-1 absent)
+    uint32_t            bindingTexture[RLVK_MAX_TEXTURE_UNITS]; // sampler binding -> explicit texture (rlSetUniformSampler)
+    int                 bindingUnit[RLVK_MAX_TEXTURE_UNITS];    // sampler binding -> GL texture unit (glUniform1i)
+    int                 attribLocs[RLVK_ATTRIB_COUNT];          // canonical attribute -> shader input location (-1 absent)
     uint32_t            vsBlockSize, fsBlockSize;
     int                 uniformCount;
     bool                usesUbo;                // runtime-compiled (reflected uniforms); false = embedded push-constant shader
     bool                inUse;
-} VkRlShaderSlot;
+} rlvk_shader_slot_t;
 
-typedef struct VkRlFramebufferSlot {
+typedef struct rlvk_framebuffer_slot_t {
     uint32_t            width, height;
     uint32_t            colorCount;
     uint32_t            colorTextures[8];
@@ -460,9 +483,9 @@ typedef struct VkRlFramebufferSlot {
     uint32_t            stencilTexture;
     bool                hasDepth, hasStencil;
     bool                inUse;
-} VkRlFramebufferSlot;
+} rlvk_framebuffer_slot_t;
 
-typedef struct VkRlBufferSlot {
+typedef struct rlvk_buffer_slot_t {
     VkBuffer            buffer;
     VkDeviceMemory      memory;
     void               *mapped;
@@ -471,21 +494,21 @@ typedef struct VkRlBufferSlot {
     int                 usageHint;
     bool                isIndex;
     bool                inUse;
-} VkRlBufferSlot;
+} rlvk_buffer_slot_t;
 
 // Push-constant block, byte-for-byte matching the default shader's push_constant layout:
 // mat4 (64) + three GL_EXT_buffer_reference addresses (24) + texIndex (4) + pad (4) = 96 bytes.
 // One push-constant block serves both the batch and DrawMesh (same default shader, like rlgl).
 // Layout must match src/shaders/rlvk_default.vert/.frag.
-typedef struct VkRlPushConstants {
+typedef struct rlvk_push_constants_t {
     float               mvp[16];        // 0
     float               colDiffuse[4];  // 64
-} VkRlPushConstants;                    // 80
+} rlvk_push_constants_t;                    // 80
 
 // A "VAO": records buffer slot + byte offset per vertex attribute plus the index buffer slot.
 // Built by rlLoadVertexArray + rlLoadVertexBuffer + rlSetVertexAttribute at model-load time;
-// consumed by vkDrawMesh as real vertex-buffer bindings (vkCmdSetVertexInputEXT).
-typedef struct VkRlVertexArray {
+// consumed by rlvk_draw_mesh as real vertex-buffer bindings (vkCmdSetVertexInputEXT).
+typedef struct rlvk_vertex_array_t {
     uint32_t            posSlot,    posOffset;
     uint32_t            uvSlot,     uvOffset;
     uint32_t            normalSlot, normalOffset;
@@ -497,17 +520,17 @@ typedef struct VkRlVertexArray {
     uint32_t            boneWtSlot, boneWtOffset; // vertexBoneWeights (f32x4)
     uint32_t            indexSlot;      // bufferSlots[] id holding the index buffer (0 = none)
     bool                inUse;
-} VkRlVertexArray;
+} rlvk_vertex_array_t;
 
 //----------------------------------------------------------------------------------
-// rlglData equivalent — internal global state
+// Global Variables Definition
 //----------------------------------------------------------------------------------
-typedef struct rlvkData {
-    // 8B-aligned tier — slot tables holding 8B handles, descending by total size
-    VkRlTextureSlot         textureSlots[VKRL_MAX_TEXTURE_SLOTS];
-    VkRlBufferSlot          bufferSlots [VKRL_MAX_BUFFER_SLOTS];
-    VkRlShaderSlot          shaderSlots [VKRL_MAX_SHADER_SLOTS];
-    VkRlVertexArray         vertexArrays[VKRL_MAX_VAO_SLOTS];
+typedef struct rlvk_data_t {
+    // 8B-aligned tier - slot tables holding 8B handles, descending by total size
+    rlvk_texture_slot_t         textureSlots[RLVK_MAX_TEXTURE_SLOTS];
+    rlvk_buffer_slot_t          bufferSlots [RLVK_MAX_BUFFER_SLOTS];
+    rlvk_shader_slot_t          shaderSlots [RLVK_MAX_SHADER_SLOTS];
+    rlvk_vertex_array_t         vertexArrays[RLVK_MAX_VAO_SLOTS];
 
     // 8B-aligned nested struct (contains pointers + matrix arrays)
     struct {
@@ -525,7 +548,7 @@ typedef struct rlvkData {
         Matrix          meshMVP;                    // captured from rlSetUniformMatrix(MVP) by DrawMesh
 
         // 4B scalars and 4B-aligned arrays
-        uint32_t        activeTextureSlots[VKRL_MAX_TEXTURE_UNITS];   // GL texture units 0..15 (material maps use up to 10)
+        uint32_t        activeTextureSlots[RLVK_MAX_TEXTURE_UNITS];   // GL texture units 0..15 (material maps use up to 10)
         int             scissorX, scissorY, scissorW, scissorH;
         int             viewportX, viewportY, viewportW, viewportH;
         int             framebufferWidth, framebufferHeight;
@@ -569,7 +592,7 @@ typedef struct rlvkData {
     // Current dynamic-rendering scope (0 = swapchain/backbuffer, else fbSlots[] id). GL render
     // textures are BOTTOM-UP, so FBO scopes render without the Y-flip (flipY=false, CCW front);
     // raylib's negative-source-rect convention then displays them correctly.
-    struct VkRlScope {
+    struct rlvk_scope {
         VkFormat        colorFormats[8];    // attachment formats (float formats disable blending)
         uint32_t        fbSlot;
         uint32_t        width, height;
@@ -584,11 +607,11 @@ typedef struct rlvkData {
     bool                    frameConsumed;      // rlReadScreenPixels already ended+presented this frame
 
     // 8B-aligned smaller arrays
-    VkRlBatchBackingBuffer  batchBacking[VKRL_FRAME_INDEX_COUNT];
-    VkRlBatchBackingBuffer  arena       [VKRL_FRAME_INDEX_COUNT];   // per-frame bump arena for flush data
-    VkDeviceSize            arenaOffset [VKRL_FRAME_INDEX_COUNT];   // reset each frame in vkBeginFrame
-    VkCommandPool           cmdPools    [VKRL_FRAME_INDEX_COUNT];
-    VkCommandBuffer         cmdBufs     [VKRL_FRAME_INDEX_COUNT];
+    rlvk_batch_backing_t  batchBacking[RLVK_FRAME_INDEX_COUNT];
+    rlvk_batch_backing_t  arena       [RLVK_FRAME_INDEX_COUNT];   // per-frame bump arena for flush data
+    VkDeviceSize            arenaOffset [RLVK_FRAME_INDEX_COUNT];   // reset each frame in rlvk_begin_frame
+    VkCommandPool           cmdPools    [RLVK_FRAME_INDEX_COUNT];
+    VkCommandBuffer         cmdBufs     [RLVK_FRAME_INDEX_COUNT];
 
     // 8B-aligned struct (contains pointers internally)
     rlRenderBatch           defaultBatch;
@@ -608,20 +631,20 @@ typedef struct rlvkData {
 
     // Swapchain + per-frame present synchronization
     VkSwapchainKHR          swapchain;
-    VkImage                 swapchainImages   [VKRL_MAX_SWAPCHAIN_IMAGES];
-    VkImageView             swapchainViews    [VKRL_MAX_SWAPCHAIN_IMAGES];
-    VkSemaphore             renderSemaphores  [VKRL_MAX_SWAPCHAIN_IMAGES]; // signaled by submit, waited by present (per image)
-    VkSemaphore             acquireSemaphores [VKRL_FRAME_INDEX_COUNT];    // signaled by acquire (per frame-in-flight)
-    VkFence                 frameFences       [VKRL_FRAME_INDEX_COUNT];    // CPU wait before reusing a frame's resources
-    VkImage                 depthImage [VKRL_FRAME_INDEX_COUNT];   // one depth buffer per frame-in-flight
-    VkImageView             depthView  [VKRL_FRAME_INDEX_COUNT];
-    VkDeviceMemory          depthMemory[VKRL_FRAME_INDEX_COUNT];
-    VkImage                 msaaImage  [VKRL_FRAME_INDEX_COUNT];   // 4x color target (resolved to swapchain)
-    VkImageView             msaaView   [VKRL_FRAME_INDEX_COUNT];
-    VkDeviceMemory          msaaMemory [VKRL_FRAME_INDEX_COUNT];
-    VkImage                 interImage [VKRL_FRAME_INDEX_COUNT];   // 1x UNMIRRORED color target (flip-blitted to swapchain)
-    VkImageView             interView  [VKRL_FRAME_INDEX_COUNT];
-    VkDeviceMemory          interMemory[VKRL_FRAME_INDEX_COUNT];
+    VkImage                 swapchainImages   [RLVK_MAX_SWAPCHAIN_IMAGES];
+    VkImageView             swapchainViews    [RLVK_MAX_SWAPCHAIN_IMAGES];
+    VkSemaphore             renderSemaphores  [RLVK_MAX_SWAPCHAIN_IMAGES]; // signaled by submit, waited by present (per image)
+    VkSemaphore             acquireSemaphores [RLVK_FRAME_INDEX_COUNT];    // signaled by acquire (per frame-in-flight)
+    VkFence                 frameFences       [RLVK_FRAME_INDEX_COUNT];    // CPU wait before reusing a frame's resources
+    VkImage                 depthImage [RLVK_FRAME_INDEX_COUNT];   // one depth buffer per frame-in-flight
+    VkImageView             depthView  [RLVK_FRAME_INDEX_COUNT];
+    VkDeviceMemory          depthMemory[RLVK_FRAME_INDEX_COUNT];
+    VkImage                 msaaImage  [RLVK_FRAME_INDEX_COUNT];   // 4x color target (resolved to swapchain)
+    VkImageView             msaaView   [RLVK_FRAME_INDEX_COUNT];
+    VkDeviceMemory          msaaMemory [RLVK_FRAME_INDEX_COUNT];
+    VkImage                 interImage [RLVK_FRAME_INDEX_COUNT];   // 1x UNMIRRORED color target (flip-blitted to swapchain)
+    VkImageView             interView  [RLVK_FRAME_INDEX_COUNT];
+    VkDeviceMemory          interMemory[RLVK_FRAME_INDEX_COUNT];
     VkShaderEXT             resolveVert, resolveFrag;   // manual sRGB-correct MSAA resolve pass
     VkExtent2D              swapchainExtent;
     VkFormat                swapchainFormat;
@@ -636,8 +659,8 @@ typedef struct rlvkData {
     // 8B scalar
     uint64_t                frameCounter;
 
-    // 4B-aligned tier — fbSlots (4B inner alignment)
-    VkRlFramebufferSlot     fbSlots[VKRL_MAX_FRAMEBUFFER_SLOTS];
+    // 4B-aligned tier - fbSlots (4B inner alignment)
+    rlvk_framebuffer_slot_t     fbSlots[RLVK_MAX_FRAMEBUFFER_SLOTS];
 
     // 4B-aligned nested struct
     struct {
@@ -657,93 +680,93 @@ typedef struct rlvkData {
     void                   *shadercCompiler;    // shaderc_compiler_t (shaderc_shared.dll), NULL if unavailable
     uint32_t                defaultShaderSlot;
     uint32_t                dummyAttribSlot;    // divisor-0 broadcast buffer: [0]=vec2(0,0) uv, [8]=white color
-} rlvkData;
+} rlvk_data_t;
 
-static rlvkData     VKRL = { 0 };
+static rlvk_data_t     RLVK = { 0 };
 static bool         isGpuReady = false;
 static double       rlCullDistanceNear = RL_CULL_DISTANCE_NEAR;
 static double       rlCullDistanceFar  = RL_CULL_DISTANCE_FAR;
 
 //----------------------------------------------------------------------------------
-// Forward declarations — internal helpers
+// Module Functions Declaration
 //----------------------------------------------------------------------------------
-static Matrix       matrixIdentity (void);
-static Matrix       matrixMultiply (Matrix left, Matrix right);
-static Matrix       matrixTranspose(Matrix mat);
-static Matrix       matrixInvert   (Matrix mat);
+static Matrix       rlvk_matrix_identity (void);
+static Matrix       rlvk_matrix_multiply (Matrix left, Matrix right);
+static Matrix       rlvk_matrix_transpose(Matrix mat);
+static Matrix       rlvk_matrix_invert   (Matrix mat);
 
-static int          vkPixelDataSize     (int width, int height, int format);
-static VkFormat     vkFormatFromRlFormat(int rlFormat);
+static int          rlvk_pixel_data_size     (int width, int height, int format);
+static VkFormat     rlvk_format_from_rl_format(int rlFormat);
 
-static bool         vkInitInstance      (void);
-static bool         vkPickPhysicalDevice(void);
-static bool         vkInitLogicalDevice (void);
-static bool         vkInitDefaultShader (void);
-static void         vkBeginFrame        (void);
-static void         vkApplyDrawState    (VkCommandBuffer cb);
-static void         vkResolveMsaa       (VkCommandBuffer cb);
-static void         vkFinishSwapchainImage(VkCommandBuffer cb);
-static void         vkPushTexture       (VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot);
-static uint32_t     vkCreateVBO         (const void *data, int size, bool isIndex);
-static void         vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, uint32_t bytes);
-static void         vkBindShaderUbos    (VkCommandBuffer cb, VkRlShaderSlot *sh);
-static void         vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh, bool includeBinding0);
-static void         vkInitRuntimeDefaultShader(void);
-static void         vkLoadEntrypoints   (void);
-static bool         vkInitBindless      (void);
-static bool         vkInitFrameRing     (void);
-static bool         vkCreateBatchBacking (int bufferElements, VkRlBatchBackingBuffer *out);
-static void         vkDestroyBatchBacking(VkRlBatchBackingBuffer *b);
-static uint32_t     vkAllocTextureSlot     (void);
-static uint32_t     vkAllocShaderSlot      (void);
-static uint32_t     vkAllocFramebufferSlot (void);
-static uint32_t     vkAllocBufferSlot      (void);
-static uint32_t     vkFindMemoryType       (uint32_t typeBits, VkMemoryPropertyFlags wanted);
+static bool         rlvk_init_instance      (void);
+static bool         rlvk_pick_physical_device(void);
+static bool         rlvk_init_logical_device (void);
+static bool         rlvk_init_default_shader (void);
+static void         rlvk_begin_frame        (void);
+static void         rlvk_apply_draw_state    (VkCommandBuffer cb);
+static void         rlvk_resolve_msaa       (VkCommandBuffer cb);
+static void         rlvk_finish_swapchain_image(VkCommandBuffer cb);
+static void         rlvk_push_texture       (VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot);
+static uint32_t     rlvk_create_vbo         (const void *data, int size, bool isIndex);
+static void         rlvk_shader_write_uniform(rlvk_shader_slot_t *sh, int loc, const void *data, uint32_t bytes);
+static void         rlvk_bind_shader_ubos    (VkCommandBuffer cb, rlvk_shader_slot_t *sh);
+static void         rlvk_bind_shader_samplers(VkCommandBuffer cb, rlvk_shader_slot_t *sh, bool includeBinding0);
+static void         rlvk_init_runtime_default_shader(void);
+static void         rlvk_load_entrypoints   (void);
+static bool         rlvk_init_bindless      (void);
+static bool         rlvk_init_frame_ring     (void);
+static bool         rlvk_create_batch_backing (int bufferElements, rlvk_batch_backing_t *out);
+static void         rlvk_destroy_batch_backing(rlvk_batch_backing_t *b);
+static uint32_t     rlvk_alloc_texture_slot     (void);
+static uint32_t     rlvk_alloc_shader_slot      (void);
+static uint32_t     rlvk_alloc_framebuffer_slot (void);
+static uint32_t     rlvk_alloc_buffer_slot      (void);
+static uint32_t     rlvk_find_memory_type       (uint32_t typeBits, VkMemoryPropertyFlags wanted);
 
 // rlvkAttachSurface is declared in the public section above (rlvk.h, not rlgl.h).
 
-//==================================================================================
+//----------------------------------------------------------------------------------
 // Runtime GLSL compilation (shaderc, relaxed Vulkan rules) + SPIR-V uniform reflection
 //
 // shaderc_shared.dll is loaded at RUNTIME (no link-time dependency; MSVC static libs are not
 // MinGW-linkable). Relaxed Vulkan rules accept raylib's stock OpenGL-dialect GLSL: loose
 // `uniform`s are gathered into an implicit gl_DefaultUniformBlock (bound per stage at
-// VKRL_UBO_BINDING_VS/FS via binding bases), samplers auto-bind from 0, and in/out locations
+// RLVK_UBO_BINDING_VS/FS via binding bases), samplers auto-bind from 0, and in/out locations
 // auto-map. SPIR-V reflection then recovers uniform name->offset, sampler name->binding, and
 // vertex attribute name->location, giving exact glGetUniformLocation/glUniform* semantics.
-//==================================================================================
+//----------------------------------------------------------------------------------
 
-#define VKRL_SHADERC_FUNCS                                      \
-    SC_FUNC(shaderc_compiler_initialize)                        \
-    SC_FUNC(shaderc_compile_options_initialize)                 \
-    SC_FUNC(shaderc_compile_options_release)                    \
-    SC_FUNC(shaderc_compile_options_set_target_env)             \
-    SC_FUNC(shaderc_compile_options_set_auto_bind_uniforms)     \
-    SC_FUNC(shaderc_compile_options_set_auto_map_locations)     \
-    SC_FUNC(shaderc_compile_options_set_vulkan_rules_relaxed)   \
-    SC_FUNC(shaderc_compile_options_set_optimization_level)     \
-    SC_FUNC(shaderc_compile_options_set_binding_base_for_stage) \
-    SC_FUNC(shaderc_compile_into_spv)                           \
-    SC_FUNC(shaderc_result_get_compilation_status)              \
-    SC_FUNC(shaderc_result_get_bytes)                           \
-    SC_FUNC(shaderc_result_get_length)                          \
-    SC_FUNC(shaderc_result_get_error_message)                   \
-    SC_FUNC(shaderc_result_release)
+#define RLVK_SHADERC_FUNCS                                      \
+    RLVK_SC_FUNC(shaderc_compiler_initialize)                        \
+    RLVK_SC_FUNC(shaderc_compile_options_initialize)                 \
+    RLVK_SC_FUNC(shaderc_compile_options_release)                    \
+    RLVK_SC_FUNC(shaderc_compile_options_set_target_env)             \
+    RLVK_SC_FUNC(shaderc_compile_options_set_auto_bind_uniforms)     \
+    RLVK_SC_FUNC(shaderc_compile_options_set_auto_map_locations)     \
+    RLVK_SC_FUNC(shaderc_compile_options_set_vulkan_rules_relaxed)   \
+    RLVK_SC_FUNC(shaderc_compile_options_set_optimization_level)     \
+    RLVK_SC_FUNC(shaderc_compile_options_set_binding_base_for_stage) \
+    RLVK_SC_FUNC(shaderc_compile_into_spv)                           \
+    RLVK_SC_FUNC(shaderc_result_get_compilation_status)              \
+    RLVK_SC_FUNC(shaderc_result_get_bytes)                           \
+    RLVK_SC_FUNC(shaderc_result_get_length)                          \
+    RLVK_SC_FUNC(shaderc_result_get_error_message)                   \
+    RLVK_SC_FUNC(shaderc_result_release)
 
-#define SC_FUNC(_func) static __typeof__(_func) *p_##_func;
-VKRL_SHADERC_FUNCS
-#undef SC_FUNC
+#define RLVK_SC_FUNC(_func) static __typeof__(_func) *p_##_func;
+RLVK_SHADERC_FUNCS
+#undef RLVK_SC_FUNC
 
-static bool vkLoadShaderc(void)
+static bool rlvk_load_shaderc(void)
 {
 #if defined(_WIN32)
     void *lib = LoadLibraryA("shaderc_shared.dll");
     if (!lib) return false;
-#define SC_FUNC(_func) p_##_func = (__typeof__(_func) *)GetProcAddress(lib, #_func); if (!p_##_func) return false;
-    VKRL_SHADERC_FUNCS
-#undef SC_FUNC
-    VKRL.shadercCompiler = p_shaderc_compiler_initialize();
-    return VKRL.shadercCompiler != NULL;
+#define RLVK_SC_FUNC(_func) p_##_func = (__typeof__(_func) *)GetProcAddress(lib, #_func); if (!p_##_func) return false;
+    RLVK_SHADERC_FUNCS
+#undef RLVK_SC_FUNC
+    RLVK.shadercCompiler = p_shaderc_compiler_initialize();
+    return RLVK.shadercCompiler != NULL;
 #else
     return false;   // TODO(vk): dlopen("libshaderc_shared.so") on Linux/macOS
 #endif
@@ -781,7 +804,7 @@ static const char *rlvkDefaultFShaderCode =
 // GL GLSL 330 allows identifiers that Vulkan GLSL reserves ("sampler" as a struct member in
 // fog.fs etc.). Rename whole-word occurrences so relaxed compilation accepts stock shaders.
 // Returns NULL when nothing needed renaming; else an RL_MALLOC'd rewritten copy.
-static char *vkSanitizeGlsl(const char *src)
+static char *rlvk_sanitize_glsl(const char *src)
 {
     static const char *bad = "sampler";      // whole word only ("sampler2D" is untouched)
     static const char *fix = "sampler_";
@@ -814,18 +837,18 @@ static char *vkSanitizeGlsl(const char *src)
 
 // GLSL -> SPIR-V through shaderc with relaxed Vulkan rules. Optimization stays OFF so OpName /
 // OpMemberName debug info survives for reflection. Returned words are RL_MALLOC'd.
-static bool vkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint32_t **outWords, size_t *outWordCount)
+static bool rlvk_compile_glsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint32_t **outWords, size_t *outWordCount)
 {
     shaderc_compile_options_t opts = p_shaderc_compile_options_initialize();
     p_shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
     p_shaderc_compile_options_set_vulkan_rules_relaxed(opts, true);
-    // NOTE: do NOT enable shaderc_compile_options_set_optimization_level — spirv-opt
+    // NOTE: do NOT enable shaderc_compile_options_set_optimization_level - spirv-opt
     // restructures the implicit default uniform block and breaks the reflection contract
     // (measured: even core_basic_window regressed to 1976 differing px).
     p_shaderc_compile_options_set_auto_bind_uniforms(opts, true);
     p_shaderc_compile_options_set_auto_map_locations(opts, true);
-    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_VS);
-    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_fragment_shader, shaderc_uniform_kind_buffer, VKRL_UBO_BINDING_FS);
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_VS);
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_fragment_shader, shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_FS);
     // Vertex-stage samplers start at binding 8 so they never collide with FS samplers (0..7):
     // both stages auto-bind from 0 otherwise (vertex texture fetch, e.g. displacement maps)
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_texture, 8);
@@ -833,12 +856,12 @@ static bool vkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint
 
     shaderc_shader_kind kind = (stage == 0) ? shaderc_vertex_shader : (stage == 1) ? shaderc_fragment_shader : shaderc_compute_shader;
     shaderc_compilation_result_t res = p_shaderc_compile_into_spv(
-        (shaderc_compiler_t)VKRL.shadercCompiler, source, strlen(source), kind, "rlvk", "main", opts);
+        (shaderc_compiler_t)RLVK.shadercCompiler, source, strlen(source), kind, "rlvk", "main", opts);
     p_shaderc_compile_options_release(opts);
 
     if (p_shaderc_result_get_compilation_status(res) != shaderc_compilation_status_success)
     {
-        TRACELOG(RL_LOG_WARNING, "VKRL: GLSL compile failed:\n%s", p_shaderc_result_get_error_message(res));
+        TRACELOG(RL_LOG_WARNING, "RLVK: GLSL compile failed:\n%s", p_shaderc_result_get_error_message(res));
         p_shaderc_result_release(res);
         return false;
     }
@@ -852,17 +875,17 @@ static bool vkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, uint
 
 // Minimal SPIR-V reflection: default-uniform-block members (name/offset), block binding/size,
 // samplers (name/binding), and vertex-stage inputs (name/location).
-typedef struct VkRlSpvReflection {
-    struct { char name[64]; uint32_t offset; } members[VKRL_MAX_SHADER_UNIFORMS];
-    struct { char name[64]; int binding; }     samplers[VKRL_MAX_TEXTURE_UNITS];
+typedef struct rlvk_spv_reflection_t {
+    struct { char name[64]; uint32_t offset; } members[RLVK_MAX_SHADER_UNIFORMS];
+    struct { char name[64]; int binding; }     samplers[RLVK_MAX_TEXTURE_UNITS];
     struct { char name[64]; int location; }    inputs[16];
     struct { char name[64]; int location; }    outputs[16];
     uint32_t blockBinding, blockSize;
     int      memberCount, samplerCount, inputCount, outputCount;
     bool     hasBlock;
-} VkRlSpvReflection;
+} rlvk_spv_reflection_t;
 
-static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflection *out)
+static void rlvk_reflect_spv(const uint32_t *spv, size_t wordCount, rlvk_spv_reflection_t *out)
 {
     enum {
         SpvOpName = 5, SpvOpMemberName = 6, SpvOpTypeStruct = 30, SpvOpTypeArray = 28,
@@ -926,9 +949,9 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
         i += len;
     }
 
-    #define VKRL_FIND_STRUCT(_sid) ({ int _f = -1; for (int _t = 0; _t < structCount; _t++) if (structs[_t].id == (_sid)) { _f = _t; break; } _f; })
-    #define VKRL_MEMBER_NAME(_sid, _m) ({ const char *_n = NULL; for (int _t = 0; _t < mnameCount; _t++) if (mnames[_t].structId == (_sid) && mnames[_t].member == (_m)) { _n = mnames[_t].name; break; } _n; })
-    #define VKRL_MEMBER_OFF(_sid, _m)  ({ uint32_t _o = 0; for (int _t = 0; _t < moffCount; _t++) if (moffs[_t].structId == (_sid) && moffs[_t].member == (_m)) { _o = moffs[_t].offset; break; } _o; })
+    #define RLVK_FIND_STRUCT(_sid) ({ int _f = -1; for (int _t = 0; _t < structCount; _t++) if (structs[_t].id == (_sid)) { _f = _t; break; } _f; })
+    #define RLVK_MEMBER_NAME(_sid, _m) ({ const char *_n = NULL; for (int _t = 0; _t < mnameCount; _t++) if (mnames[_t].structId == (_sid) && mnames[_t].member == (_m)) { _n = mnames[_t].name; break; } _n; })
+    #define RLVK_MEMBER_OFF(_sid, _m)  ({ uint32_t _o = 0; for (int _t = 0; _t < moffCount; _t++) if (moffs[_t].structId == (_sid) && moffs[_t].member == (_m)) { _o = moffs[_t].offset; break; } _o; })
 
     for (int v = 0; v < varCount; v++)
     {
@@ -941,12 +964,12 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
 
             out->hasBlock = true;
             out->blockBinding = (idBinding[vars[v].id] >= 0) ? (uint32_t)idBinding[vars[v].id] : 0;
-            int bs = VKRL_FIND_STRUCT(structId);
+            int bs = RLVK_FIND_STRUCT(structId);
             uint32_t maxOff = 0;
             if (bs >= 0) for (uint32_t m = 0; m < structs[bs].count; m++)
             {
-                const char *mn = VKRL_MEMBER_NAME(structId, m);
-                uint32_t    mo = VKRL_MEMBER_OFF(structId, m);
+                const char *mn = RLVK_MEMBER_NAME(structId, m);
+                uint32_t    mo = RLVK_MEMBER_OFF(structId, m);
                 if (mo > maxOff) maxOff = mo;
                 if (!mn) continue;
                 uint32_t T = structs[bs].members[m];
@@ -954,7 +977,7 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
                 // Array of structs (e.g. "uniform Light lights[4]"): flatten to "lights[i].member",
                 // the composite names GL's glGetUniformLocation exposes and rlights.h queries.
                 uint32_t elemT = (T < bound) ? arrElem[T] : 0;
-                int es = elemT ? VKRL_FIND_STRUCT(elemT) : -1;
+                int es = elemT ? RLVK_FIND_STRUCT(elemT) : -1;
                 if (es >= 0)
                 {
                     uint32_t stride = arrStride[T];
@@ -963,10 +986,10 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
                     for (uint32_t e = 0; e < count; e++)
                         for (uint32_t sm = 0; sm < structs[es].count; sm++)
                         {
-                            const char *sn = VKRL_MEMBER_NAME(elemT, sm);
-                            if (!sn || out->memberCount >= VKRL_MAX_SHADER_UNIFORMS) continue;
+                            const char *sn = RLVK_MEMBER_NAME(elemT, sm);
+                            if (!sn || out->memberCount >= RLVK_MAX_SHADER_UNIFORMS) continue;
                             snprintf(out->members[out->memberCount].name, 64, "%s[%u].%s", mn, e, sn);
-                            out->members[out->memberCount].offset = mo + e*stride + VKRL_MEMBER_OFF(elemT, sm);
+                            out->members[out->memberCount].offset = mo + e*stride + RLVK_MEMBER_OFF(elemT, sm);
                             out->memberCount++;
                         }
                     uint32_t arrEnd = mo + count*stride;
@@ -974,21 +997,21 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
                     continue;
                 }
                 // Plain struct member: flatten to "name.member"
-                int ms = (T < bound) ? VKRL_FIND_STRUCT(T) : -1;
+                int ms = (T < bound) ? RLVK_FIND_STRUCT(T) : -1;
                 if (ms >= 0 && idName[T] && strcmp(idName[T], "gl_DefaultUniformBlock") != 0)
                 {
                     for (uint32_t sm = 0; sm < structs[ms].count; sm++)
                     {
-                        const char *sn = VKRL_MEMBER_NAME(T, sm);
-                        if (!sn || out->memberCount >= VKRL_MAX_SHADER_UNIFORMS) continue;
+                        const char *sn = RLVK_MEMBER_NAME(T, sm);
+                        if (!sn || out->memberCount >= RLVK_MAX_SHADER_UNIFORMS) continue;
                         snprintf(out->members[out->memberCount].name, 64, "%s.%s", mn, sn);
-                        out->members[out->memberCount].offset = mo + VKRL_MEMBER_OFF(T, sm);
+                        out->members[out->memberCount].offset = mo + RLVK_MEMBER_OFF(T, sm);
                         out->memberCount++;
                     }
                     continue;
                 }
                 // Scalar/vector/matrix or array thereof
-                if (out->memberCount < VKRL_MAX_SHADER_UNIFORMS)
+                if (out->memberCount < RLVK_MAX_SHADER_UNIFORMS)
                 {
                     strncpy(out->members[out->memberCount].name, mn, 63);
                     out->members[out->memberCount].offset = mo;
@@ -1006,7 +1029,7 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
         }
         else if (vars[v].storage == SpvStorageUniformConstant && idBinding[vars[v].id] >= 0)
         {
-            if (name && out->samplerCount < VKRL_MAX_TEXTURE_UNITS)
+            if (name && out->samplerCount < RLVK_MAX_TEXTURE_UNITS)
             {
                 strncpy(out->samplers[out->samplerCount].name, name, 63);
                 out->samplers[out->samplerCount].binding = idBinding[vars[v].id];
@@ -1032,16 +1055,16 @@ static void vkReflectSpv(const uint32_t *spv, size_t wordCount, VkRlSpvReflectio
             }
         }
     }
-    #undef VKRL_FIND_STRUCT
-    #undef VKRL_MEMBER_NAME
-    #undef VKRL_MEMBER_OFF
+    #undef RLVK_FIND_STRUCT
+    #undef RLVK_MEMBER_NAME
+    #undef RLVK_MEMBER_OFF
 
     RL_FREE(idName); RL_FREE(idBinding); RL_FREE(idLoc); RL_FREE(ptrType);
     RL_FREE(arrElem); RL_FREE(arrLenId); RL_FREE(arrStride); RL_FREE(constVal);
 }
 
 // GL blend enums -> Vulkan (rlSetBlendFactors* pass GL enums per the rlgl API contract)
-static VkBlendFactor vkBlendFactorFromGL(int glf)
+static VkBlendFactor rlvk_blend_factor_from_gl(int glf)
 {
     switch (glf)
     {
@@ -1063,7 +1086,7 @@ static VkBlendFactor vkBlendFactorFromGL(int glf)
         default:     return VK_BLEND_FACTOR_ONE;
     }
 }
-static VkBlendOp vkBlendOpFromGL(int gleq)
+static VkBlendOp rlvk_blend_op_from_gl(int gleq)
 {
     switch (gleq)
     {
@@ -1077,7 +1100,7 @@ static VkBlendOp vkBlendOpFromGL(int gleq)
 }
 
 // Canonical raylib attribute LOCATIONS (mirrors rlgl's glBindAttribLocation calls)
-static int vkCanonicalAttribLocation(const char *name)
+static int rlvk_canonical_attrib_location(const char *name)
 {
     if (strcmp(name, "vertexPosition")    == 0) return 0;   // RL_DEFAULT_SHADER_ATTRIB_LOCATION_POSITION
     if (strcmp(name, "vertexTexCoord")    == 0) return 1;
@@ -1093,9 +1116,9 @@ static int vkCanonicalAttribLocation(const char *name)
 }
 
 // Rewrite the VS SPIR-V's input Location decorations so named raylib attributes land at their
-// canonical locations — the exact equivalent of rlgl's glBindAttribLocation before linking.
+// canonical locations - the exact equivalent of rlgl's glBindAttribLocation before linking.
 // (glslang's auto-map assigns declaration-order locations, which differ per shader.)
-static void vkCanonicalizeInputLocations(uint32_t *spv, size_t wordCount)
+static void rlvk_canonicalize_input_locations(uint32_t *spv, size_t wordCount)
 {
     enum { SpvOpName = 5, SpvOpTypePointer = 32, SpvOpVariable = 59, SpvOpDecorate = 71,
            SpvDecorationLocation = 30, SpvStorageInput = 1 };
@@ -1122,7 +1145,7 @@ static void vkCanonicalizeInputLocations(uint32_t *spv, size_t wordCount)
         uint32_t *a = spv + i + 1;
         if (op == SpvOpDecorate && a[1] == SpvDecorationLocation && a[0] < bound && isInput[a[0]] && idName[a[0]])
         {
-            int loc = vkCanonicalAttribLocation(idName[a[0]]);
+            int loc = rlvk_canonical_attrib_location(idName[a[0]]);
             if (loc >= 0) a[2] = (uint32_t)loc;
         }
         i += len;
@@ -1135,10 +1158,10 @@ static void vkCanonicalizeInputLocations(uint32_t *spv, size_t wordCount)
 // extra/reordered inputs. Rewrite each named FS input's Location to the same-named VS output's
 // location. FS inputs with NO same-named VS output are DEMOTED to Private storage: GL leaves
 // such varyings undefined but valid, while a Vulkan FS input the VS never writes violates
-// VUID-RuntimeSpirv-OpEntryPoint-08743 (linked shader objects hit real driver misbehavior —
+// VUID-RuntimeSpirv-OpEntryPoint-08743 (linked shader objects hit real driver misbehavior -
 // the deferred example's unused 'in vec2 texCoord2' broke the whole composite draw).
 // May grow the SPIR-V (one OpTypePointer Private per demoted input): buffer passed by reference.
-static void vkMatchStageInterface(uint32_t **pFsSpv, size_t *pWordCount, const VkRlSpvReflection *vsRef)
+static void rlvk_match_stage_interface(uint32_t **pFsSpv, size_t *pWordCount, const rlvk_spv_reflection_t *vsRef)
 {
     enum { SpvOpNop = 0, SpvOpName = 5, SpvOpEntryPoint = 15, SpvOpTypePointer = 32,
            SpvOpVariable = 59, SpvOpDecorate = 71,
@@ -1269,61 +1292,61 @@ static void vkMatchStageInterface(uint32_t **pFsSpv, size_t *pWordCount, const V
     *pWordCount = wordCount;
 }
 
-static int vkCanonicalAttribIndex(const char *name)
+static int rlvk_canonical_attrib_index(const char *name)
 {
-    if (strcmp(name, "vertexPosition")  == 0) return VKRL_ATTRIB_POSITION;
-    if (strcmp(name, "vertexTexCoord")  == 0) return VKRL_ATTRIB_TEXCOORD;
-    if (strcmp(name, "vertexNormal")    == 0) return VKRL_ATTRIB_NORMAL;
-    if (strcmp(name, "vertexColor")     == 0) return VKRL_ATTRIB_COLOR;
-    if (strcmp(name, "vertexTangent")   == 0) return VKRL_ATTRIB_TANGENT;
-    if (strcmp(name, "vertexTexCoord2") == 0) return VKRL_ATTRIB_TEXCOORD2;
-    if (strcmp(name, "instanceTransform") == 0) return VKRL_ATTRIB_INSTANCE_TX;
-    if (strcmp(name, "vertexBoneIds")     == 0) return VKRL_ATTRIB_BONEIDS;
-    if (strcmp(name, "vertexBoneIndices") == 0) return VKRL_ATTRIB_BONEIDS;
-    if (strcmp(name, "vertexBoneWeights") == 0) return VKRL_ATTRIB_BONEWEIGHTS;
+    if (strcmp(name, "vertexPosition")  == 0) return RLVK_ATTRIB_POSITION;
+    if (strcmp(name, "vertexTexCoord")  == 0) return RLVK_ATTRIB_TEXCOORD;
+    if (strcmp(name, "vertexNormal")    == 0) return RLVK_ATTRIB_NORMAL;
+    if (strcmp(name, "vertexColor")     == 0) return RLVK_ATTRIB_COLOR;
+    if (strcmp(name, "vertexTangent")   == 0) return RLVK_ATTRIB_TANGENT;
+    if (strcmp(name, "vertexTexCoord2") == 0) return RLVK_ATTRIB_TEXCOORD2;
+    if (strcmp(name, "instanceTransform") == 0) return RLVK_ATTRIB_INSTANCE_TX;
+    if (strcmp(name, "vertexBoneIds")     == 0) return RLVK_ATTRIB_BONEIDS;
+    if (strcmp(name, "vertexBoneIndices") == 0) return RLVK_ATTRIB_BONEIDS;
+    if (strcmp(name, "vertexBoneWeights") == 0) return RLVK_ATTRIB_BONEWEIGHTS;
     return -1;
 }
 
-static void vkShaderWriteMatrixUniform(VkRlShaderSlot *sh, int loc, Matrix mat);
+static void rlvk_shader_write_matrix_uniform(rlvk_shader_slot_t *sh, int loc, Matrix mat);
 
 // Write into the CPU staging of whichever stage blocks contain this uniform
-static void vkShaderWriteUniform(VkRlShaderSlot *sh, int loc, const void *data, uint32_t bytes)
+static void rlvk_shader_write_uniform(rlvk_shader_slot_t *sh, int loc, const void *data, uint32_t bytes)
 {
     if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount || !data) return;
-    VkRlUniform *u = &sh->uniforms[loc];
+    rlvk_uniform_t *u = &sh->uniforms[loc];
     if (u->vsOffset >= 0 && sh->vsStage && (uint32_t)u->vsOffset + bytes <= sh->vsBlockSize) memcpy(sh->vsStage + u->vsOffset, data, bytes);
     if (u->fsOffset >= 0 && sh->fsStage && (uint32_t)u->fsOffset + bytes <= sh->fsBlockSize) memcpy(sh->fsStage + u->fsOffset, data, bytes);
 }
 
 // Write a Matrix uniform in rlMatrixToFloat (column-major/std140) order
-static void vkShaderWriteMatrixUniform(VkRlShaderSlot *sh, int loc, Matrix mat)
+static void rlvk_shader_write_matrix_uniform(rlvk_shader_slot_t *sh, int loc, Matrix mat)
 {
     float f[16] = {
         mat.m0, mat.m1, mat.m2, mat.m3, mat.m4, mat.m5, mat.m6, mat.m7,
         mat.m8, mat.m9, mat.m10, mat.m11, mat.m12, mat.m13, mat.m14, mat.m15 };
-    vkShaderWriteUniform(sh, loc, f, sizeof(f));
+    rlvk_shader_write_uniform(sh, loc, f, sizeof(f));
 }
 
 // Snapshot the shader's uniform staging into the per-frame arena (glUniform semantics: each draw
 // sees the values current at record time) and push the UBO descriptors.
-static void vkBindShaderUbos(VkCommandBuffer cb, VkRlShaderSlot *sh)
+static void rlvk_bind_shader_ubos(VkCommandBuffer cb, rlvk_shader_slot_t *sh)
 {
     if (!sh->usesUbo) return;
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    rlvk_batch_backing_t *ar = &RLVK.arena[fi];
     for (int stage = 0; stage < 2; stage++)
     {
         uint32_t size = stage ? sh->fsBlockSize : sh->vsBlockSize;
         unsigned char *src = stage ? sh->fsStage : sh->vsStage;
         if (!size || !src) continue;
-        VkDeviceSize off = (VKRL.arenaOffset[fi] + 255) & ~(VkDeviceSize)255;   // minUniformBufferOffsetAlignment
-        if (off + size > ar->sizeBytes) { TRACELOG(RL_LOG_WARNING, "VKRL: flush arena overflow (ubo) — raise VKRL_ARENA_SLOTS"); return; }
+        VkDeviceSize off = (RLVK.arenaOffset[fi] + 255) & ~(VkDeviceSize)255;   // minUniformBufferOffsetAlignment
+        if (off + size > ar->sizeBytes) { TRACELOG(RL_LOG_WARNING, "RLVK: flush arena overflow (ubo) - raise RLVK_ARENA_SLOTS"); return; }
         memcpy((char *)ar->mapped + off, src, size);
-        VKRL.arenaOffset[fi] = off + size;
-        vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout, 0, 1,
+        RLVK.arenaOffset[fi] = off + size;
+        vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
             &(VkWriteDescriptorSet){
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstBinding      = stage ? (uint32_t)VKRL_UBO_BINDING_FS : (uint32_t)VKRL_UBO_BINDING_VS,
+                .dstBinding      = stage ? (uint32_t)RLVK_UBO_BINDING_FS : (uint32_t)RLVK_UBO_BINDING_VS,
                 .descriptorCount = 1,
                 .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 .pBufferInfo     = &(VkDescriptorBufferInfo){ ar->buffer, off, size },
@@ -1335,90 +1358,90 @@ static void vkBindShaderUbos(VkCommandBuffer cb, VkRlShaderSlot *sh)
 // GL texture unit's bound texture. The batch flush passes includeBinding0=false and pushes the
 // draw call's texture at binding 0 itself; the mesh path resolves binding 0 here too (so e.g. a
 // samplerCube at binding 0 gets the cubemap unit, not the diffuse map).
-static void vkBindShaderSamplers(VkCommandBuffer cb, VkRlShaderSlot *sh, bool includeBinding0)
+static void rlvk_bind_shader_samplers(VkCommandBuffer cb, rlvk_shader_slot_t *sh, bool includeBinding0)
 {
     if (!sh->usesUbo) return;
     for (int i = 0; i < sh->uniformCount; i++)
     {
         int b = sh->uniforms[i].samplerBinding;
-        if (b < 0 || b >= VKRL_MAX_TEXTURE_UNITS || (b == 0 && !includeBinding0)) continue;
+        if (b < 0 || b >= RLVK_MAX_TEXTURE_UNITS || (b == 0 && !includeBinding0)) continue;
         uint32_t tex = sh->bindingTexture[b];
         if (tex == 0)
         {
             int unit = sh->bindingUnit[b];
-            if (unit >= 0 && unit < VKRL_MAX_TEXTURE_UNITS) tex = VKRL.State.activeTextureSlots[unit];
-            if (tex == 0 && b == 0) tex = VKRL.State.currentTextureSlot;   // mesh diffuse fallback
+            if (unit >= 0 && unit < RLVK_MAX_TEXTURE_UNITS) tex = RLVK.State.activeTextureSlots[unit];
+            if (tex == 0 && b == 0) tex = RLVK.State.currentTextureSlot;   // mesh diffuse fallback
         }
-        if (tex == 0 || tex >= VKRL_MAX_TEXTURE_SLOTS || !VKRL.textureSlots[tex].view) tex = VKRL.defaultTextureSlot;
-        if (getenv("VKRL_DEBUG_SAMPLERS")) TRACELOG(RL_LOG_WARNING, "VKDBG sampler %s b=%d bindTex=%u unit=%d unitTex=%u -> %u",
+        if (tex == 0 || tex >= RLVK_MAX_TEXTURE_SLOTS || !RLVK.textureSlots[tex].view) tex = RLVK.defaultTextureSlot;
+        if (getenv("RLVK_DEBUG_SAMPLERS")) TRACELOG(RL_LOG_WARNING, "VKDBG sampler %s b=%d bindTex=%u unit=%d unitTex=%u -> %u",
             sh->uniforms[i].name, b, sh->bindingTexture[b], sh->bindingUnit[b],
-            (sh->bindingUnit[b] >= 0 && sh->bindingUnit[b] < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) ? VKRL.State.activeTextureSlots[sh->bindingUnit[b]] : 9999, tex);
-        vkPushTexture(cb, (uint32_t)b, tex);
+            (sh->bindingUnit[b] >= 0 && sh->bindingUnit[b] < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) ? RLVK.State.activeTextureSlots[sh->bindingUnit[b]] : 9999, tex);
+        rlvk_push_texture(cb, (uint32_t)b, tex);
     }
 }
 
 
-//==================================================================================
+//----------------------------------------------------------------------------------
 // Module Functions Definition - Matrix operations
-//==================================================================================
+//----------------------------------------------------------------------------------
 
 void rlMatrixMode(int mode)
 {
     switch (mode)
     {
-        case RL_PROJECTION: VKRL.State.currentMatrix = &VKRL.State.projection; break;
-        case RL_MODELVIEW:  VKRL.State.currentMatrix = &VKRL.State.modelview;  break;
+        case RL_PROJECTION: RLVK.State.currentMatrix = &RLVK.State.projection; break;
+        case RL_MODELVIEW:  RLVK.State.currentMatrix = &RLVK.State.modelview;  break;
         // RL_TEXTURE intentionally unimplemented under shader-object pipeline.
         default: break;
     }
-    VKRL.State.currentMatrixMode = mode;
+    RLVK.State.currentMatrixMode = mode;
 }
 
 void rlPushMatrix(void)
 {
-    if (VKRL.State.stackCounter >= RL_MAX_MATRIX_STACK_SIZE)
+    if (RLVK.State.stackCounter >= RL_MAX_MATRIX_STACK_SIZE)
     {
-        TRACELOG(RL_LOG_ERROR, "VKRL: Matrix stack overflow (RL_MAX_MATRIX_STACK_SIZE)");
+        TRACELOG(RL_LOG_ERROR, "RLVK: Matrix stack overflow (RL_MAX_MATRIX_STACK_SIZE)");
         return;
     }
 
     // Only the MODELVIEW stack redirects to the software 'transform' matrix; PROJECTION pushes
     // must keep operating on the projection matrix (so BeginMode3D's rlFrustum lands there).
-    if (VKRL.State.currentMatrixMode == RL_MODELVIEW)
+    if (RLVK.State.currentMatrixMode == RL_MODELVIEW)
     {
-        VKRL.State.transformRequired = true;
-        VKRL.State.currentMatrix = &VKRL.State.transform;
+        RLVK.State.transformRequired = true;
+        RLVK.State.currentMatrix = &RLVK.State.transform;
     }
 
-    VKRL.State.stack[VKRL.State.stackCounter] = *VKRL.State.currentMatrix;
-    VKRL.State.stackCounter++;
+    RLVK.State.stack[RLVK.State.stackCounter] = *RLVK.State.currentMatrix;
+    RLVK.State.stackCounter++;
 }
 
 void rlPopMatrix(void)
 {
-    if (VKRL.State.stackCounter > 0)
+    if (RLVK.State.stackCounter > 0)
     {
-        Matrix mat = VKRL.State.stack[VKRL.State.stackCounter - 1];
-        *VKRL.State.currentMatrix = mat;
-        VKRL.State.stackCounter--;
+        Matrix mat = RLVK.State.stack[RLVK.State.stackCounter - 1];
+        *RLVK.State.currentMatrix = mat;
+        RLVK.State.stackCounter--;
     }
 
-    if ((VKRL.State.stackCounter == 0) && (VKRL.State.currentMatrixMode == RL_MODELVIEW))
+    if ((RLVK.State.stackCounter == 0) && (RLVK.State.currentMatrixMode == RL_MODELVIEW))
     {
-        VKRL.State.currentMatrix = &VKRL.State.modelview;
-        VKRL.State.transformRequired = false;
+        RLVK.State.currentMatrix = &RLVK.State.modelview;
+        RLVK.State.transformRequired = false;
     }
 }
 
 void rlLoadIdentity(void)
 {
-    *VKRL.State.currentMatrix = matrixIdentity();
+    *RLVK.State.currentMatrix = rlvk_matrix_identity();
 }
 
 void rlTranslatef(float x, float y, float z)
 {
     Matrix t = { 1,0,0,x,  0,1,0,y,  0,0,1,z,  0,0,0,1 };
-    *VKRL.State.currentMatrix = matrixMultiply(t, *VKRL.State.currentMatrix);
+    *RLVK.State.currentMatrix = rlvk_matrix_multiply(t, *RLVK.State.currentMatrix);
 }
 
 void rlRotatef(float angleDeg, float x, float y, float z)
@@ -1434,13 +1457,13 @@ void rlRotatef(float angleDeg, float x, float y, float z)
         z*x*t - y*s,  z*y*t + x*s,  c + z*z*t,    0,
         0, 0, 0, 1
     };
-    *VKRL.State.currentMatrix = matrixMultiply(r, *VKRL.State.currentMatrix);
+    *RLVK.State.currentMatrix = rlvk_matrix_multiply(r, *RLVK.State.currentMatrix);
 }
 
 void rlScalef(float x, float y, float z)
 {
     Matrix s = { x,0,0,0,  0,y,0,0,  0,0,z,0,  0,0,0,1 };
-    *VKRL.State.currentMatrix = matrixMultiply(s, *VKRL.State.currentMatrix);
+    *RLVK.State.currentMatrix = rlvk_matrix_multiply(s, *RLVK.State.currentMatrix);
 }
 
 void rlMultMatrixf(const float *matf)
@@ -1451,7 +1474,7 @@ void rlMultMatrixf(const float *matf)
         matf[2], matf[6], matf[10], matf[14],
         matf[3], matf[7], matf[11], matf[15]
     };
-    *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
+    *RLVK.State.currentMatrix = rlvk_matrix_multiply(m, *RLVK.State.currentMatrix);
 }
 
 void rlFrustum(double left, double right, double bottom, double top, double znear, double zfar)
@@ -1463,7 +1486,7 @@ void rlFrustum(double left, double right, double bottom, double top, double znea
         0, 0, -(float)(zfar + znear)/fn, -(float)(2*zfar*znear)/fn,
         0, 0, -1, 0
     };
-    *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
+    *RLVK.State.currentMatrix = rlvk_matrix_multiply(m, *RLVK.State.currentMatrix);
 }
 
 void rlOrtho(double left, double right, double bottom, double top, double znear, double zfar)
@@ -1475,13 +1498,13 @@ void rlOrtho(double left, double right, double bottom, double top, double znear,
         0, 0, -2.0f/fn, -(float)(zfar + znear)/fn,
         0, 0, 0, 1
     };
-    *VKRL.State.currentMatrix = matrixMultiply(m, *VKRL.State.currentMatrix);
+    *RLVK.State.currentMatrix = rlvk_matrix_multiply(m, *RLVK.State.currentMatrix);
 }
 
 void rlViewport(int x, int y, int width, int height)
 {
-    VKRL.State.viewportX = x; VKRL.State.viewportY = y;
-    VKRL.State.viewportW = width; VKRL.State.viewportH = height;
+    RLVK.State.viewportX = x; RLVK.State.viewportY = y;
+    RLVK.State.viewportW = width; RLVK.State.viewportH = height;
     // vkCmdSetViewportWithCount happens at draw flush; Y is flipped via negative-height
     // viewport so GL-style up-Y conventions hold.
 }
@@ -1490,13 +1513,13 @@ void rlSetClipPlanes(double n, double f) { rlCullDistanceNear = n; rlCullDistanc
 double rlGetCullDistanceNear(void)        { return rlCullDistanceNear; }
 double rlGetCullDistanceFar(void)         { return rlCullDistanceFar; }
 
-//==================================================================================
+//----------------------------------------------------------------------------------
 // Module Functions Definition - Vertex level operations
-//==================================================================================
+//----------------------------------------------------------------------------------
 
 void rlBegin(int mode)
 {
-    rlRenderBatch *batch = VKRL.currentBatch;
+    rlRenderBatch *batch = RLVK.currentBatch;
     if (!batch) return;
     rlDrawCall *cur = &batch->draws[batch->drawCounter - 1];
 
@@ -1513,7 +1536,7 @@ void rlBegin(int mode)
 
             if (!rlCheckRenderBatchLimit(cur->vertexAlignment))
             {
-                VKRL.State.vertexCounter += cur->vertexAlignment;
+                RLVK.State.vertexCounter += cur->vertexAlignment;
                 batch->drawCounter++;
             }
         }
@@ -1521,101 +1544,101 @@ void rlBegin(int mode)
 
         cur = &batch->draws[batch->drawCounter - 1];
         cur->mode = mode;
-        cur->textureId = VKRL.State.currentTextureSlot;
-        VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot;
+        cur->textureId = RLVK.State.currentTextureSlot;
+        RLVK.State.currentTextureSlot = RLVK.defaultTextureSlot;
     }
 }
 
 void rlEnd(void)
 {
-    if (VKRL.currentBatch) VKRL.currentBatch->currentDepth += (1.0f/20000.0f);
+    if (RLVK.currentBatch) RLVK.currentBatch->currentDepth += (1.0f/20000.0f);
 }
 
 // Hot path: writes go directly into the persistently-mapped GPU buffer behind rlVertexBuffer.
-// The vertex shader will pull these via BDA pointers at draw time — no intermediate copy.
+// The vertex shader will pull these via BDA pointers at draw time - no intermediate copy.
 void rlVertex3f(float x, float y, float z)
 {
-    rlRenderBatch *batch = VKRL.currentBatch;
+    rlRenderBatch *batch = RLVK.currentBatch;
     if (!batch) return;
     rlVertexBuffer *vb = &batch->vertexBuffer[batch->currentBuffer];
     rlDrawCall *cur = &batch->draws[batch->drawCounter - 1];
 
     float tx = x, ty = y, tz = z;
-    if (VKRL.State.transformRequired)
+    if (RLVK.State.transformRequired)
     {
         // OPTIMIZATION TODO: lift to vertex shader once per-vertex draw-range index lands.
-        tx = VKRL.State.transform.m0*x + VKRL.State.transform.m4*y + VKRL.State.transform.m8 *z + VKRL.State.transform.m12;
-        ty = VKRL.State.transform.m1*x + VKRL.State.transform.m5*y + VKRL.State.transform.m9 *z + VKRL.State.transform.m13;
-        tz = VKRL.State.transform.m2*x + VKRL.State.transform.m6*y + VKRL.State.transform.m10*z + VKRL.State.transform.m14;
+        tx = RLVK.State.transform.m0*x + RLVK.State.transform.m4*y + RLVK.State.transform.m8 *z + RLVK.State.transform.m12;
+        ty = RLVK.State.transform.m1*x + RLVK.State.transform.m5*y + RLVK.State.transform.m9 *z + RLVK.State.transform.m13;
+        tz = RLVK.State.transform.m2*x + RLVK.State.transform.m6*y + RLVK.State.transform.m10*z + RLVK.State.transform.m14;
     }
 
-    if (VKRL.State.vertexCounter > (vb->elementCount*4 - 4))
+    if (RLVK.State.vertexCounter > (vb->elementCount*4 - 4))
     {
         if      (cur->mode == RL_LINES     && cur->vertexCount % 2 == 0) rlCheckRenderBatchLimit(2 + 1);
         else if (cur->mode == RL_TRIANGLES && cur->vertexCount % 3 == 0) rlCheckRenderBatchLimit(3 + 1);
         else if (cur->mode == RL_QUADS     && cur->vertexCount % 4 == 0) rlCheckRenderBatchLimit(4 + 1);
 
-        // The flush reset drawCounter/currentBuffer — refresh the cached pointers (rlgl re-reads
+        // The flush reset drawCounter/currentBuffer - refresh the cached pointers (rlgl re-reads
         // draws[drawCounter-1] on every access; a stale cur here incremented the DEAD draw entry,
         // leaving the live draw one vertex short and shearing every triangle after the flush)
         vb  = &batch->vertexBuffer[batch->currentBuffer];
         cur = &batch->draws[batch->drawCounter - 1];
     }
 
-    int i = VKRL.State.vertexCounter;
+    int i = RLVK.State.vertexCounter;
     vb->vertices [3*i + 0] = tx;
     vb->vertices [3*i + 1] = ty;
     vb->vertices [3*i + 2] = tz;
-    vb->texcoords[2*i + 0] = VKRL.State.texcoordx;
-    vb->texcoords[2*i + 1] = VKRL.State.texcoordy;
-    vb->normals  [3*i + 0] = VKRL.State.normalx;
-    vb->normals  [3*i + 1] = VKRL.State.normaly;
-    vb->normals  [3*i + 2] = VKRL.State.normalz;
-    vb->colors   [4*i + 0] = VKRL.State.colorr;
-    vb->colors   [4*i + 1] = VKRL.State.colorg;
-    vb->colors   [4*i + 2] = VKRL.State.colorb;
-    vb->colors   [4*i + 3] = VKRL.State.colora;
+    vb->texcoords[2*i + 0] = RLVK.State.texcoordx;
+    vb->texcoords[2*i + 1] = RLVK.State.texcoordy;
+    vb->normals  [3*i + 0] = RLVK.State.normalx;
+    vb->normals  [3*i + 1] = RLVK.State.normaly;
+    vb->normals  [3*i + 2] = RLVK.State.normalz;
+    vb->colors   [4*i + 0] = RLVK.State.colorr;
+    vb->colors   [4*i + 1] = RLVK.State.colorg;
+    vb->colors   [4*i + 2] = RLVK.State.colorb;
+    vb->colors   [4*i + 3] = RLVK.State.colora;
 
-    VKRL.State.vertexCounter++;
+    RLVK.State.vertexCounter++;
     cur->vertexCount++;
 }
 
-void rlVertex2f(float x, float y) { rlVertex3f(x, y, VKRL.currentBatch ? VKRL.currentBatch->currentDepth : 0.0f); }
-void rlVertex2i(int x, int y)     { rlVertex3f((float)x, (float)y, VKRL.currentBatch ? VKRL.currentBatch->currentDepth : 0.0f); }
+void rlVertex2f(float x, float y) { rlVertex3f(x, y, RLVK.currentBatch ? RLVK.currentBatch->currentDepth : 0.0f); }
+void rlVertex2i(int x, int y)     { rlVertex3f((float)x, (float)y, RLVK.currentBatch ? RLVK.currentBatch->currentDepth : 0.0f); }
 
-void rlTexCoord2f(float x, float y) { VKRL.State.texcoordx = x; VKRL.State.texcoordy = y; }
+void rlTexCoord2f(float x, float y) { RLVK.State.texcoordx = x; RLVK.State.texcoordy = y; }
 void rlNormal3f(float x, float y, float z)
 {
-    if (VKRL.State.transformRequired)
+    if (RLVK.State.transformRequired)
     {
-        VKRL.State.normalx = VKRL.State.transform.m0*x + VKRL.State.transform.m4*y + VKRL.State.transform.m8 *z;
-        VKRL.State.normaly = VKRL.State.transform.m1*x + VKRL.State.transform.m5*y + VKRL.State.transform.m9 *z;
-        VKRL.State.normalz = VKRL.State.transform.m2*x + VKRL.State.transform.m6*y + VKRL.State.transform.m10*z;
+        RLVK.State.normalx = RLVK.State.transform.m0*x + RLVK.State.transform.m4*y + RLVK.State.transform.m8 *z;
+        RLVK.State.normaly = RLVK.State.transform.m1*x + RLVK.State.transform.m5*y + RLVK.State.transform.m9 *z;
+        RLVK.State.normalz = RLVK.State.transform.m2*x + RLVK.State.transform.m6*y + RLVK.State.transform.m10*z;
     }
-    else { VKRL.State.normalx = x; VKRL.State.normaly = y; VKRL.State.normalz = z; }
+    else { RLVK.State.normalx = x; RLVK.State.normaly = y; RLVK.State.normalz = z; }
 }
 void rlColor4ub(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
-{ VKRL.State.colorr = r; VKRL.State.colorg = g; VKRL.State.colorb = b; VKRL.State.colora = a; }
+{ RLVK.State.colorr = r; RLVK.State.colorg = g; RLVK.State.colorb = b; RLVK.State.colora = a; }
 void rlColor3f(float x, float y, float z)            { rlColor4ub((unsigned char)(x*255), (unsigned char)(y*255), (unsigned char)(z*255), 255); }
 void rlColor4f(float r, float g, float b, float a)   { rlColor4ub((unsigned char)(r*255), (unsigned char)(g*255), (unsigned char)(b*255), (unsigned char)(a*255)); }
 
-//==================================================================================
-// Module Functions Definition - GL-style state setters
-//==================================================================================
+//----------------------------------------------------------------------------------
+// Module Functions Definition - OpenGL style functions
+//----------------------------------------------------------------------------------
 
 bool rlEnableVertexArray(unsigned int v)
 {
-    if (v == 0 || v >= VKRL_MAX_VAO_SLOTS || !VKRL.vertexArrays[v].inUse) return false;
-    VKRL.State.currentVAO = v;   // true => DrawMesh reuses the VAO's recorded attributes
+    if (v == 0 || v >= RLVK_MAX_VAO_SLOTS || !RLVK.vertexArrays[v].inUse) return false;
+    RLVK.State.currentVAO = v;   // true => DrawMesh reuses the VAO's recorded attributes
     return true;
 }
-void rlDisableVertexArray(void)                  { VKRL.State.currentVAO = 0; }
-void rlEnableVertexBuffer(unsigned int id)       { VKRL.State.currentVBO = id; }
+void rlDisableVertexArray(void)                  { RLVK.State.currentVAO = 0; }
+void rlEnableVertexBuffer(unsigned int id)       { RLVK.State.currentVBO = id; }
 void rlDisableVertexBuffer(void)                 {}
 void rlEnableVertexBufferElement(unsigned int id)
 {
-    if (VKRL.State.currentVAO && VKRL.State.currentVAO < VKRL_MAX_VAO_SLOTS && id < VKRL_MAX_BUFFER_SLOTS)
-        VKRL.vertexArrays[VKRL.State.currentVAO].indexSlot = id;
+    if (RLVK.State.currentVAO && RLVK.State.currentVAO < RLVK_MAX_VAO_SLOTS && id < RLVK_MAX_BUFFER_SLOTS)
+        RLVK.vertexArrays[RLVK.State.currentVAO].indexSlot = id;
 }
 void rlDisableVertexBufferElement(void)          {}
 void rlEnableVertexAttribute(unsigned int idx)   { (void)idx; }
@@ -1623,28 +1646,28 @@ void rlDisableVertexAttribute(unsigned int idx)  { (void)idx; }
 void rlEnableStatePointer(int t, void *b)        { (void)t; (void)b; }
 void rlDisableStatePointer(int t)                { (void)t; }
 
-void rlActiveTextureSlot(int slot)               { if (slot >= 0 && slot < VKRL_MAX_TEXTURE_UNITS) VKRL.State.activeTextureUnit = slot; }
+void rlActiveTextureSlot(int slot)               { if (slot >= 0 && slot < RLVK_MAX_TEXTURE_UNITS) RLVK.State.activeTextureUnit = slot; }
 
 // rlgl semantics: rlEnableTexture = glBindTexture on the ACTIVE UNIT only. It must NOT select
-// the batch draw's texture — only rlSetTexture does that (deferred example binds gbuffer maps
+// the batch draw's texture - only rlSetTexture does that (deferred example binds gbuffer maps
 // via units right before batching light spheres; aliasing unit 0 into the batch hijacked them).
 void rlEnableTexture(unsigned int id)
 {
-    uint32_t tex = (id == 0) ? VKRL.defaultTextureSlot : id;
-    VKRL.State.activeTextureSlots[VKRL.State.activeTextureUnit] = tex;
+    uint32_t tex = (id == 0) ? RLVK.defaultTextureSlot : id;
+    RLVK.State.activeTextureSlots[RLVK.State.activeTextureUnit] = tex;
 }
-void rlDisableTexture(void)                      { VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot; }
+void rlDisableTexture(void)                      { RLVK.State.currentTextureSlot = RLVK.defaultTextureSlot; }
 void rlEnableTextureCubemap(unsigned int id)
 {
-    uint32_t tex = (id == 0) ? VKRL.defaultTextureSlot : id;
-    VKRL.State.activeTextureSlots[VKRL.State.activeTextureUnit] = tex;
+    uint32_t tex = (id == 0) ? RLVK.defaultTextureSlot : id;
+    RLVK.State.activeTextureSlots[RLVK.State.activeTextureUnit] = tex;
 }
-void rlDisableTextureCubemap(void)               { VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot; }
+void rlDisableTextureCubemap(void)               { RLVK.State.currentTextureSlot = RLVK.defaultTextureSlot; }
 
 void rlTextureParameters(unsigned int id, int param, int value)
 {
-    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return;
-    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS) return;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[id];
     if (!t->image) return;
 
     switch (param)
@@ -1674,9 +1697,9 @@ void rlTextureParameters(unsigned int id, int param, int value)
     // Recreate the sampler; it is pushed fresh each draw (push descriptors), so nothing else to
     // update. If frames may be in flight referencing the old sampler, drain the GPU first
     // (texture params virtually always change at load time, so this is cheap in practice).
-    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
-    if (t->sampler) vkDestroySampler(VKRL.device, t->sampler, VK_ALLOC);
-    VK_CHECK(vkCreateSampler(VKRL.device,
+    if (RLVK.frameActive || RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    if (t->sampler) vkDestroySampler(RLVK.device, t->sampler, RLVK_ALLOC);
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter    = t->magFilter,
@@ -1686,41 +1709,41 @@ void rlTextureParameters(unsigned int id, int param, int value)
             .addressModeV = t->wrapT,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
             .maxLod       = (t->mipCount > 1) ? (float)t->mipCount : 1.0f,
-        }, VK_ALLOC, &t->sampler));
+        }, RLVK_ALLOC, &t->sampler));
 }
 void rlCubemapParameters(unsigned int id, int param, int value) { rlTextureParameters(id, param, value); }
 
-// rlgl semantics: rlEnableShader is glUseProgram — it selects the target for rlSetUniform* and
+// rlgl semantics: rlEnableShader is glUseProgram - it selects the target for rlSetUniform* and
 // the shader mesh/quad draws use. The BATCH's shader (rlgl State.currentShaderId) changes only
 // through rlSetShader; a stray SetShaderValue before drawing must NOT hijack the batch.
 void rlEnableShader(unsigned int id)
 {
-    VKRL.State.activeShaderSlot = (id == 0 || id >= VKRL_MAX_SHADER_SLOTS) ? VKRL.defaultShaderSlot : id;
+    RLVK.State.activeShaderSlot = (id == 0 || id >= RLVK_MAX_SHADER_SLOTS) ? RLVK.defaultShaderSlot : id;
 }
-void rlDisableShader(void) { VKRL.State.activeShaderSlot = VKRL.defaultShaderSlot; }
+void rlDisableShader(void) { RLVK.State.activeShaderSlot = RLVK.defaultShaderSlot; }
 
 // Switch the dynamic-rendering scope to a user framebuffer (render texture). The pending batch
 // was already flushed by raylib's BeginTextureMode/EndTextureMode before this is called.
 void rlEnableFramebuffer(unsigned int id)
 {
-    VKRL.State.currentFramebufferSlot = id;
-    if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
-    if (VKRL.scope.fbSlot == id && VKRL.frameActive) return;   // this framebuffer's scope is already open
+    RLVK.State.currentFramebufferSlot = id;
+    if (!isGpuReady || id == 0 || id >= RLVK_MAX_FRAMEBUFFER_SLOTS) return;
+    if (RLVK.scope.fbSlot == id && RLVK.frameActive) return;   // this framebuffer's scope is already open
 
-    vkBeginFrame();                     // ensure a frame is active (opens the swapchain scope)
-    if (!VKRL.frameActive) return;
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
-    VkRlFramebufferSlot *f = &VKRL.fbSlots[id];
+    rlvk_begin_frame();                     // ensure a frame is active (opens the swapchain scope)
+    if (!RLVK.frameActive) return;
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
+    rlvk_framebuffer_slot_t *f = &RLVK.fbSlots[id];
     uint32_t colorCount = 0;
-    VkRlTextureSlot *colors[8] = { 0 };
+    rlvk_texture_slot_t *colors[8] = { 0 };
     for (uint32_t c = 0; c < f->colorCount && c < 8; c++)
     {
-        VkRlTextureSlot *t = &VKRL.textureSlots[f->colorTextures[c]];
+        rlvk_texture_slot_t *t = &RLVK.textureSlots[f->colorTextures[c]];
         if (t->image) colors[colorCount++] = t;
     }
-    VkRlTextureSlot *color = colorCount ? colors[0] : NULL;
-    VkRlTextureSlot *fbDepth = f->hasDepth ? &VKRL.textureSlots[f->depthTexture] : NULL;
+    rlvk_texture_slot_t *color = colorCount ? colors[0] : NULL;
+    rlvk_texture_slot_t *fbDepth = f->hasDepth ? &RLVK.textureSlots[f->depthTexture] : NULL;
     if (!color && !(fbDepth && fbDepth->image)) return;   // nothing attached yet
 
     vk.CmdEndRendering(cb);
@@ -1746,7 +1769,7 @@ void rlEnableFramebuffer(unsigned int id)
         colors[c]->currentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
 
-    VkRlTextureSlot *depth = fbDepth;
+    rlvk_texture_slot_t *depth = fbDepth;
     if (depth && depth->image && depth->currentLayout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)
     {
         // The depth texture may have been SAMPLED since the last bind (depth shaders)
@@ -1799,31 +1822,31 @@ void rlEnableFramebuffer(unsigned int id)
             .clearValue  = { .depthStencil = { 1.0f, 0 } },
         } : NULL,
     });
-    VKRL.scope.fbSlot = id;
-    VKRL.scope.width  = (uint32_t)fbW;
-    VKRL.scope.height = (uint32_t)fbH;
-    VKRL.scope.colorCount = colorCount;
-    for (uint32_t c = 0; c < colorCount; c++) VKRL.scope.colorFormats[c] = colors[c]->format;
-    VKRL.scope.samples = 1;      // GL: MSAA applies to the default framebuffer only, not FBOs
-    VKRL.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
+    RLVK.scope.fbSlot = id;
+    RLVK.scope.width  = (uint32_t)fbW;
+    RLVK.scope.height = (uint32_t)fbH;
+    RLVK.scope.colorCount = colorCount;
+    for (uint32_t c = 0; c < colorCount; c++) RLVK.scope.colorFormats[c] = colors[c]->format;
+    RLVK.scope.samples = 1;      // GL: MSAA applies to the default framebuffer only, not FBOs
+    RLVK.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
 }
 
 // Back to the swapchain scope; the render texture becomes sampleable again
 void rlDisableFramebuffer(void)
 {
-    uint32_t id = VKRL.scope.fbSlot;   // the scope actually open (bookkeeping may be stale)
-    VKRL.State.currentFramebufferSlot = 0;
-    if (!isGpuReady || id == 0 || id >= VKRL_MAX_FRAMEBUFFER_SLOTS || !VKRL.frameActive) return;
+    uint32_t id = RLVK.scope.fbSlot;   // the scope actually open (bookkeeping may be stale)
+    RLVK.State.currentFramebufferSlot = 0;
+    if (!isGpuReady || id == 0 || id >= RLVK_MAX_FRAMEBUFFER_SLOTS || !RLVK.frameActive) return;
 
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
-    VkRlFramebufferSlot *f = &VKRL.fbSlots[id];
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
+    rlvk_framebuffer_slot_t *f = &RLVK.fbSlots[id];
 
     vk.CmdEndRendering(cb);
 
     for (uint32_t c = 0; c < f->colorCount && c < 8; c++)
     {
-        VkRlTextureSlot *color = &VKRL.textureSlots[f->colorTextures[c]];
+        rlvk_texture_slot_t *color = &RLVK.textureSlots[f->colorTextures[c]];
         if (!color->image || color->currentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) continue;
         vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
             VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -1846,7 +1869,7 @@ void rlDisableFramebuffer(void)
     // The depth texture becomes sampleable too (depth-render / shadowmap shaders)
     if (f->hasDepth)
     {
-        VkRlTextureSlot *depth = &VKRL.textureSlots[f->depthTexture];
+        rlvk_texture_slot_t *depth = &RLVK.textureSlots[f->depthTexture];
         if (depth->image)
         {
             vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -1869,55 +1892,53 @@ void rlDisableFramebuffer(void)
     }
 
     // Resume the swapchain scope, preserving its content
-    uint32_t imageIndex = VKRL.currentImageIndex;
     vk.CmdBeginRendering(cb, &(VkRenderingInfo){
         VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
         .layerCount           = 1,
         .colorAttachmentCount = 1,
         .pColorAttachments    = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView          = (VKRL.msaaSamples > 1) ? VKRL.msaaView[fi] : VKRL.interView[fi],
+            .imageView          = (RLVK.msaaSamples > 1) ? RLVK.msaaView[fi] : RLVK.interView[fi],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         },
         .pDepthAttachment     = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = VKRL.depthView[fi],
+            .imageView   = RLVK.depthView[fi],
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
         },
     });
-    VKRL.scope.fbSlot = 0;
-    VKRL.scope.width  = VKRL.swapchainExtent.width;
-    VKRL.scope.height = VKRL.swapchainExtent.height;
-    VKRL.scope.colorCount = 1;
-    VKRL.scope.colorFormats[0] = VKRL.swapchainFormat;
-    VKRL.scope.samples = (uint32_t)VKRL.msaaSamples;
-    VKRL.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
-    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (unsigned long long)VKRL.frameCounter, VKRL.currentImageIndex);
+    RLVK.scope.fbSlot = 0;
+    RLVK.scope.width  = RLVK.swapchainExtent.width;
+    RLVK.scope.height = RLVK.swapchainExtent.height;
+    RLVK.scope.colorCount = 1;
+    RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
+    RLVK.scope.samples = (uint32_t)RLVK.msaaSamples;
+    RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
+    if (getenv("RLVK_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (unsigned long long)RLVK.frameCounter, RLVK.currentImageIndex);
 }
-unsigned int rlGetActiveFramebuffer(void)        { return VKRL.State.currentFramebufferSlot; }
+unsigned int rlGetActiveFramebuffer(void)        { return RLVK.State.currentFramebufferSlot; }
 void rlActiveDrawBuffers(int count)              { (void)count; }
 // Depth-only blit (GL_DEPTH_BUFFER_BIT) from the READ framebuffer's depth texture into the
-// current scope's depth target — deferred rendering copies gbuffer depth to the backbuffer so
+// current scope's depth target - deferred rendering copies gbuffer depth to the backbuffer so
 // forward geometry depth-tests against it. Color blits unimplemented (nothing exercises them).
 void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh, int mask)
 {
     (void)sx; (void)sy; (void)dx; (void)dy;
     if (!(mask & 0x00000100)) return;                     // GL_DEPTH_BUFFER_BIT only
-    if (!VKRL.frameActive || VKRL.blitReadFb == 0 || VKRL.blitReadFb >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
-    VkRlFramebufferSlot *src = &VKRL.fbSlots[VKRL.blitReadFb];
+    if (!RLVK.frameActive || RLVK.blitReadFb == 0 || RLVK.blitReadFb >= RLVK_MAX_FRAMEBUFFER_SLOTS) return;
+    rlvk_framebuffer_slot_t *src = &RLVK.fbSlots[RLVK.blitReadFb];
     if (!src->hasDepth) return;
-    VkRlTextureSlot *srcDepth = &VKRL.textureSlots[src->depthTexture];
+    rlvk_texture_slot_t *srcDepth = &RLVK.textureSlots[src->depthTexture];
     if (!srcDepth->image) return;
-    if (VKRL.scope.fbSlot != 0) return;                   // only swapchain destination exercised
+    if (RLVK.scope.fbSlot != 0) return;                   // only swapchain destination exercised
 
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
-    uint32_t imageIndex = VKRL.currentImageIndex;
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
 
     vk.CmdEndRendering(cb);
 
@@ -1943,7 +1964,7 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
                 .dstAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                 .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                .image            = VKRL.depthImage[fi],
+                .image            = RLVK.depthImage[fi],
                 .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
             },
         },
@@ -1952,7 +1973,7 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
     // Straight copy: FBO depth AND the frame depth are both GL-oriented (bottom-up) now that
     // the swapchain scope renders unmirrored, exactly like GL's FBO->backbuffer depth blit.
     vk.CmdBlitImage(cb, srcDepth->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VKRL.depthImage[fi], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+        RLVK.depthImage[fi], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
         &(VkImageBlit){
             .srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
             .srcOffsets     = { { 0, 0, 0 }, { sw, sh, 1 } },
@@ -1981,7 +2002,7 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
                 .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                .image            = VKRL.depthImage[fi],
+                .image            = RLVK.depthImage[fi],
                 .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
             },
         },
@@ -1991,93 +2012,93 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
     // Resume the swapchain scope preserving content (color LOAD + depth LOAD)
     vk.CmdBeginRendering(cb, &(VkRenderingInfo){
         VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
         .layerCount           = 1,
         .colorAttachmentCount = 1,
         .pColorAttachments    = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView          = (VKRL.msaaSamples > 1) ? VKRL.msaaView[fi] : VKRL.interView[fi],
+            .imageView          = (RLVK.msaaSamples > 1) ? RLVK.msaaView[fi] : RLVK.interView[fi],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         },
         .pDepthAttachment     = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = VKRL.depthView[fi],
+            .imageView   = RLVK.depthView[fi],
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
         },
     });
-    VKRL.blitReadFb = 0;
+    RLVK.blitReadFb = 0;
 }
 void rlBindFramebuffer(unsigned int target, unsigned int fb)
 {
-    if (target == RL_READ_FRAMEBUFFER) VKRL.blitReadFb = fb;      // source for rlBlitFramebuffer
+    if (target == RL_READ_FRAMEBUFFER) RLVK.blitReadFb = fb;      // source for rlBlitFramebuffer
     else if (fb == 0) rlDisableFramebuffer();
     else rlEnableFramebuffer(fb);
 }
 
-void rlEnableColorBlend(void)         { VKRL.State.colorBlendEnabled = true; }
-void rlDisableColorBlend(void)        { VKRL.State.colorBlendEnabled = false; }
-void rlEnableDepthTest(void)          { VKRL.State.depthTest = true; }
-void rlDisableDepthTest(void)         { VKRL.State.depthTest = false; }
-void rlEnableDepthMask(void)          { VKRL.State.depthWrite = true; }
-void rlDisableDepthMask(void)         { VKRL.State.depthWrite = false; }
-void rlEnableBackfaceCulling(void)    { VKRL.State.cullEnabled = true; }
-void rlDisableBackfaceCulling(void)   { VKRL.State.cullEnabled = false; }
-void rlColorMask(bool r, bool g, bool b, bool a) { VKRL.State.colorMask[0]=r; VKRL.State.colorMask[1]=g; VKRL.State.colorMask[2]=b; VKRL.State.colorMask[3]=a; }
-void rlSetCullFace(int mode)          { VKRL.State.cullMode = mode; }
-void rlEnableScissorTest(void)        { VKRL.State.scissorEnabled = true; }
-void rlDisableScissorTest(void)       { VKRL.State.scissorEnabled = false; }
-void rlScissor(int x, int y, int w, int h) { VKRL.State.scissorX=x; VKRL.State.scissorY=y; VKRL.State.scissorW=w; VKRL.State.scissorH=h; }
-void rlEnablePointMode(void)          { VKRL.State.pointMode = true; }
-void rlDisablePointMode(void)         { VKRL.State.pointMode = false; }
-void rlSetPointSize(float s)          { VKRL.State.pointSize = s; }
-float rlGetPointSize(void)            { return VKRL.State.pointSize; }
-void rlEnableWireMode(void)           { VKRL.State.wireMode = true; }
-void rlDisableWireMode(void)          { VKRL.State.wireMode = false; }
-void rlSetLineWidth(float w)          { VKRL.State.lineWidth = w; }
-float rlGetLineWidth(void)            { return VKRL.State.lineWidth; }
-void rlEnableSmoothLines(void)        { VKRL.State.smoothLines = true; }
-void rlDisableSmoothLines(void)       { VKRL.State.smoothLines = false; }
-void rlEnableStereoRender(void)       { VKRL.State.stereoRender = true; }
-void rlDisableStereoRender(void)      { VKRL.State.stereoRender = false; }
-bool rlIsStereoRenderEnabled(void)    { return VKRL.State.stereoRender; }
+void rlEnableColorBlend(void)         { RLVK.State.colorBlendEnabled = true; }
+void rlDisableColorBlend(void)        { RLVK.State.colorBlendEnabled = false; }
+void rlEnableDepthTest(void)          { RLVK.State.depthTest = true; }
+void rlDisableDepthTest(void)         { RLVK.State.depthTest = false; }
+void rlEnableDepthMask(void)          { RLVK.State.depthWrite = true; }
+void rlDisableDepthMask(void)         { RLVK.State.depthWrite = false; }
+void rlEnableBackfaceCulling(void)    { RLVK.State.cullEnabled = true; }
+void rlDisableBackfaceCulling(void)   { RLVK.State.cullEnabled = false; }
+void rlColorMask(bool r, bool g, bool b, bool a) { RLVK.State.colorMask[0]=r; RLVK.State.colorMask[1]=g; RLVK.State.colorMask[2]=b; RLVK.State.colorMask[3]=a; }
+void rlSetCullFace(int mode)          { RLVK.State.cullMode = mode; }
+void rlEnableScissorTest(void)        { RLVK.State.scissorEnabled = true; }
+void rlDisableScissorTest(void)       { RLVK.State.scissorEnabled = false; }
+void rlScissor(int x, int y, int w, int h) { RLVK.State.scissorX=x; RLVK.State.scissorY=y; RLVK.State.scissorW=w; RLVK.State.scissorH=h; }
+void rlEnablePointMode(void)          { RLVK.State.pointMode = true; }
+void rlDisablePointMode(void)         { RLVK.State.pointMode = false; }
+void rlSetPointSize(float s)          { RLVK.State.pointSize = s; }
+float rlGetPointSize(void)            { return RLVK.State.pointSize; }
+void rlEnableWireMode(void)           { RLVK.State.wireMode = true; }
+void rlDisableWireMode(void)          { RLVK.State.wireMode = false; }
+void rlSetLineWidth(float w)          { RLVK.State.lineWidth = w; }
+float rlGetLineWidth(void)            { return RLVK.State.lineWidth; }
+void rlEnableSmoothLines(void)        { RLVK.State.smoothLines = true; }
+void rlDisableSmoothLines(void)       { RLVK.State.smoothLines = false; }
+void rlEnableStereoRender(void)       { RLVK.State.stereoRender = true; }
+void rlDisableStereoRender(void)      { RLVK.State.stereoRender = false; }
+bool rlIsStereoRenderEnabled(void)    { return RLVK.State.stereoRender; }
 
 void rlClearColor(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
-{ VKRL.State.clearR=r; VKRL.State.clearG=g; VKRL.State.clearB=b; VKRL.State.clearA=a; }
+{ RLVK.State.clearR=r; RLVK.State.clearG=g; RLVK.State.clearB=b; RLVK.State.clearA=a; }
 
 void rlClearScreenBuffers(void)
 {
     // Frame not open yet: the scope's loadOp CLEAR (with State.clear*) handles it lazily.
     // Inside an active scope (e.g. ClearBackground inside BeginTextureMode): clear explicitly.
-    if (!VKRL.frameActive) return;
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    if (!RLVK.frameActive) return;
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
     // Build the clear list from what the current scope actually has attached: the swapchain
     // scope always has color+depth; an FBO may lack either (depth-only shadowmaps have no color)
     bool hasColor = true, hasDepth = true;
-    if (VKRL.scope.fbSlot != 0)
+    if (RLVK.scope.fbSlot != 0)
     {
-        VkRlFramebufferSlot *f = &VKRL.fbSlots[VKRL.scope.fbSlot];
-        hasColor = (f->colorCount > 0) && VKRL.textureSlots[f->colorTextures[0]].image;
-        hasDepth = f->hasDepth && VKRL.textureSlots[f->depthTexture].image;
+        rlvk_framebuffer_slot_t *f = &RLVK.fbSlots[RLVK.scope.fbSlot];
+        hasColor = (f->colorCount > 0) && RLVK.textureSlots[f->colorTextures[0]].image;
+        hasDepth = f->hasDepth && RLVK.textureSlots[f->depthTexture].image;
     }
     VkClearAttachment clears[9];
     uint32_t clearCount = 0;
-    if (hasColor) for (uint32_t c = 0; c < VKRL.scope.colorCount && c < 8; c++)
+    if (hasColor) for (uint32_t c = 0; c < RLVK.scope.colorCount && c < 8; c++)
         clears[clearCount++] = (VkClearAttachment){
             .aspectMask      = VK_IMAGE_ASPECT_COLOR_BIT,
             .colorAttachment = c,
             .clearValue      = { .color = { .float32 = {
-                VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
-                VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } } };
+                RLVK.State.clearR/255.0f, RLVK.State.clearG/255.0f,
+                RLVK.State.clearB/255.0f, RLVK.State.clearA/255.0f } } } };
     if (hasDepth) clears[clearCount++] = (VkClearAttachment){
         .aspectMask      = VK_IMAGE_ASPECT_DEPTH_BIT,
         .clearValue      = { .depthStencil = { 1.0f, 0 } } };
     if (clearCount) vkCmdClearAttachments(cb, clearCount, clears,
-        1, &(VkClearRect){ { { 0, 0 }, { VKRL.scope.width, VKRL.scope.height } }, 0, 1 });
+        1, &(VkClearRect){ { { 0, 0 }, { RLVK.scope.width, RLVK.scope.height } }, 0, 1 });
 }
 
 void rlCheckErrors(void)
@@ -2087,100 +2108,107 @@ void rlCheckErrors(void)
 
 void rlSetBlendMode(int mode)
 {
-    if ((VKRL.State.blendMode != mode) || ((mode == RL_BLEND_CUSTOM || mode == RL_BLEND_CUSTOM_SEPARATE) && VKRL.State.customBlendModified))
+    if ((RLVK.State.blendMode != mode) || ((mode == RL_BLEND_CUSTOM || mode == RL_BLEND_CUSTOM_SEPARATE) && RLVK.State.customBlendModified))
     {
-        rlDrawRenderBatch(VKRL.currentBatch);   // flush geometry drawn with the previous mode
-        VKRL.State.blendMode = mode;
-        VKRL.State.customBlendModified = false;
+        rlDrawRenderBatch(RLVK.currentBatch);   // flush geometry drawn with the previous mode
+        RLVK.State.blendMode = mode;
+        RLVK.State.customBlendModified = false;
     }
 }
 void rlSetBlendFactors(int srcF, int dstF, int eq)
 {
-    VKRL.State.blendSrc = srcF; VKRL.State.blendDst = dstF; VKRL.State.blendEq = eq;
-    VKRL.State.customBlendModified = true;
+    RLVK.State.blendSrc = srcF; RLVK.State.blendDst = dstF; RLVK.State.blendEq = eq;
+    RLVK.State.customBlendModified = true;
 }
 void rlSetBlendFactorsSeparate(int srcRGB, int dstRGB, int srcA, int dstA, int eqRGB, int eqA)
 {
-    VKRL.State.blendSrcRGB = srcRGB; VKRL.State.blendDstRGB = dstRGB;
-    VKRL.State.blendSrcA   = srcA;   VKRL.State.blendDstA   = dstA;
-    VKRL.State.blendEqRGB  = eqRGB;  VKRL.State.blendEqA    = eqA;
-    VKRL.State.customBlendModified = true;
+    RLVK.State.blendSrcRGB = srcRGB; RLVK.State.blendDstRGB = dstRGB;
+    RLVK.State.blendSrcA   = srcA;   RLVK.State.blendDstA   = dstA;
+    RLVK.State.blendEqRGB  = eqRGB;  RLVK.State.blendEqA    = eqA;
+    RLVK.State.customBlendModified = true;
 }
 
-//==================================================================================
-// Module Functions Definition - Init / version
-//==================================================================================
+//----------------------------------------------------------------------------------
+// Module Functions Definition - rlgl functionality
+//----------------------------------------------------------------------------------
 
 void rlglInit(int width, int height)
 {
-    VKRL.State.framebufferWidth  = width;
-    VKRL.State.framebufferHeight = height;
-    VKRL.State.viewportW = width;
-    VKRL.State.viewportH = height;
+    RLVK.State.framebufferWidth  = width;
+    RLVK.State.framebufferHeight = height;
+    RLVK.State.viewportW = width;
+    RLVK.State.viewportH = height;
 
     // Defaults match GL backend
-    VKRL.State.depthTest         = false;
-    VKRL.State.depthWrite        = true;
-    VKRL.State.cullEnabled       = true;                // rlgl does glEnable(GL_CULL_FACE) at init
-    VKRL.State.cullMode          = RL_CULL_FACE_BACK;
-    VKRL.State.cullMode          = RL_CULL_FACE_BACK;
-    VKRL.State.colorBlendEnabled = true;
-    VKRL.State.colorMask[0] = VKRL.State.colorMask[1] = VKRL.State.colorMask[2] = VKRL.State.colorMask[3] = true;
-    VKRL.State.blendMode         = RL_BLEND_ALPHA;
-    VKRL.State.pointSize         = 1.0f;
-    VKRL.State.lineWidth         = 1.0f;
-    VKRL.State.modelview         = matrixIdentity();
-    VKRL.State.projection        = matrixIdentity();
-    VKRL.State.transform         = matrixIdentity();
-    VKRL.State.meshMVP           = matrixIdentity();
-    VKRL.State.meshColDiffuse[0] = VKRL.State.meshColDiffuse[1] = VKRL.State.meshColDiffuse[2] = VKRL.State.meshColDiffuse[3] = 1.0f;
-    VKRL.State.currentMatrix     = &VKRL.State.modelview;
+    RLVK.State.depthTest         = false;
+    RLVK.State.depthWrite        = true;
+    RLVK.State.cullEnabled       = true;                // rlgl does glEnable(GL_CULL_FACE) at init
+    RLVK.State.cullMode          = RL_CULL_FACE_BACK;
+    RLVK.State.cullMode          = RL_CULL_FACE_BACK;
+    RLVK.State.colorBlendEnabled = true;
+    RLVK.State.colorMask[0] = RLVK.State.colorMask[1] = RLVK.State.colorMask[2] = RLVK.State.colorMask[3] = true;
+    RLVK.State.blendMode         = RL_BLEND_ALPHA;
+    RLVK.State.pointSize         = 1.0f;
+    RLVK.State.lineWidth         = 1.0f;
+    RLVK.State.modelview         = rlvk_matrix_identity();
+    RLVK.State.projection        = rlvk_matrix_identity();
+    RLVK.State.transform         = rlvk_matrix_identity();
+    RLVK.State.meshMVP           = rlvk_matrix_identity();
+    RLVK.State.meshColDiffuse[0] = RLVK.State.meshColDiffuse[1] = RLVK.State.meshColDiffuse[2] = RLVK.State.meshColDiffuse[3] = 1.0f;
+    RLVK.State.currentMatrix     = &RLVK.State.modelview;
 
-    if (!vkInitInstance())       { TRACELOG(RL_LOG_FATAL, "VKRL: instance creation failed");        return; }
-    if (!vkPickPhysicalDevice()) { TRACELOG(RL_LOG_FATAL, "VKRL: no suitable physical device");     return; }
-    if (!vkInitLogicalDevice())  { TRACELOG(RL_LOG_FATAL, "VKRL: logical device creation failed");  return; }
-    vkLoadEntrypoints();
-    if (!vkInitBindless())       { TRACELOG(RL_LOG_FATAL, "VKRL: bindless set creation failed");    return; }
-    if (!vkInitFrameRing())      { TRACELOG(RL_LOG_FATAL, "VKRL: frame ring creation failed");      return; }
+    if (!rlvk_init_instance())       { TRACELOG(RL_LOG_FATAL, "RLVK: instance creation failed");        return; }
+    if (!rlvk_pick_physical_device()) { TRACELOG(RL_LOG_FATAL, "RLVK: no suitable physical device");     return; }
+    if (!rlvk_init_logical_device())  { TRACELOG(RL_LOG_FATAL, "RLVK: logical device creation failed");  return; }
+    rlvk_load_entrypoints();
+    if (!rlvk_init_bindless())       { TRACELOG(RL_LOG_FATAL, "RLVK: bindless set creation failed");    return; }
+    if (!rlvk_init_frame_ring())      { TRACELOG(RL_LOG_FATAL, "RLVK: frame ring creation failed");      return; }
 
     isGpuReady = true;
 
     // Default shader (linked VkShaderEXT VS+FS) + pipeline layout for push constants / descriptors
-    if (!vkInitDefaultShader()) { TRACELOG(RL_LOG_FATAL, "VKRL: default shader creation failed"); isGpuReady = false; return; }
+    if (!rlvk_init_default_shader()) { TRACELOG(RL_LOG_FATAL, "RLVK: default shader creation failed"); isGpuReady = false; return; }
 
     // Default 1x1 white texture: untextured draws (shapes) sample it, so white*vertexColor = vertexColor
     unsigned char whitePixel[4] = { 255, 255, 255, 255 };
-    VKRL.defaultTextureSlot = rlLoadTexture(whitePixel, 1, 1, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    RLVK.defaultTextureSlot = rlLoadTexture(whitePixel, 1, 1, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
 
     // Dummy attribute buffer for the divisor-0 broadcast trick: missing attributes read these
-    // constants — uv vec2(0,0) @0, opaque white @8, +Z normal @12, bone ids/weights @24/@28 both
+    // constants - uv vec2(0,0) @0, opaque white @8, +Z normal @12, bone ids/weights @24/@28 both
     // set to GL's generic vertex attribute DEFAULT (0,0,0,1): with SUPPORT_GPU_SKINNING=0 raylib
     // never uploads bone buffers, and GL shaders read that default for the unbound attributes
     struct { float uv[2]; unsigned int white; float normal[3]; unsigned char boneIds[4]; float boneW[4]; } dummyData =
         { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 }, { 0.0f, 0.0f, 0.0f, 1.0f } };
-    VKRL.dummyAttribSlot = vkCreateVBO(&dummyData, sizeof(dummyData), false);
+    RLVK.dummyAttribSlot = rlvk_create_vbo(&dummyData, sizeof(dummyData), false);
 
     // Runtime GLSL: when shaderc is available, replace the embedded default shader with the stock
     // raylib GLSL 330 default compiled at runtime (uniform reflection => custom-shader support)
-    vkInitRuntimeDefaultShader();
+    rlvk_init_runtime_default_shader();
 
-    VKRL.defaultShaderLocs       = VKRL.shaderSlots[VKRL.defaultShaderSlot].locs;
-    VKRL.State.currentShaderSlot = VKRL.defaultShaderSlot;
-    VKRL.State.activeShaderSlot  = VKRL.defaultShaderSlot;
-    VKRL.State.currentShaderLocs = VKRL.defaultShaderLocs;
-    VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot;
+    RLVK.defaultShaderLocs       = RLVK.shaderSlots[RLVK.defaultShaderSlot].locs;
+    RLVK.State.currentShaderSlot = RLVK.defaultShaderSlot;
+    RLVK.State.activeShaderSlot  = RLVK.defaultShaderSlot;
+    RLVK.State.currentShaderLocs = RLVK.defaultShaderLocs;
+    RLVK.State.currentTextureSlot = RLVK.defaultTextureSlot;
 
     // Default render batch (one backing buffer per frame-in-flight)
-    VKRL.defaultBatch = rlLoadRenderBatch(VKRL_FRAME_INDEX_COUNT, RL_DEFAULT_BATCH_BUFFER_ELEMENTS);
-    VKRL.currentBatch = &VKRL.defaultBatch;
+    RLVK.defaultBatch = rlLoadRenderBatch(RLVK_FRAME_INDEX_COUNT, RL_DEFAULT_BATCH_BUFFER_ELEMENTS);
+    RLVK.currentBatch = &RLVK.defaultBatch;
 
-    TRACELOG(RL_LOG_INFO, "VKRL: Vulkan 1.4 backend initialized (%dx%d)", width, height);
+    TRACELOG(RL_LOG_INFO, "RLVK: Vulkan 1.4 backend initialized (%dx%d)", width, height);
 }
 
 void rlglClose(void)
 {
     if (!isGpuReady) return;
-    if (VKRL.device) vkDeviceWaitIdle(VKRL.device);
+    if (RLVK.device) vkDeviceWaitIdle(RLVK.device);
+
+    // Release the persistent-mapped batch backing buffers and the per-frame bump arenas
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
+    {
+        rlvk_destroy_batch_backing(&RLVK.batchBacking[i]);
+        rlvk_destroy_batch_backing(&RLVK.arena[i]);
+    }
 
     // TODO(vk): release slot tables, frame ring, bindless set, surface, device, instance.
     isGpuReady = false;
@@ -2191,35 +2219,34 @@ void *rlGetProcAddress(const char *name) { (void)name; return NULL; }
 
 int rlGetVersion(void) { return RL_OPENGL_43; }
 
-void rlSetFramebufferWidth (int w) { VKRL.State.framebufferWidth  = w; }
-int  rlGetFramebufferWidth (void)  { return VKRL.State.framebufferWidth; }
-void rlSetFramebufferHeight(int h) { VKRL.State.framebufferHeight = h; }
-int  rlGetFramebufferHeight(void)  { return VKRL.State.framebufferHeight; }
+void rlSetFramebufferWidth (int w) { RLVK.State.framebufferWidth  = w; }
+int  rlGetFramebufferWidth (void)  { return RLVK.State.framebufferWidth; }
+void rlSetFramebufferHeight(int h) { RLVK.State.framebufferHeight = h; }
+int  rlGetFramebufferHeight(void)  { return RLVK.State.framebufferHeight; }
 
-unsigned int rlGetTextureIdDefault(void) { return VKRL.defaultTextureSlot; }
-unsigned int rlGetShaderIdDefault (void) { return VKRL.defaultShaderSlot; }
-int *rlGetShaderLocsDefault       (void) { return VKRL.defaultShaderLocs; }
+unsigned int rlGetTextureIdDefault(void) { return RLVK.defaultTextureSlot; }
+unsigned int rlGetShaderIdDefault (void) { return RLVK.defaultShaderSlot; }
+int *rlGetShaderLocsDefault       (void) { return RLVK.defaultShaderLocs; }
 
-//==================================================================================
-// Module Functions Definition - Render batch
-//==================================================================================
+// Render batch management
+//-----------------------------------------------------------------------------------------
 
 rlRenderBatch rlLoadRenderBatch(int numBuffers, int bufferElements)
 {
     rlRenderBatch batch = { 0 };
-    if (!isGpuReady) { TRACELOG(RL_LOG_WARNING, "VKRL: rlLoadRenderBatch called before rlglInit"); return batch; }
+    if (!isGpuReady) { TRACELOG(RL_LOG_WARNING, "RLVK: rlLoadRenderBatch called before rlglInit"); return batch; }
 
     batch.vertexBuffer = (rlVertexBuffer *)RL_CALLOC(numBuffers, sizeof(rlVertexBuffer));
 
     for (int i = 0; i < numBuffers; i++)
     {
-        if (!vkCreateBatchBacking(bufferElements, &VKRL.batchBacking[i % VKRL_FRAME_INDEX_COUNT]))
+        if (!rlvk_create_batch_backing(bufferElements, &RLVK.batchBacking[i % RLVK_FRAME_INDEX_COUNT]))
         {
-            TRACELOG(RL_LOG_ERROR, "VKRL: failed to create batch backing buffer #%d", i);
+            TRACELOG(RL_LOG_ERROR, "RLVK: failed to create batch backing buffer #%d", i);
             return batch;
         }
 
-        VkRlBatchBackingBuffer *bk = &VKRL.batchBacking[i % VKRL_FRAME_INDEX_COUNT];
+        rlvk_batch_backing_t *bk = &RLVK.batchBacking[i % RLVK_FRAME_INDEX_COUNT];
         char *base = (char *)bk->mapped;
         size_t off = 0;
 
@@ -2255,7 +2282,7 @@ rlRenderBatch rlLoadRenderBatch(int numBuffers, int bufferElements)
     for (int i = 0; i < RL_DEFAULT_BATCH_DRAWCALLS; i++)
     {
         batch.draws[i].mode      = RL_QUADS;
-        batch.draws[i].textureId = VKRL.defaultTextureSlot;
+        batch.draws[i].textureId = RLVK.defaultTextureSlot;
     }
     batch.bufferCount  = numBuffers;
     batch.drawCounter  = 1;
@@ -2263,24 +2290,24 @@ rlRenderBatch rlLoadRenderBatch(int numBuffers, int bufferElements)
 
     // Per-frame bump arenas: each flush copies its used vertices here (fence-gated by the frame),
     // decoupling GPU reads from the batch's host-write buffer (which every flush overwrites).
-    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
     {
-        if (!vkCreateBatchBacking(bufferElements*VKRL_ARENA_SLOTS, &VKRL.arena[i]))
+        if (!rlvk_create_batch_backing(bufferElements*RLVK_ARENA_SLOTS, &RLVK.arena[i]))
         {
-            TRACELOG(RL_LOG_ERROR, "VKRL: failed to create flush arena #%d", i);
+            TRACELOG(RL_LOG_ERROR, "RLVK: failed to create flush arena #%d", i);
             return batch;
         }
-        VKRL.arenaOffset[i] = 0;
+        RLVK.arenaOffset[i] = 0;
     }
 
-    VKRL.State.vertexCounter = 0;
+    RLVK.State.vertexCounter = 0;
     return batch;
 }
 
 void rlUnloadRenderBatch(rlRenderBatch batch)
 {
     if (!isGpuReady) return;
-    vkDeviceWaitIdle(VKRL.device);
+    vkDeviceWaitIdle(RLVK.device);
 
     for (int i = 0; i < batch.bufferCount; i++)
     {
@@ -2297,27 +2324,27 @@ void rlUnloadRenderBatch(rlRenderBatch batch)
 
 void rlDrawRenderBatch(rlRenderBatch *batch)
 {
-    if (!batch || VKRL.State.vertexCounter == 0)
+    if (!batch || RLVK.State.vertexCounter == 0)
     {
         if (batch) batch->currentDepth = -1.0f;
-        VKRL.State.vertexCounter = 0;
+        RLVK.State.vertexCounter = 0;
         if (batch) batch->drawCounter = 1;
         return;
     }
 
-    vkBeginFrame();
-    if (VKRL.frameActive)
+    rlvk_begin_frame();
+    if (RLVK.frameActive)
     {
-        uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-        VkCommandBuffer cb = VKRL.cmdBufs[fi];
+        uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+        VkCommandBuffer cb = RLVK.cmdBufs[fi];
 
         // Copy just this flush's used vertices into the per-frame bump arena (tightly packed
         // pos | uv | normals | colors | indices), then bind them as REAL vertex buffers at this
         // flush's offsets. This is what lets multiple flushes coexist in a frame and decouples the
         // GPU reads (fence-gated arena) from the host-write backing buffer.
         rlVertexBuffer *srcvb = &batch->vertexBuffer[batch->currentBuffer];
-        VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
-        uint32_t vcount = (uint32_t)VKRL.State.vertexCounter;   // vertices written this flush
+        rlvk_batch_backing_t *ar = &RLVK.arena[fi];
+        uint32_t vcount = (uint32_t)RLVK.State.vertexCounter;   // vertices written this flush
         uint32_t icount = (vcount/4)*6;                         // quad indices (only RL_QUADS uses them)
 
         VkDeviceSize posBytes = (VkDeviceSize)vcount*3*sizeof(float);
@@ -2326,31 +2353,31 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         VkDeviceSize colBytes = (VkDeviceSize)vcount*4*sizeof(unsigned char);
         VkDeviceSize idxBytes = (VkDeviceSize)icount*sizeof(unsigned int);
 
-        VkDeviceSize posOff = (VKRL.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;   // 16-byte align
+        VkDeviceSize posOff = (RLVK.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;   // 16-byte align
         VkDeviceSize uvOff  = posOff + posBytes;
         VkDeviceSize nrmOff = uvOff + uvBytes;
         VkDeviceSize colOff = nrmOff + nrmBytes;
         VkDeviceSize idxOff = colOff + colBytes;
         if (idxOff + idxBytes > ar->sizeBytes)
         {
-            TRACELOG(RL_LOG_WARNING, "VKRL: flush arena overflow (need %llu, have %u) — raise VKRL_ARENA_SLOTS",
+            TRACELOG(RL_LOG_WARNING, "RLVK: flush arena overflow (need %llu, have %u) - raise RLVK_ARENA_SLOTS",
                 (unsigned long long)(idxOff + idxBytes), ar->sizeBytes);
-            batch->currentDepth = -1.0f; VKRL.State.vertexCounter = 0; batch->drawCounter = 1;
+            batch->currentDepth = -1.0f; RLVK.State.vertexCounter = 0; batch->drawCounter = 1;
             return;
         }
-        VKRL.arenaOffset[fi] = idxOff + idxBytes;
+        RLVK.arenaOffset[fi] = idxOff + idxBytes;
 
         char *dst = (char *)ar->mapped;
         memcpy(dst + posOff, srcvb->vertices,  (size_t)posBytes);
         // (The old +0.5px horizontal-line tie-break nudge is GONE: every scope now rasterizes
-        // in GL's memory orientation — positive viewport, flip at present — so boundary
+        // in GL's memory orientation - positive viewport, flip at present - so boundary
         // tie-breaks match GL natively, in 2D and 3D, for lines, triangles, and points.)
         memcpy(dst + uvOff,  srcvb->texcoords, (size_t)uvBytes);
         memcpy(dst + nrmOff, srcvb->normals,   (size_t)nrmBytes);
         memcpy(dst + colOff, srcvb->colors,    (size_t)colBytes);
         if (idxBytes) memcpy(dst + idxOff, srcvb->indices, (size_t)idxBytes);
 
-        VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.currentShaderSlot];
+        rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.currentShaderSlot];
         vk.CmdBindShadersEXT(cb, 2,
             (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
             (VkShaderEXT[]){ sh->vert, sh->frag });
@@ -2364,33 +2391,33 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
             { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 3, .stride = 4*sizeof(unsigned char), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
         };
         VkVertexInputAttributeDescription2EXT vattrs[4]; uint32_t vattrCount = 0;
-        if (sh->attribLocs[VKRL_ATTRIB_POSITION] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT };
-        if (sh->attribLocs[VKRL_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
-        if (sh->attribLocs[VKRL_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
-        if (sh->attribLocs[VKRL_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
+        if (sh->attribLocs[RLVK_ATTRIB_POSITION] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT };
+        if (sh->attribLocs[RLVK_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
+        if (sh->attribLocs[RLVK_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
+        if (sh->attribLocs[RLVK_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
         vk.CmdSetVertexInputEXT(cb, 4, vbinds, vattrCount, vattrs);
         vkCmdBindVertexBuffers(cb, 0, 4,
             (VkBuffer[]){ ar->buffer, ar->buffer, ar->buffer, ar->buffer },
             (VkDeviceSize[]){ posOff, uvOff, nrmOff, colOff });
         vk.CmdBindIndexBuffer2(cb, ar->buffer, idxOff, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
 
-        // Draw batch vertex buffers (considering VR stereo if required) — mirrors rlgl's eye
+        // Draw batch vertex buffers (considering VR stereo if required) - mirrors rlgl's eye
         // loop exactly: two half-width viewports, per-eye view offset multiplied into the
         // modelview and per-eye projection, geometry recorded twice.
-        Matrix matProjection = VKRL.State.projection;
-        Matrix matModelView  = VKRL.State.modelview;
-        int eyeCount = VKRL.State.stereoRender ? 2 : 1;
+        Matrix matProjection = RLVK.State.projection;
+        Matrix matModelView  = RLVK.State.modelview;
+        int eyeCount = RLVK.State.stereoRender ? 2 : 1;
         for (int eye = 0; eye < eyeCount; eye++)
         {
         if (eyeCount == 2)
         {
-            rlViewport(eye*VKRL.State.framebufferWidth/2, 0, VKRL.State.framebufferWidth/2, VKRL.State.framebufferHeight);
-            VKRL.State.modelview  = matrixMultiply(matModelView, VKRL.State.viewOffsetStereo[eye]);
-            VKRL.State.projection = VKRL.State.projectionStereo[eye];
+            rlViewport(eye*RLVK.State.framebufferWidth/2, 0, RLVK.State.framebufferWidth/2, RLVK.State.framebufferHeight);
+            RLVK.State.modelview  = rlvk_matrix_multiply(matModelView, RLVK.State.viewOffsetStereo[eye]);
+            RLVK.State.projection = RLVK.State.projectionStereo[eye];
         }
 
-        VkRlPushConstants pc = { 0 };
-        Matrix matMVP = matrixMultiply(VKRL.State.modelview, VKRL.State.projection);
+        rlvk_push_constants_t pc = { 0 };
+        Matrix matMVP = rlvk_matrix_multiply(RLVK.State.modelview, RLVK.State.projection);
         // Fill the MVP in rlMatrixToFloat order (column-major floats), exactly as the GL backend
         // passes it to glUniformMatrix4fv. NOTE: this is NOT raylib's struct memory order (its transpose).
         pc.mvp[0]  = matMVP.m0;  pc.mvp[1]  = matMVP.m1;  pc.mvp[2]  = matMVP.m2;  pc.mvp[3]  = matMVP.m3;
@@ -2399,28 +2426,28 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         pc.mvp[12] = matMVP.m12; pc.mvp[13] = matMVP.m13; pc.mvp[14] = matMVP.m14; pc.mvp[15] = matMVP.m15;
         pc.colDiffuse[0] = pc.colDiffuse[1] = pc.colDiffuse[2] = pc.colDiffuse[3] = 1.0f;
 
-        vkApplyDrawState(cb);
+        rlvk_apply_draw_state(cb);
 
         if (sh->usesUbo)
         {
             // glUniform semantics (mirrors rlgl's flush): write MVP + white colDiffuse into the
             // current shader's staging, snapshot it into the arena, and push samplers > unit 0
-            int *L = VKRL.State.currentShaderLocs;
+            int *L = RLVK.State.currentShaderLocs;
             if (L)
             {
                 // Mirrors rlgl's rlDrawRenderBatch uniform uploads: MVP, projection, view,
                 // model (= State.transform), normal (= transpose(invert(transform))), colDiffuse
-                if (L[SHADER_LOC_MATRIX_MVP]        >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_MATRIX_MVP], pc.mvp, 64);
-                if (L[SHADER_LOC_MATRIX_PROJECTION] >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_PROJECTION], VKRL.State.projection);
-                if (L[SHADER_LOC_MATRIX_VIEW]       >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_VIEW], VKRL.State.modelview);
-                if (L[SHADER_LOC_MATRIX_MODEL]      >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_MODEL], VKRL.State.transform);
-                if (L[SHADER_LOC_MATRIX_NORMAL]     >= 0) vkShaderWriteMatrixUniform(sh, L[SHADER_LOC_MATRIX_NORMAL], matrixTranspose(matrixInvert(VKRL.State.transform)));
-                if (L[SHADER_LOC_COLOR_DIFFUSE]     >= 0) vkShaderWriteUniform(sh, L[SHADER_LOC_COLOR_DIFFUSE], pc.colDiffuse, 16);
+                if (L[SHADER_LOC_MATRIX_MVP]        >= 0) rlvk_shader_write_uniform(sh, L[SHADER_LOC_MATRIX_MVP], pc.mvp, 64);
+                if (L[SHADER_LOC_MATRIX_PROJECTION] >= 0) rlvk_shader_write_matrix_uniform(sh, L[SHADER_LOC_MATRIX_PROJECTION], RLVK.State.projection);
+                if (L[SHADER_LOC_MATRIX_VIEW]       >= 0) rlvk_shader_write_matrix_uniform(sh, L[SHADER_LOC_MATRIX_VIEW], RLVK.State.modelview);
+                if (L[SHADER_LOC_MATRIX_MODEL]      >= 0) rlvk_shader_write_matrix_uniform(sh, L[SHADER_LOC_MATRIX_MODEL], RLVK.State.transform);
+                if (L[SHADER_LOC_MATRIX_NORMAL]     >= 0) rlvk_shader_write_matrix_uniform(sh, L[SHADER_LOC_MATRIX_NORMAL], rlvk_matrix_transpose(rlvk_matrix_invert(RLVK.State.transform)));
+                if (L[SHADER_LOC_COLOR_DIFFUSE]     >= 0) rlvk_shader_write_uniform(sh, L[SHADER_LOC_COLOR_DIFFUSE], pc.colDiffuse, 16);
             }
-            vkBindShaderUbos(cb, sh);
-            vkBindShaderSamplers(cb, sh, false);
+            rlvk_bind_shader_ubos(cb, sh);
+            rlvk_bind_shader_samplers(cb, sh, false);
         }
-        else vk.CmdPushConstants(cb, VKRL.pipelineLayout,
+        else vk.CmdPushConstants(cb, RLVK.pipelineLayout,
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
         // Same per-draw structure as the GL backend: LINES/TRIANGLES non-indexed, QUADS indexed.
@@ -2428,13 +2455,13 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         for (int i = 0, vertexOffset = 0; i < batch->drawCounter; i++)
         {
             rlDrawCall *dc = &batch->draws[i];
-            if (getenv("VKRL_DEBUG_FLUSH")) TRACELOG(RL_LOG_WARNING,
+            if (getenv("RLVK_DEBUG_FLUSH")) TRACELOG(RL_LOG_WARNING,
                 "VKDBG flush draw %d/%d mode=%d verts=%d tex=%u shader=%u scope=%u depthT=%d vtxCtr=%d",
                 i, batch->drawCounter, dc->mode, dc->vertexCount, dc->textureId,
-                VKRL.State.currentShaderSlot, VKRL.scope.fbSlot, (int)VKRL.State.depthTest, VKRL.State.vertexCounter);
+                RLVK.State.currentShaderSlot, RLVK.scope.fbSlot, (int)RLVK.State.depthTest, RLVK.State.vertexCounter);
             if (dc->vertexCount > 0)
             {
-                vkPushTexture(cb, 0, dc->textureId);
+                rlvk_push_texture(cb, 0, dc->textureId);
                 vk.CmdSetPrimitiveTopology(cb, (dc->mode == RL_LINES) ?
                     VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
                 if ((dc->mode == RL_LINES) || (dc->mode == RL_TRIANGLES))
@@ -2447,40 +2474,40 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         }   // eye loop
 
         // Restore viewport and matrices to pre-stereo state (mirrors rlgl)
-        if (eyeCount == 2) rlViewport(0, 0, VKRL.State.framebufferWidth, VKRL.State.framebufferHeight);
-        VKRL.State.projection = matProjection;
-        VKRL.State.modelview  = matModelView;
+        if (eyeCount == 2) rlViewport(0, 0, RLVK.State.framebufferWidth, RLVK.State.framebufferHeight);
+        RLVK.State.projection = matProjection;
+        RLVK.State.modelview  = matModelView;
 
         // Cycle to the next backing buffer so the next frame doesn't overwrite in-flight data
         batch->currentBuffer++;
         if (batch->currentBuffer >= batch->bufferCount) batch->currentBuffer = 0;
     }
 
-    VKRL.State.vertexCounter = 0;
+    RLVK.State.vertexCounter = 0;
     batch->currentDepth = -1.0f;
     for (int i = 0; i < RL_DEFAULT_BATCH_DRAWCALLS; i++)
     {
         batch->draws[i].mode        = RL_QUADS;
         batch->draws[i].vertexCount = 0;
-        batch->draws[i].textureId   = VKRL.defaultTextureSlot;
+        batch->draws[i].textureId   = RLVK.defaultTextureSlot;
     }
     batch->drawCounter = 1;
 }
 
-void rlSetRenderBatchActive(rlRenderBatch *batch) { VKRL.currentBatch = (batch != NULL) ? batch : &VKRL.defaultBatch; }
-void rlDrawRenderBatchActive(void)                { rlDrawRenderBatch(VKRL.currentBatch); }
+void rlSetRenderBatchActive(rlRenderBatch *batch) { RLVK.currentBatch = (batch != NULL) ? batch : &RLVK.defaultBatch; }
+void rlDrawRenderBatchActive(void)                { rlDrawRenderBatch(RLVK.currentBatch); }
 
 bool rlCheckRenderBatchLimit(int vCount)
 {
-    if (!VKRL.currentBatch) return false;
-    rlVertexBuffer *vb = &VKRL.currentBatch->vertexBuffer[VKRL.currentBatch->currentBuffer];
-    if ((VKRL.State.vertexCounter + vCount) >= (vb->elementCount*4))
+    if (!RLVK.currentBatch) return false;
+    rlVertexBuffer *vb = &RLVK.currentBatch->vertexBuffer[RLVK.currentBatch->currentBuffer];
+    if ((RLVK.State.vertexCounter + vCount) >= (vb->elementCount*4))
     {
-        int currentMode    = VKRL.currentBatch->draws[VKRL.currentBatch->drawCounter - 1].mode;
-        unsigned int curTx = VKRL.currentBatch->draws[VKRL.currentBatch->drawCounter - 1].textureId;
-        rlDrawRenderBatch(VKRL.currentBatch);
-        VKRL.currentBatch->draws[VKRL.currentBatch->drawCounter - 1].mode      = currentMode;
-        VKRL.currentBatch->draws[VKRL.currentBatch->drawCounter - 1].textureId = curTx;
+        int currentMode    = RLVK.currentBatch->draws[RLVK.currentBatch->drawCounter - 1].mode;
+        unsigned int curTx = RLVK.currentBatch->draws[RLVK.currentBatch->drawCounter - 1].textureId;
+        rlDrawRenderBatch(RLVK.currentBatch);
+        RLVK.currentBatch->draws[RLVK.currentBatch->drawCounter - 1].mode      = currentMode;
+        RLVK.currentBatch->draws[RLVK.currentBatch->drawCounter - 1].textureId = curTx;
         return true;
     }
     return false;
@@ -2488,18 +2515,18 @@ bool rlCheckRenderBatchLimit(int vCount)
 
 void rlSetTexture(unsigned int id)
 {
-    rlRenderBatch *batch = VKRL.currentBatch;
+    rlRenderBatch *batch = RLVK.currentBatch;
     if (!batch) return;
 
     if (id == 0)
     {
-        if (VKRL.State.vertexCounter >= batch->vertexBuffer[batch->currentBuffer].elementCount*4)
+        if (RLVK.State.vertexCounter >= batch->vertexBuffer[batch->currentBuffer].elementCount*4)
             rlDrawRenderBatch(batch);
-        VKRL.State.currentTextureSlot = VKRL.defaultTextureSlot;
+        RLVK.State.currentTextureSlot = RLVK.defaultTextureSlot;
         return;
     }
 
-    VKRL.State.currentTextureSlot = id;
+    RLVK.State.currentTextureSlot = id;
 
     rlDrawCall *cur = &batch->draws[batch->drawCounter - 1];
     if (cur->textureId != id)
@@ -2515,7 +2542,7 @@ void rlSetTexture(unsigned int id)
 
             if (!rlCheckRenderBatchLimit(cur->vertexAlignment))
             {
-                VKRL.State.vertexCounter += cur->vertexAlignment;
+                RLVK.State.vertexCounter += cur->vertexAlignment;
                 batch->drawCounter++;
                 batch->draws[batch->drawCounter - 1].mode = batch->draws[batch->drawCounter - 2].mode;
             }
@@ -2527,36 +2554,35 @@ void rlSetTexture(unsigned int id)
     }
 }
 
-//==================================================================================
-// Module Functions Definition - Vertex buffers (raw)
-//==================================================================================
+// Vertex data management
+//-----------------------------------------------------------------------------------------
 
 // Create a persistent-mapped, BDA-addressable buffer holding a copy of `data` (vertex or index).
-static uint32_t vkCreateVBO(const void *data, int size, bool isIndex)
+static uint32_t rlvk_create_vbo(const void *data, int size, bool isIndex)
 {
-    uint32_t slot = vkAllocBufferSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
-    VkRlBufferSlot *b = &VKRL.bufferSlots[slot];
+    uint32_t slot = rlvk_alloc_buffer_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
+    rlvk_buffer_slot_t *b = &RLVK.bufferSlots[slot];
     b->sizeBytes = (uint32_t)size;
     b->isIndex   = isIndex;
     VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
         (isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                  : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
-    VK_CHECK(vkCreateBuffer(VKRL.device,
+    RLVK_CHECK(vkCreateBuffer(RLVK.device,
         &(VkBufferCreateInfo){ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = (VkDeviceSize)size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
-        VK_ALLOC, &b->buffer));
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(VKRL.device, b->buffer, &req);
-    VK_CHECK(vkAllocateMemory(VKRL.device,
+        RLVK_ALLOC, &b->buffer));
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(RLVK.device, b->buffer, &req);
+    RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             &(VkMemoryAllocateFlagsInfo){ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT },
             .allocationSize  = req.size,
-            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) },
-        VK_ALLOC, &b->memory));
-    vkBindBufferMemory(VKRL.device, b->buffer, b->memory, 0);
-    vkMapMemory(VKRL.device, b->memory, 0, (VkDeviceSize)size, 0, &b->mapped);
+            .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) },
+        RLVK_ALLOC, &b->memory));
+    vkBindBufferMemory(RLVK.device, b->buffer, b->memory, 0);
+    vkMapMemory(RLVK.device, b->memory, 0, (VkDeviceSize)size, 0, &b->mapped);
     if (data) memcpy(b->mapped, data, (size_t)size);
-    b->addr = vkGetBufferDeviceAddress(VKRL.device,
+    b->addr = vkGetBufferDeviceAddress(RLVK.device,
         &(VkBufferDeviceAddressInfo){ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b->buffer });
     return slot;
 }
@@ -2564,13 +2590,13 @@ static uint32_t vkCreateVBO(const void *data, int size, bool isIndex)
 unsigned int rlLoadVertexArray(void)
 {
     if (!isGpuReady) return 0;
-    for (uint32_t i = 1; i < VKRL_MAX_VAO_SLOTS; i++)
+    for (uint32_t i = 1; i < RLVK_MAX_VAO_SLOTS; i++)
     {
-        if (!VKRL.vertexArrays[i].inUse)
+        if (!RLVK.vertexArrays[i].inUse)
         {
-            memset(&VKRL.vertexArrays[i], 0, sizeof(VkRlVertexArray));
-            VKRL.vertexArrays[i].inUse = true;
-            VKRL.State.currentVAO = i;
+            memset(&RLVK.vertexArrays[i], 0, sizeof(rlvk_vertex_array_t));
+            RLVK.vertexArrays[i].inUse = true;
+            RLVK.State.currentVAO = i;
             return i;
         }
     }
@@ -2579,39 +2605,39 @@ unsigned int rlLoadVertexArray(void)
 unsigned int rlLoadVertexBuffer(const void *data, int size, bool dynamic)
 {
     (void)dynamic;
-    uint32_t slot = vkCreateVBO(data, size, false);
-    if (slot == VKRL_INVALID_SLOT) return 0;
-    VKRL.State.currentVBO = slot;
+    uint32_t slot = rlvk_create_vbo(data, size, false);
+    if (slot == RLVK_INVALID_SLOT) return 0;
+    RLVK.State.currentVBO = slot;
     return slot;
 }
 unsigned int rlLoadVertexBufferElement(const void *data, int size, bool dynamic)
 {
     (void)dynamic;
-    uint32_t slot = vkCreateVBO(data, size, true);
-    if (slot == VKRL_INVALID_SLOT) return 0;
-    if (VKRL.State.currentVAO && VKRL.State.currentVAO < VKRL_MAX_VAO_SLOTS)
-        VKRL.vertexArrays[VKRL.State.currentVAO].indexSlot = slot;
+    uint32_t slot = rlvk_create_vbo(data, size, true);
+    if (slot == RLVK_INVALID_SLOT) return 0;
+    if (RLVK.State.currentVAO && RLVK.State.currentVAO < RLVK_MAX_VAO_SLOTS)
+        RLVK.vertexArrays[RLVK.State.currentVAO].indexSlot = slot;
     return slot;
 }
 void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
 {
-    if (id && id < VKRL_MAX_BUFFER_SLOTS && VKRL.bufferSlots[id].mapped && d)
-        memcpy((char *)VKRL.bufferSlots[id].mapped + o, d, (size_t)s);
+    if (id && id < RLVK_MAX_BUFFER_SLOTS && RLVK.bufferSlots[id].mapped && d)
+        memcpy((char *)RLVK.bufferSlots[id].mapped + o, d, (size_t)s);
 }
 void rlUpdateVertexBufferElements(unsigned int id, const void *d, int s, int o) { rlUpdateVertexBuffer(id, d, s, o); }
-void rlUnloadVertexArray (unsigned int id) { if (id && id < VKRL_MAX_VAO_SLOTS) VKRL.vertexArrays[id].inUse = false; }
-void rlUnloadVertexBuffer(unsigned int id) { if (id && id < VKRL_MAX_BUFFER_SLOTS) VKRL.bufferSlots[id].inUse = false; }
+void rlUnloadVertexArray (unsigned int id) { if (id && id < RLVK_MAX_VAO_SLOTS) RLVK.vertexArrays[id].inUse = false; }
+void rlUnloadVertexBuffer(unsigned int id) { if (id && id < RLVK_MAX_BUFFER_SLOTS) RLVK.bufferSlots[id].inUse = false; }
 void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, int stride, int offset)
 {
     (void)compCount; (void)type; (void)norm; (void)stride;
-    uint32_t vao = VKRL.State.currentVAO;
-    if (!vao || vao >= VKRL_MAX_VAO_SLOTS) return;
-    VkRlVertexArray *a = &VKRL.vertexArrays[vao];
-    uint32_t vbo = (VKRL.State.currentVBO < VKRL_MAX_BUFFER_SLOTS) ? VKRL.State.currentVBO : 0;
+    uint32_t vao = RLVK.State.currentVAO;
+    if (!vao || vao >= RLVK_MAX_VAO_SLOTS) return;
+    rlvk_vertex_array_t *a = &RLVK.vertexArrays[vao];
+    uint32_t vbo = (RLVK.State.currentVBO < RLVK_MAX_BUFFER_SLOTS) ? RLVK.State.currentVBO : 0;
 
     // idx is a canonical raylib attribute LOCATION: shaders are compiled with canonicalized
-    // locations (vkCanonicalizeInputLocations), so UploadMesh's fixed constants and DrawMesh's
-    // reflected shader locs are the same numbers — exact rlgl/glBindAttribLocation semantics.
+    // locations (rlvk_canonicalize_input_locations), so UploadMesh's fixed constants and DrawMesh's
+    // reflected shader locs are the same numbers - exact rlgl/glBindAttribLocation semantics.
     switch (idx)
     {
         case 0:  a->posSlot    = vbo; a->posOffset    = (uint32_t)offset; break;
@@ -2621,10 +2647,10 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
         case 4:  a->tangentSlot = vbo; a->tangentOffset = (uint32_t)offset; break;
         case 5:  a->uv2Slot    = vbo; a->uv2Offset    = (uint32_t)offset; break;
         case 7:  a->boneIdSlot = vbo; a->boneIdOffset = (uint32_t)offset;
-                 if (getenv("VKRL_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneIds vbo=%u", vao, vbo);
+                 if (getenv("RLVK_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneIds vbo=%u", vao, vbo);
                  break;
         case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (uint32_t)offset;
-                 if (getenv("VKRL_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneWts vbo=%u", vao, vbo);
+                 if (getenv("RLVK_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneWts vbo=%u", vao, vbo);
                  break;
         case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; } break;   // mat4 columns 9..12
         default: break;
@@ -2637,26 +2663,26 @@ void rlSetVertexAttributeDefault(int loc, const void *v, int t, int c) { (void)l
 // raylib's canonical locations; mvp/colDiffuse come from the uniforms captured by rlSetUniform*.
 // Missing uv/color attributes are satisfied by the divisor-0 broadcast trick (instance-rate
 // binding that never advances, reading a constant from the dummy attribute buffer).
-static void vkDrawMesh(int offset, int count, bool indexed, int instances)
+static void rlvk_draw_mesh(int offset, int count, bool indexed, int instances)
 {
     if (!isGpuReady) return;
-    uint32_t vao = VKRL.State.currentVAO;
-    if (!vao || vao >= VKRL_MAX_VAO_SLOTS || !VKRL.vertexArrays[vao].inUse) return;
-    VkRlVertexArray *a = &VKRL.vertexArrays[vao];
+    uint32_t vao = RLVK.State.currentVAO;
+    if (!vao || vao >= RLVK_MAX_VAO_SLOTS || !RLVK.vertexArrays[vao].inUse) return;
+    rlvk_vertex_array_t *a = &RLVK.vertexArrays[vao];
     if (a->posSlot == 0) return;
 
-    vkBeginFrame();
-    if (!VKRL.frameActive) return;
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    rlvk_begin_frame();
+    if (!RLVK.frameActive) return;
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
 
     bool hasUV     = (a->uvSlot != 0);
     bool hasNormal = (a->normalSlot != 0);
     bool hasColor  = (a->colorSlot != 0);
-    VkBuffer dummy = VKRL.bufferSlots[VKRL.dummyAttribSlot].buffer;
+    VkBuffer dummy = RLVK.bufferSlots[RLVK.dummyAttribSlot].buffer;
 
-    vkApplyDrawState(cb);
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
+    rlvk_apply_draw_state(cb);
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     vk.CmdBindShadersEXT(cb, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
         (VkShaderEXT[]){ sh->vert, sh->frag });
@@ -2679,17 +2705,17 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
           .divisor   = hasColor ? 1u : 0u },
     };
     VkVertexInputAttributeDescription2EXT vattrs[4]; uint32_t vattrCount = 0;
-    if (sh->attribLocs[VKRL_ATTRIB_POSITION] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT };
-    if (sh->attribLocs[VKRL_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
-    if (sh->attribLocs[VKRL_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
-    if (sh->attribLocs[VKRL_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
+    if (sh->attribLocs[RLVK_ATTRIB_POSITION] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT };
+    if (sh->attribLocs[RLVK_ATTRIB_TEXCOORD] >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_TEXCOORD], .binding = 1, .format = VK_FORMAT_R32G32_SFLOAT };
+    if (sh->attribLocs[RLVK_ATTRIB_NORMAL]   >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
+    if (sh->attribLocs[RLVK_ATTRIB_COLOR]    >= 0) vattrs[vattrCount++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
     vk.CmdSetVertexInputEXT(cb, 4, vbinds, vattrCount, vattrs);
     vkCmdBindVertexBuffers(cb, 0, 4,
         (VkBuffer[]){
-            VKRL.bufferSlots[a->posSlot].buffer,
-            hasUV     ? VKRL.bufferSlots[a->uvSlot].buffer     : dummy,
-            hasNormal ? VKRL.bufferSlots[a->normalSlot].buffer : dummy,
-            hasColor  ? VKRL.bufferSlots[a->colorSlot].buffer  : dummy,
+            RLVK.bufferSlots[a->posSlot].buffer,
+            hasUV     ? RLVK.bufferSlots[a->uvSlot].buffer     : dummy,
+            hasNormal ? RLVK.bufferSlots[a->normalSlot].buffer : dummy,
+            hasColor  ? RLVK.bufferSlots[a->colorSlot].buffer  : dummy,
         },
         (VkDeviceSize[]){
             a->posOffset,
@@ -2702,27 +2728,27 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
     {
         // Uniforms (mvp, colDiffuse, user values) were already written by DrawMesh via
         // rlSetUniform* into the staging; snapshot, then resolve ALL sampler bindings (incl. 0)
-        vkBindShaderUbos(cb, sh);
-        vkBindShaderSamplers(cb, sh, true);
+        rlvk_bind_shader_ubos(cb, sh);
+        rlvk_bind_shader_samplers(cb, sh, true);
     }
     else
     {
-        VkRlPushConstants pc = { 0 };
-        Matrix m = VKRL.State.meshMVP;
+        rlvk_push_constants_t pc = { 0 };
+        Matrix m = RLVK.State.meshMVP;
         pc.mvp[0]=m.m0;  pc.mvp[1]=m.m1;  pc.mvp[2]=m.m2;  pc.mvp[3]=m.m3;
         pc.mvp[4]=m.m4;  pc.mvp[5]=m.m5;  pc.mvp[6]=m.m6;  pc.mvp[7]=m.m7;
         pc.mvp[8]=m.m8;  pc.mvp[9]=m.m9;  pc.mvp[10]=m.m10; pc.mvp[11]=m.m11;
         pc.mvp[12]=m.m12; pc.mvp[13]=m.m13; pc.mvp[14]=m.m14; pc.mvp[15]=m.m15;
-        memcpy(pc.colDiffuse, VKRL.State.meshColDiffuse, sizeof(float)*4);
-        vk.CmdPushConstants(cb, VKRL.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
-        vkPushTexture(cb, 0, VKRL.State.activeTextureSlots[0] ? VKRL.State.activeTextureSlots[0] : VKRL.State.currentTextureSlot);
+        memcpy(pc.colDiffuse, RLVK.State.meshColDiffuse, sizeof(float)*4);
+        vk.CmdPushConstants(cb, RLVK.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        rlvk_push_texture(cb, 0, RLVK.State.activeTextureSlots[0] ? RLVK.State.activeTextureSlots[0] : RLVK.State.currentTextureSlot);
     }
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
     // Optional texcoord2 (binding 4) and tangent (binding 5) streams when the shader consumes
     // them and the mesh provides them
-    bool wantUV2 = (a->uv2Slot != 0)     && (sh->attribLocs[VKRL_ATTRIB_TEXCOORD2] >= 0);
-    bool wantTan = (a->tangentSlot != 0) && (sh->attribLocs[VKRL_ATTRIB_TANGENT] >= 0);
+    bool wantUV2 = (a->uv2Slot != 0)     && (sh->attribLocs[RLVK_ATTRIB_TEXCOORD2] >= 0);
+    bool wantTan = (a->tangentSlot != 0) && (sh->attribLocs[RLVK_ATTRIB_TANGENT] >= 0);
     if (wantUV2 || wantTan)
     {
         VkVertexInputBindingDescription2EXT ubind[6];
@@ -2736,8 +2762,8 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
             ubind[ub] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
                 .binding = ub, .stride = 2*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
             uattr[un++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-                .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD2], .binding = ub, .format = VK_FORMAT_R32G32_SFLOAT };
-            extraBufs[extraCount] = VKRL.bufferSlots[a->uv2Slot].buffer; extraOffs[extraCount] = a->uv2Offset;
+                .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_TEXCOORD2], .binding = ub, .format = VK_FORMAT_R32G32_SFLOAT };
+            extraBufs[extraCount] = RLVK.bufferSlots[a->uv2Slot].buffer; extraOffs[extraCount] = a->uv2Offset;
             ub++; extraCount++;
         }
         if (wantTan)
@@ -2745,8 +2771,8 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
             ubind[ub] = (VkVertexInputBindingDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT,
                 .binding = ub, .stride = 4*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
             uattr[un++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-                .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TANGENT], .binding = ub, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
-            extraBufs[extraCount] = VKRL.bufferSlots[a->tangentSlot].buffer; extraOffs[extraCount] = a->tangentOffset;
+                .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_TANGENT], .binding = ub, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
+            extraBufs[extraCount] = RLVK.bufferSlots[a->tangentSlot].buffer; extraOffs[extraCount] = a->tangentOffset;
             ub++; extraCount++;
         }
         vk.CmdSetVertexInputEXT(cb, ub, ubind, un, uattr);
@@ -2756,10 +2782,10 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
     // GPU skinning: bone id/weight streams whenever the shader consumes them; meshes without bone
     // buffers get the divisor-0 broadcast defaults (ids 0, weights (1,0,0,0)) like GL's attribute
     // defaults from rlSetVertexAttributeDefault
-    if (sh->attribLocs[VKRL_ATTRIB_BONEIDS] >= 0 && sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS] >= 0)
+    if (sh->attribLocs[RLVK_ATTRIB_BONEIDS] >= 0 && sh->attribLocs[RLVK_ATTRIB_BONEWEIGHTS] >= 0)
     {
         bool hasBones = (a->boneIdSlot != 0) && (a->boneWtSlot != 0);
-        if (getenv("VKRL_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG draw vao=%u hasBones=%d idSlot=%u wtSlot=%u", VKRL.State.currentVAO, (int)hasBones, a->boneIdSlot, a->boneWtSlot);
+        if (getenv("RLVK_DEBUG_VAO")) TRACELOG(RL_LOG_WARNING, "VKDBG draw vao=%u hasBones=%d idSlot=%u wtSlot=%u", RLVK.State.currentVAO, (int)hasBones, a->boneIdSlot, a->boneWtSlot);
         VkVertexInputBindingDescription2EXT bbind[6];
         VkVertexInputAttributeDescription2EXT battr[8];
         memcpy(bbind, vbinds, sizeof(vbinds));
@@ -2774,21 +2800,21 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
             .divisor = hasBones ? 1u : 0u };
         uint32_t bn = vattrCount;
         battr[bn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_BONEIDS], .binding = 4, .format = VK_FORMAT_R8G8B8A8_USCALED };
+            .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_BONEIDS], .binding = 4, .format = VK_FORMAT_R8G8B8A8_USCALED };
         battr[bn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_BONEWEIGHTS], .binding = 5, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
+            .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_BONEWEIGHTS], .binding = 5, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
         vk.CmdSetVertexInputEXT(cb, 6, bbind, bn, battr);
         vkCmdBindVertexBuffers(cb, 4, 2,
-            (VkBuffer[]){ hasBones ? VKRL.bufferSlots[a->boneIdSlot].buffer : dummy,
-                          hasBones ? VKRL.bufferSlots[a->boneWtSlot].buffer : dummy },
+            (VkBuffer[]){ hasBones ? RLVK.bufferSlots[a->boneIdSlot].buffer : dummy,
+                          hasBones ? RLVK.bufferSlots[a->boneWtSlot].buffer : dummy },
             (VkDeviceSize[]){ hasBones ? (VkDeviceSize)a->boneIdOffset : 24,
                               hasBones ? (VkDeviceSize)a->boneWtOffset : 28 });
     }
 
     // mat4 instanceTransform: 4 vec4 columns at consecutive locations, one binding at instance rate
-    if (instances > 1 && a->instSlot && sh->attribLocs[VKRL_ATTRIB_INSTANCE_TX] >= 0)
+    if (instances > 1 && a->instSlot && sh->attribLocs[RLVK_ATTRIB_INSTANCE_TX] >= 0)
     {
-        uint32_t base = (uint32_t)sh->attribLocs[VKRL_ATTRIB_INSTANCE_TX];
+        uint32_t base = (uint32_t)sh->attribLocs[RLVK_ATTRIB_INSTANCE_TX];
         VkVertexInputBindingDescription2EXT ibind[5];
         VkVertexInputAttributeDescription2EXT iattr[8];
         memcpy(ibind, vbinds, sizeof(vbinds));
@@ -2801,38 +2827,37 @@ static void vkDrawMesh(int offset, int count, bool indexed, int instances)
                 .location = base + col, .binding = 4, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = col*16 };
         vk.CmdSetVertexInputEXT(cb, 5, ibind, n, iattr);
         vkCmdBindVertexBuffers(cb, 4, 1,
-            (VkBuffer[]){ VKRL.bufferSlots[a->instSlot].buffer }, (VkDeviceSize[]){ a->instOffset });
+            (VkBuffer[]){ RLVK.bufferSlots[a->instSlot].buffer }, (VkDeviceSize[]){ a->instOffset });
     }
 
-    if (indexed && a->indexSlot && a->indexSlot < VKRL_MAX_BUFFER_SLOTS)
+    if (indexed && a->indexSlot && a->indexSlot < RLVK_MAX_BUFFER_SLOTS)
     {
-        vk.CmdBindIndexBuffer2(cb, VKRL.bufferSlots[a->indexSlot].buffer, 0, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT16);
+        vk.CmdBindIndexBuffer2(cb, RLVK.bufferSlots[a->indexSlot].buffer, 0, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT16);
         vk.CmdDrawIndexed(cb, count, (instances > 0) ? instances : 1, offset, 0, 0);
     }
     else vk.CmdDraw(cb, count, (instances > 0) ? instances : 1, offset, 0);
 }
-void rlDrawVertexArray(int offset, int count)                        { vkDrawMesh(offset, count, false, 1); }
-void rlDrawVertexArrayElements(int offset, int count, const void *b)  { (void)b; vkDrawMesh(offset, count, true, 1); }
-void rlDrawVertexArrayInstanced(int offset, int count, int instances)  { vkDrawMesh(offset, count, false, instances); }
-void rlDrawVertexArrayElementsInstanced(int offset, int count, const void *b, int instances) { (void)b; vkDrawMesh(offset, count, true, instances); }
+void rlDrawVertexArray(int offset, int count)                        { rlvk_draw_mesh(offset, count, false, 1); }
+void rlDrawVertexArrayElements(int offset, int count, const void *b)  { (void)b; rlvk_draw_mesh(offset, count, true, 1); }
+void rlDrawVertexArrayInstanced(int offset, int count, int instances)  { rlvk_draw_mesh(offset, count, false, instances); }
+void rlDrawVertexArrayElementsInstanced(int offset, int count, const void *b, int instances) { (void)b; rlvk_draw_mesh(offset, count, true, instances); }
 
-//==================================================================================
-// Module Functions Definition - Textures
-//==================================================================================
+// Textures data management
+//-----------------------------------------------------------------------------------------
 
 unsigned int rlLoadTexture(const void *data, int width, int height, int format, int mipmapCount)
 {
-    if (!isGpuReady) return VKRL_INVALID_SLOT;
+    if (!isGpuReady) return RLVK_INVALID_SLOT;
 
-    uint32_t slot = vkAllocTextureSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
+    uint32_t slot = rlvk_alloc_texture_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
 
-    VkRlTextureSlot *t = &VKRL.textureSlots[slot];
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[slot];
     t->width    = width;
     t->height   = height;
     t->mipCount = (mipmapCount > 0) ? mipmapCount : 1;
     t->rlFormat = format;
-    VkFormat vkfmt = vkFormatFromRlFormat(format);
+    VkFormat vkfmt = rlvk_format_from_rl_format(format);
     t->format   = vkfmt;
 
     // Component swizzle so 1/2-channel formats sample like the GL backend: (L,L,L,1) / (L,L,L,A)
@@ -2842,7 +2867,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     else if (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA)
         swizzle = (VkComponentMapping){ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G };
 
-    // Vulkan optimal-tiling sampled images don't support 3-channel (RGB) formats — expand to
+    // Vulkan optimal-tiling sampled images don't support 3-channel (RGB) formats - expand to
     // 4-channel with opaque alpha. (PNGs without alpha load as R8G8B8, so this is very common.)
     const void *uploadData = data;
     void *converted = NULL;
@@ -2881,7 +2906,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     t->format = vkfmt;
 
     // Device-local image, sampled + host-transfer (VK_EXT_host_image_copy: no staging buffer)
-    VK_CHECK(vkCreateImage(VKRL.device,
+    RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType     = VK_IMAGE_TYPE_2D,
@@ -2894,20 +2919,20 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
             .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
                            | ((format < RL_PIXELFORMAT_COMPRESSED_DXT1_RGB) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        }, VK_ALLOC, &t->image));
+        }, RLVK_ALLOC, &t->image));
 
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
-    VK_CHECK(vkAllocateMemory(VKRL.device,
+    vkGetImageMemoryRequirements(RLVK.device, t->image, &req);
+    RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize  = req.size,
-            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-        }, VK_ALLOC, &t->memory));
-    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
+            .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, RLVK_ALLOC, &t->memory));
+    RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
 
     // Host-side layout transition, then host->image copy (no command buffer, no staging)
-    vk.TransitionImageLayoutEXT(VKRL.device, 1,
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfoEXT){
             VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
             .image            = t->image,
@@ -2918,7 +2943,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
 
     if (uploadData != NULL)
     {
-        vk.CopyMemoryToImageEXT(VKRL.device,
+        vk.CopyMemoryToImageEXT(RLVK.device,
             &(VkCopyMemoryToImageInfoEXT){
                 VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
                 .dstImage       = t->image,
@@ -2935,7 +2960,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     if (converted) RL_FREE(converted);
     t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    VK_CHECK(vkCreateImageView(VKRL.device,
+    RLVK_CHECK(vkCreateImageView(RLVK.device,
         &(VkImageViewCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image            = t->image,
@@ -2943,14 +2968,14 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
             .format           = vkfmt,
             .components       = swizzle,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-        }, VK_ALLOC, &t->view));
+        }, RLVK_ALLOC, &t->view));
 
     // GL defaults: point filter + REPEAT wrap (rlgl sets GL_REPEAT at texture load)
     t->minFilter = VK_FILTER_NEAREST;
     t->magFilter = VK_FILTER_NEAREST;
     t->wrapS     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     t->wrapT     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    VK_CHECK(vkCreateSampler(VKRL.device,
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter    = t->magFilter,
@@ -2960,9 +2985,9 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
             .addressModeV = t->wrapT,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
             .maxLod       = 1.0f,
-        }, VK_ALLOC, &t->sampler));
+        }, RLVK_ALLOC, &t->sampler));
 
-    // PIVOT: no persistent descriptor set — textures are pushed per draw (vkPushTexture)
+    // PIVOT: no persistent descriptor set - textures are pushed per draw (rlvk_push_texture)
 
     return slot;
 }
@@ -2970,14 +2995,14 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
 unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
 {
     (void)useRenderBuffer;   // no renderbuffer concept: always a depth image
-    if (!isGpuReady) return VKRL_INVALID_SLOT;
-    uint32_t slot = vkAllocTextureSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
-    VkRlTextureSlot *t = &VKRL.textureSlots[slot];
+    if (!isGpuReady) return RLVK_INVALID_SLOT;
+    uint32_t slot = rlvk_alloc_texture_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[slot];
     t->width = width; t->height = height; t->mipCount = 1;
     t->format = VK_FORMAT_D32_SFLOAT;
 
-    VK_CHECK(vkCreateImage(VKRL.device,
+    RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType     = VK_IMAGE_TYPE_2D,
@@ -2988,27 +3013,27 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
             .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
                            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        }, VK_ALLOC, &t->image));
+        }, RLVK_ALLOC, &t->image));
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
-    VK_CHECK(vkAllocateMemory(VKRL.device,
+    vkGetImageMemoryRequirements(RLVK.device, t->image, &req);
+    RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize  = req.size,
-            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-        }, VK_ALLOC, &t->memory));
-    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
-    VK_CHECK(vkCreateImageView(VKRL.device,
+            .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, RLVK_ALLOC, &t->memory));
+    RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
+    RLVK_CHECK(vkCreateImageView(RLVK.device,
         &(VkImageViewCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image            = t->image,
             .viewType         = VK_IMAGE_VIEW_TYPE_2D,
             .format           = t->format,
             .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
-        }, VK_ALLOC, &t->view));
+        }, RLVK_ALLOC, &t->view));
     t->minFilter = VK_FILTER_NEAREST; t->magFilter = VK_FILTER_NEAREST;
     t->wrapS = t->wrapT = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    VK_CHECK(vkCreateSampler(VKRL.device,
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter    = t->magFilter,
@@ -3018,7 +3043,7 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
             .addressModeV = t->wrapT,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             .maxLod       = 1.0f,
-        }, VK_ALLOC, &t->sampler));
+        }, RLVK_ALLOC, &t->sampler));
     t->currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     return slot;
 }
@@ -3026,12 +3051,12 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
 unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mipmapCount)
 {
     (void)mipmapCount;
-    if (!isGpuReady) return VKRL_INVALID_SLOT;
-    uint32_t slot = vkAllocTextureSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
-    VkRlTextureSlot *t = &VKRL.textureSlots[slot];
+    if (!isGpuReady) return RLVK_INVALID_SLOT;
+    uint32_t slot = rlvk_alloc_texture_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[slot];
     t->width = size; t->height = size; t->mipCount = 1; t->rlFormat = format;
-    VkFormat vkfmt = vkFormatFromRlFormat(format);
+    VkFormat vkfmt = rlvk_format_from_rl_format(format);
 
     // Same RGB->RGBA expansion as rlLoadTexture (3-channel formats are not sampleable)
     const void *uploadData = data;
@@ -3046,10 +3071,10 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
         converted = dst; uploadData = dst;
     }
     t->format = vkfmt;
-    uint32_t faceBytes = (uint32_t)(facePixels*((vkfmt == VK_FORMAT_R8G8B8A8_UNORM) ? 4 : vkPixelDataSize(1, 1, format)*1));
-    if (vkfmt != VK_FORMAT_R8G8B8A8_UNORM) faceBytes = (uint32_t)vkPixelDataSize(size, size, format);
+    uint32_t faceBytes = (uint32_t)(facePixels*((vkfmt == VK_FORMAT_R8G8B8A8_UNORM) ? 4 : rlvk_pixel_data_size(1, 1, format)*1));
+    if (vkfmt != VK_FORMAT_R8G8B8A8_UNORM) faceBytes = (uint32_t)rlvk_pixel_data_size(size, size, format);
 
-    VK_CHECK(vkCreateImage(VKRL.device,
+    RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .flags         = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
@@ -3062,18 +3087,18 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
             .tiling        = VK_IMAGE_TILING_OPTIMAL,
             .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        }, VK_ALLOC, &t->image));
+        }, RLVK_ALLOC, &t->image));
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
-    VK_CHECK(vkAllocateMemory(VKRL.device,
+    vkGetImageMemoryRequirements(RLVK.device, t->image, &req);
+    RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize  = req.size,
-            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-        }, VK_ALLOC, &t->memory));
-    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
+            .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, RLVK_ALLOC, &t->memory));
+    RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
 
-    vk.TransitionImageLayoutEXT(VKRL.device, 1,
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfoEXT){
             VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
             .image            = t->image,
@@ -3086,7 +3111,7 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
         // rlgl layout: 6 faces stored consecutively (+X, -X, +Y, -Y, +Z, -Z)
         for (uint32_t face = 0; face < 6; face++)
         {
-            vk.CopyMemoryToImageEXT(VKRL.device,
+            vk.CopyMemoryToImageEXT(RLVK.device,
                 &(VkCopyMemoryToImageInfoEXT){
                     VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
                     .dstImage       = t->image,
@@ -3104,19 +3129,19 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
     if (converted) RL_FREE(converted);
     t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    VK_CHECK(vkCreateImageView(VKRL.device,
+    RLVK_CHECK(vkCreateImageView(RLVK.device,
         &(VkImageViewCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image            = t->image,
             .viewType         = VK_IMAGE_VIEW_TYPE_CUBE,
             .format           = vkfmt,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6 },
-        }, VK_ALLOC, &t->view));
+        }, RLVK_ALLOC, &t->view));
 
     t->minFilter = VK_FILTER_LINEAR;   // rlgl sets GL_LINEAR for cubemaps
     t->magFilter = VK_FILTER_LINEAR;
     t->wrapS = t->wrapT = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    VK_CHECK(vkCreateSampler(VKRL.device,
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter    = t->magFilter,
@@ -3126,14 +3151,14 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
             .addressModeV = t->wrapT,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             .maxLod       = 1.0f,
-        }, VK_ALLOC, &t->sampler));
-    TRACELOG(RL_LOG_INFO, "VKRL: [ID %u] cubemap loaded (%dx%d, 6 faces)", slot, size, size);
+        }, RLVK_ALLOC, &t->sampler));
+    TRACELOG(RL_LOG_INFO, "RLVK: [ID %u] cubemap loaded (%dx%d, 6 faces)", slot, size, size);
     return slot;
 }
 void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, const void *data)
 {
-    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS || !data) return;
-    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS || !data) return;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[id];
     if (!t->image) return;
 
     // Match the load-time RGB->RGBA expansion (3-channel formats are not sampleable)
@@ -3152,22 +3177,22 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
 
     // GL executes glTexSubImage2D IN ORDER with previously issued commands. When a frame is
     // being RECORDED, an immediate host copy would run BEFORE the recorded commands (the GoL
-    // example clears a render texture then uploads a pattern into it — the deferred clear
+    // example clears a render texture then uploads a pattern into it - the deferred clear
     // erased the upload). Record a buffer-to-image copy in the command stream instead, staged
     // through the fence-gated per-frame arena.
-    VkDeviceSize bytes = (VkDeviceSize)vkPixelDataSize(w, h, uploadFormat);
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkRlBatchBackingBuffer *ar = &VKRL.arena[fi];
-    VkDeviceSize stagingOff = (VKRL.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;
-    if (VKRL.frameActive && stagingOff + bytes <= ar->sizeBytes)
+    VkDeviceSize bytes = (VkDeviceSize)rlvk_pixel_data_size(w, h, uploadFormat);
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    rlvk_batch_backing_t *ar = &RLVK.arena[fi];
+    VkDeviceSize stagingOff = (RLVK.arenaOffset[fi] + 15) & ~(VkDeviceSize)15;
+    if (RLVK.frameActive && stagingOff + bytes <= ar->sizeBytes)
     {
-        VkCommandBuffer cb = VKRL.cmdBufs[fi];
+        VkCommandBuffer cb = RLVK.cmdBufs[fi];
         memcpy((char *)ar->mapped + stagingOff, uploadData, (size_t)bytes);
-        VKRL.arenaOffset[fi] = stagingOff + bytes;
+        RLVK.arenaOffset[fi] = stagingOff + bytes;
 
         // If an FBO scope is open, close it (its resume machinery restores the swapchain
-        // scope), record the copy there, and reopen it afterwards — content persists (LOAD)
-        uint32_t openFb = VKRL.scope.fbSlot;
+        // scope), record the copy there, and reopen it afterwards - content persists (LOAD)
+        uint32_t openFb = RLVK.scope.fbSlot;
         if (openFb) rlDisableFramebuffer();
 
         vk.CmdEndRendering(cb);
@@ -3211,28 +3236,26 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
         t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         // Resume the swapchain scope (identical to the other suspend/resume sites)
-        uint32_t imageIndex = VKRL.currentImageIndex;
         vk.CmdBeginRendering(cb, &(VkRenderingInfo){
             VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+            .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
             .layerCount           = 1,
             .colorAttachmentCount = 1,
             .pColorAttachments    = &(VkRenderingAttachmentInfo){
                 VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView   = (VKRL.msaaSamples > 1) ? VKRL.msaaView[fi] : VKRL.interView[fi],
+                .imageView   = (RLVK.msaaSamples > 1) ? RLVK.msaaView[fi] : RLVK.interView[fi],
                 .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
                 .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
             },
             .pDepthAttachment     = &(VkRenderingAttachmentInfo){
                 VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView   = VKRL.depthView[fi],
+                .imageView   = RLVK.depthView[fi],
                 .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                 .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
                 .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             },
         });
-        (void)imageIndex;
 
         if (openFb) rlEnableFramebuffer(openFb);
         if (converted) RL_FREE(converted);
@@ -3240,8 +3263,8 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
     }
 
     // No frame being recorded (init-time upload): direct host image copy after a full wait
-    if (VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
-    vk.CopyMemoryToImageEXT(VKRL.device,
+    if (RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    vk.CopyMemoryToImageEXT(RLVK.device,
         &(VkCopyMemoryToImageInfoEXT){
             VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
             .dstImage       = t->image,
@@ -3310,8 +3333,8 @@ const char *rlGetPixelFormatName(unsigned int format)
 
 void rlUnloadTexture(unsigned int id)
 {
-    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return;
-    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS) return;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[id];
     if (!t->inUse) return;
     // TODO(vk): vkDeviceWaitIdle (or per-texture timeline wait), destroy view/sampler/image,
     //           free memory, write bindless slot back to default-white view.
@@ -3324,16 +3347,16 @@ void rlUnloadTexture(unsigned int id)
 void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps)
 {
     if (mipmaps) *mipmaps = 1;
-    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return;
-    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS) return;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[id];
     if (!t->image || t->format != VK_FORMAT_R8G8B8A8_UNORM) return;
     (void)format;
 
-    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
+    if (RLVK.frameActive || RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
 
     // Read back level 0
     unsigned char *level0 = (unsigned char *)RL_MALLOC((size_t)w*h*4);
-    vk.CopyImageToMemoryEXT(VKRL.device,
+    vk.CopyImageToMemoryEXT(RLVK.device,
         &(VkCopyImageToMemoryInfoEXT){
             VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
             .srcImage       = t->image,
@@ -3351,10 +3374,10 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     { int mw = w, mh = h; while (mw > 1 || mh > 1) { mw = (mw > 1) ? mw/2 : 1; mh = (mh > 1) ? mh/2 : 1; mipCount++; } }
 
     // Recreate the image with the full chain
-    vkDestroyImageView(VKRL.device, t->view, VK_ALLOC);
-    vkDestroyImage(VKRL.device, t->image, VK_ALLOC);
-    vkFreeMemory(VKRL.device, t->memory, VK_ALLOC);
-    VK_CHECK(vkCreateImage(VKRL.device,
+    vkDestroyImageView(RLVK.device, t->view, RLVK_ALLOC);
+    vkDestroyImage(RLVK.device, t->image, RLVK_ALLOC);
+    vkFreeMemory(RLVK.device, t->memory, RLVK_ALLOC);
+    RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType     = VK_IMAGE_TYPE_2D,
@@ -3366,17 +3389,17 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
             .tiling        = VK_IMAGE_TILING_OPTIMAL,
             .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        }, VK_ALLOC, &t->image));
+        }, RLVK_ALLOC, &t->image));
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(VKRL.device, t->image, &req);
-    VK_CHECK(vkAllocateMemory(VKRL.device,
+    vkGetImageMemoryRequirements(RLVK.device, t->image, &req);
+    RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize  = req.size,
-            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-        }, VK_ALLOC, &t->memory));
-    VK_CHECK(vkBindImageMemory(VKRL.device, t->image, t->memory, 0));
-    vk.TransitionImageLayoutEXT(VKRL.device, 1,
+            .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        }, RLVK_ALLOC, &t->memory));
+    RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfoEXT){
             VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
             .image            = t->image,
@@ -3390,7 +3413,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     int sw = w, sh = h;
     for (int level = 0; level < mipCount; level++)
     {
-        vk.CopyMemoryToImageEXT(VKRL.device,
+        vk.CopyMemoryToImageEXT(RLVK.device,
             &(VkCopyMemoryToImageInfoEXT){
                 VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
                 .dstImage       = t->image,
@@ -3425,20 +3448,20 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     }
     RL_FREE(src);
 
-    VK_CHECK(vkCreateImageView(VKRL.device,
+    RLVK_CHECK(vkCreateImageView(RLVK.device,
         &(VkImageViewCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image            = t->image,
             .viewType         = VK_IMAGE_VIEW_TYPE_2D,
             .format           = t->format,
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)mipCount, 0, 1 },
-        }, VK_ALLOC, &t->view));
+        }, RLVK_ALLOC, &t->view));
 
     // Sampler maxLod must cover the new chain (filters unchanged until SetTextureFilter)
     t->mipCount = mipCount;
     t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    vkDestroySampler(VKRL.device, t->sampler, VK_ALLOC);
-    VK_CHECK(vkCreateSampler(VKRL.device,
+    vkDestroySampler(RLVK.device, t->sampler, RLVK_ALLOC);
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .magFilter    = t->magFilter,
@@ -3448,27 +3471,27 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
             .addressModeV = t->wrapT,
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
             .maxLod       = (float)mipCount,
-        }, VK_ALLOC, &t->sampler));
+        }, RLVK_ALLOC, &t->sampler));
 
     if (mipmaps) *mipmaps = mipCount;
-    TRACELOG(RL_LOG_INFO, "VKRL: [ID %u] mipmaps generated (%d levels)", id, mipCount);
+    TRACELOG(RL_LOG_INFO, "RLVK: [ID %u] mipmaps generated (%d levels)", id, mipCount);
 }
 
 void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
 {
-    if (id == 0 || id >= VKRL_MAX_TEXTURE_SLOTS) return NULL;
-    VkRlTextureSlot *t = &VKRL.textureSlots[id];
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS) return NULL;
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[id];
     if (!t->image) return NULL;
 
     // The texture was loaded as RGBA when the rl format was RGB (3-channel expansion), so read
     // back 4 channels and repack when the caller expects RGB
     bool expanded = (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8) && (t->format == VK_FORMAT_R8G8B8A8_UNORM);
     size_t pixels = (size_t)width*height;
-    size_t gpuBytes = expanded ? pixels*4 : (size_t)vkPixelDataSize(width, height, format);
+    size_t gpuBytes = expanded ? pixels*4 : (size_t)rlvk_pixel_data_size(width, height, format);
     void *gpuData = RL_MALLOC(gpuBytes);
 
-    if (VKRL.frameActive || VKRL.frameCounter > 0) vkDeviceWaitIdle(VKRL.device);
-    vk.CopyImageToMemoryEXT(VKRL.device,
+    if (RLVK.frameActive || RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    vk.CopyImageToMemoryEXT(RLVK.device,
         &(VkCopyImageToMemoryInfoEXT){
             VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
             .srcImage       = t->image,
@@ -3499,37 +3522,37 @@ void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
 unsigned char *rlReadScreenPixels(int width, int height)
 {
     (void)width; (void)height;
-    if (!isGpuReady || !VKRL.swapchain) return NULL;
+    if (!isGpuReady || !RLVK.swapchain) return NULL;
     // (MSAA: the resolve into the swapchain image happens at CmdEndRendering below)
     // A frame with no draws never opened the render scope: open it now (clears to the current
     // clear color) so reading back an empty frame returns the cleared backbuffer, like glReadPixels
-    if (!VKRL.frameActive) vkBeginFrame();
-    if (!VKRL.frameActive) return NULL;
+    if (!RLVK.frameActive) rlvk_begin_frame();
+    if (!RLVK.frameActive) return NULL;
 
-    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb  = VKRL.cmdBufs[fi];
-    uint32_t imageIndex = VKRL.currentImageIndex;
-    VkImage img         = VKRL.swapchainImages[imageIndex];
-    uint32_t w = VKRL.swapchainExtent.width, h = VKRL.swapchainExtent.height;
+    uint32_t fi         = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb  = RLVK.cmdBufs[fi];
+    uint32_t imageIndex = RLVK.currentImageIndex;
+    VkImage img         = RLVK.swapchainImages[imageIndex];
+    uint32_t w = RLVK.swapchainExtent.width, h = RLVK.swapchainExtent.height;
     VkDeviceSize sizeBytes = (VkDeviceSize)w*h*4;
 
     // Transient host-visible readback buffer
     VkBuffer rbBuf = VK_NULL_HANDLE; VkDeviceMemory rbMem = VK_NULL_HANDLE; void *rbMapped = NULL;
-    VK_CHECK(vkCreateBuffer(VKRL.device, &(VkBufferCreateInfo){
+    RLVK_CHECK(vkCreateBuffer(RLVK.device, &(VkBufferCreateInfo){
         VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = sizeBytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
-        VK_ALLOC, &rbBuf));
-    VkMemoryRequirements req; vkGetBufferMemoryRequirements(VKRL.device, rbBuf, &req);
-    VK_CHECK(vkAllocateMemory(VKRL.device, &(VkMemoryAllocateInfo){
+        RLVK_ALLOC, &rbBuf));
+    VkMemoryRequirements req; vkGetBufferMemoryRequirements(RLVK.device, rbBuf, &req);
+    RLVK_CHECK(vkAllocateMemory(RLVK.device, &(VkMemoryAllocateInfo){
         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
-        .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits,
+        .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) },
-        VK_ALLOC, &rbMem));
-    vkBindBufferMemory(VKRL.device, rbBuf, rbMem, 0);
-    vkMapMemory(VKRL.device, rbMem, 0, sizeBytes, 0, &rbMapped);
+        RLVK_ALLOC, &rbMem));
+    vkBindBufferMemory(RLVK.device, rbBuf, rbMem, 0);
+    vkMapMemory(RLVK.device, rbMem, 0, sizeBytes, 0, &rbMapped);
 
     vk.CmdEndRendering(cb);
-    vkFinishSwapchainImage(cb);   // resolve (MSAA, sRGB-correct) or flip-blit into the swapchain
+    rlvk_finish_swapchain_image(cb);   // resolve (MSAA, sRGB-correct) or flip-blit into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -3559,29 +3582,29 @@ unsigned char *rlReadScreenPixels(int width, int height)
 
     vk.EndCommandBuffer(cb);
 
-    vk.QueueSubmit2(VKRL.graphicsQueue, 1, &(VkSubmitInfo2){
+    vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
         VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount   = 1, .pWaitSemaphoreInfos = &(VkSemaphoreSubmitInfo){
-            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = VKRL.acquireSemaphores[fi],
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = RLVK.acquireSemaphores[fi],
             .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
         .commandBufferInfoCount   = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb },
         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &(VkSemaphoreSubmitInfo){
-            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = VKRL.renderSemaphores[imageIndex],
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = RLVK.renderSemaphores[imageIndex],
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } },
-        VKRL.frameFences[fi]);
+        RLVK.frameFences[fi]);
 
-    vk.QueuePresentKHR(VKRL.graphicsQueue, &(VkPresentInfoKHR){
+    vk.QueuePresentKHR(RLVK.graphicsQueue, &(VkPresentInfoKHR){
         VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &VKRL.renderSemaphores[imageIndex],
-        .swapchainCount = 1, .pSwapchains = &VKRL.swapchain, .pImageIndices = &imageIndex });
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &RLVK.renderSemaphores[imageIndex],
+        .swapchainCount = 1, .pSwapchains = &RLVK.swapchain, .pImageIndices = &imageIndex });
 
-    vkWaitForFences(VKRL.device, 1, &VKRL.frameFences[fi], VK_TRUE, UINT64_MAX);
+    vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[fi], VK_TRUE, UINT64_MAX);
 
     // Return RGBA (raylib PIXELFORMAT_UNCOMPRESSED_R8G8B8A8). Swap R/B if the swapchain is BGRA.
     unsigned char *out = (unsigned char *)RL_MALLOC((size_t)w*h*4);
     const unsigned char *src = (const unsigned char *)rbMapped;
-    bool bgra = (VKRL.swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM) || (VKRL.swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB);
+    bool bgra = (RLVK.swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM) || (RLVK.swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB);
     for (size_t i = 0; i < (size_t)w*h; i++)
     {
         out[i*4 + 0] = bgra ? src[i*4 + 2] : src[i*4 + 0];
@@ -3590,31 +3613,30 @@ unsigned char *rlReadScreenPixels(int width, int height)
         out[i*4 + 3] = 255;   // opaque, like rlgl's rlReadScreenPixels (backbuffer alpha is not retrieved)
     }
 
-    vkUnmapMemory(VKRL.device, rbMem);
-    vkDestroyBuffer(VKRL.device, rbBuf, VK_ALLOC);
-    vkFreeMemory(VKRL.device, rbMem, VK_ALLOC);
+    vkUnmapMemory(RLVK.device, rbMem);
+    vkDestroyBuffer(RLVK.device, rbBuf, RLVK_ALLOC);
+    vkFreeMemory(RLVK.device, rbMem, RLVK_ALLOC);
 
-    VKRL.frameActive   = false;
-    VKRL.frameConsumed = true;
-    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameREADBACK fc=%llu", (unsigned long long)VKRL.frameCounter);
+    RLVK.frameActive   = false;
+    RLVK.frameConsumed = true;
+    if (getenv("RLVK_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameREADBACK fc=%llu", (unsigned long long)RLVK.frameCounter);
     return out;
 }
 
-//==================================================================================
-// Module Functions Definition - Framebuffers
-//==================================================================================
+// Framebuffer management (fbo)
+//-----------------------------------------------------------------------------------------
 
 unsigned int rlLoadFramebuffer(void)
 {
-    uint32_t slot = vkAllocFramebufferSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
+    uint32_t slot = rlvk_alloc_framebuffer_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
     return slot;
 }
 
 void rlFramebufferAttach(unsigned int fb, unsigned int texId, int attachType, int texType, int mipLevel)
 {
-    if (fb == 0 || fb >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
-    VkRlFramebufferSlot *f = &VKRL.fbSlots[fb];
+    if (fb == 0 || fb >= RLVK_MAX_FRAMEBUFFER_SLOTS) return;
+    rlvk_framebuffer_slot_t *f = &RLVK.fbSlots[fb];
     (void)texType; (void)mipLevel;
 
     if (attachType >= RL_ATTACHMENT_COLOR_CHANNEL0 && attachType <= RL_ATTACHMENT_COLOR_CHANNEL7)
@@ -3629,39 +3651,38 @@ void rlFramebufferAttach(unsigned int fb, unsigned int texId, int attachType, in
 
 bool rlFramebufferComplete(unsigned int fb)
 {
-    if (fb == 0 || fb >= VKRL_MAX_FRAMEBUFFER_SLOTS) return false;
-    VkRlFramebufferSlot *f = &VKRL.fbSlots[fb];
+    if (fb == 0 || fb >= RLVK_MAX_FRAMEBUFFER_SLOTS) return false;
+    rlvk_framebuffer_slot_t *f = &RLVK.fbSlots[fb];
     rlDisableFramebuffer();   // rlgl unbinds the framebuffer after the completeness check
     return f->inUse && (f->colorCount > 0 || f->hasDepth);
 }
 
 void rlUnloadFramebuffer(unsigned int fb)
 {
-    if (fb == 0 || fb >= VKRL_MAX_FRAMEBUFFER_SLOTS) return;
-    memset(&VKRL.fbSlots[fb], 0, sizeof(VkRlFramebufferSlot));
+    if (fb == 0 || fb >= RLVK_MAX_FRAMEBUFFER_SLOTS) return;
+    memset(&RLVK.fbSlots[fb], 0, sizeof(rlvk_framebuffer_slot_t));
 }
 
 void rlCopyFramebuffer(int x, int y, int w, int h, int f, void *p) { (void)x;(void)y;(void)w;(void)h;(void)f;(void)p; }
 void rlResizeFramebuffer(int w, int h)                              { (void)w;(void)h; }
 
-//==================================================================================
-// Module Functions Definition - Shaders (VkShaderEXT, no VkPipeline)
-//==================================================================================
+// Shaders management (VkShaderEXT shader objects, no VkPipeline)
+//-----------------------------------------------------------------------------------------
 
 unsigned int rlLoadShader(const char *code, int type)
 {
-    if (!isGpuReady || !code) return VKRL_INVALID_SLOT;
-    uint32_t slot = vkAllocShaderSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
+    if (!isGpuReady || !code) return RLVK_INVALID_SLOT;
+    uint32_t slot = rlvk_alloc_shader_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
 
     // Detect SPIR-V vs GLSL by magic number. GLSL compilation needs glslang/shaderc;
     // the initial accepts SPIR-V only.
     bool isSpirv = (code[0] == 0x03 && code[1] == 0x02 && code[2] == 0x23 && code[3] == 0x07);
     if (!isSpirv)
     {
-        TRACELOG(RL_LOG_ERROR, "VKRL: rlLoadShader received GLSL but glslang is not yet integrated");
-        VKRL.shaderSlots[slot].inUse = false;
-        return VKRL_INVALID_SLOT;
+        TRACELOG(RL_LOG_ERROR, "RLVK: rlLoadShader received GLSL but glslang is not yet integrated");
+        RLVK.shaderSlots[slot].inUse = false;
+        return RLVK_INVALID_SLOT;
     }
 
     // TODO(vk): vkCreateShadersEXT, single-stage, unlinked. Linked variants are constructed
@@ -3673,17 +3694,17 @@ unsigned int rlLoadShader(const char *code, int type)
 unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 {
     if (!isGpuReady) return 0;
-    if (!VKRL.shadercCompiler)
+    if (!RLVK.shadercCompiler)
     {
-        TRACELOG(RL_LOG_WARNING, "VKRL: custom shaders need shaderc_shared.dll (not found) — using default shader");
-        return VKRL.defaultShaderSlot;
+        TRACELOG(RL_LOG_WARNING, "RLVK: custom shaders need shaderc_shared.dll (not found) - using default shader");
+        return RLVK.defaultShaderSlot;
     }
     if (!vsCode) vsCode = rlvkDefaultVShaderCode;
     if (!fsCode) fsCode = rlvkDefaultFShaderCode;
 
     // Rename identifiers Vulkan GLSL reserves (GL 330 allows them)
-    char *sanVs = vkSanitizeGlsl(vsCode);
-    char *sanFs = vkSanitizeGlsl(fsCode);
+    char *sanVs = rlvk_sanitize_glsl(vsCode);
+    char *sanFs = rlvk_sanitize_glsl(fsCode);
     if (sanVs) vsCode = sanVs;
     if (sanFs) fsCode = sanFs;
 
@@ -3692,65 +3713,65 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     // equals GL's bottom-left window y numerically.
 
     uint32_t *vsSpv = NULL, *fsSpv = NULL; size_t vsWords = 0, fsWords = 0;
-    bool vsOk = vkCompileGlsl(vsCode, 0, &vsSpv, &vsWords);
-    bool fsOk = vsOk && vkCompileGlsl(fsCode, 1, &fsSpv, &fsWords);
+    bool vsOk = rlvk_compile_glsl(vsCode, 0, &vsSpv, &vsWords);
+    bool fsOk = vsOk && rlvk_compile_glsl(fsCode, 1, &fsSpv, &fsWords);
     if (sanVs) RL_FREE(sanVs);
     if (sanFs) RL_FREE(sanFs);
-    if (!fsOk) { if (vsSpv) RL_FREE(vsSpv); return VKRL.defaultShaderSlot; }
+    if (!fsOk) { if (vsSpv) RL_FREE(vsSpv); return RLVK.defaultShaderSlot; }
 
     // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), reflect the
     // VS, then rewrite the FS's input locations to match the VS outputs BY NAME (GL link rules)
-    vkCanonicalizeInputLocations(vsSpv, vsWords);
-    VkRlSpvReflection vsRef, fsRef;
-    vkReflectSpv(vsSpv, vsWords, &vsRef);
-    vkMatchStageInterface(&fsSpv, &fsWords, &vsRef);
-    vkReflectSpv(fsSpv, fsWords, &fsRef);
+    rlvk_canonicalize_input_locations(vsSpv, vsWords);
+    rlvk_spv_reflection_t vsRef, fsRef;
+    rlvk_reflect_spv(vsSpv, vsWords, &vsRef);
+    rlvk_match_stage_interface(&fsSpv, &fsWords, &vsRef);
+    rlvk_reflect_spv(fsSpv, fsWords, &fsRef);
 
     // Linked VS + FS shader objects against the shared pipeline layout
     VkPushConstantRange pcRange = {
-        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkRlPushConstants) };
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rlvk_push_constants_t) };
     VkShaderCreateInfoEXT infos[2] = {
         { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
           .stage = VK_SHADER_STAGE_VERTEX_BIT, .nextStage = VK_SHADER_STAGE_FRAGMENT_BIT,
           .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT, .codeSize = vsWords*4, .pCode = vsSpv, .pName = "main",
-          .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+          .setLayoutCount = 1, .pSetLayouts = &RLVK.bindlessLayout,
           .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
         { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
           .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
           .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT, .codeSize = fsWords*4, .pCode = fsSpv, .pName = "main",
-          .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+          .setLayoutCount = 1, .pSetLayouts = &RLVK.bindlessLayout,
           .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
     };
     VkShaderEXT shaders[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-    VkResult r = vk.CreateShadersEXT(VKRL.device, 2, infos, VK_ALLOC, shaders);
+    VkResult r = vk.CreateShadersEXT(RLVK.device, 2, infos, RLVK_ALLOC, shaders);
     RL_FREE(vsSpv); RL_FREE(fsSpv);
     if (r != VK_SUCCESS)
     {
-        TRACELOG(RL_LOG_WARNING, "VKRL: vkCreateShadersEXT (custom shader) => %d", (int)r);
-        return VKRL.defaultShaderSlot;
+        TRACELOG(RL_LOG_WARNING, "RLVK: vkCreateShadersEXT (custom shader) => %d", (int)r);
+        return RLVK.defaultShaderSlot;
     }
 
-    uint32_t slot = vkAllocShaderSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL.defaultShaderSlot;
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[slot];
+    uint32_t slot = rlvk_alloc_shader_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK.defaultShaderSlot;
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[slot];
     sh->vert = shaders[0];
     sh->frag = shaders[1];
     for (int i = 0; i < RL_MAX_SHADER_LOCATIONS; i++) sh->locs[i] = -1;
-    for (int i = 0; i < VKRL_MAX_TEXTURE_UNITS; i++) { sh->bindingUnit[i] = i; sh->bindingTexture[i] = 0; }
-    for (int i = 0; i < VKRL_ATTRIB_COUNT; i++) sh->attribLocs[i] = -1;
+    for (int i = 0; i < RLVK_MAX_TEXTURE_UNITS; i++) { sh->bindingUnit[i] = i; sh->bindingTexture[i] = 0; }
+    for (int i = 0; i < RLVK_ATTRIB_COUNT; i++) sh->attribLocs[i] = -1;
 
     // Merge the two stages' reflections into one uniform table ("location" = table index)
-    sh->uniforms = (VkRlUniform *)RL_CALLOC(VKRL_MAX_SHADER_UNIFORMS, sizeof(VkRlUniform));
+    sh->uniforms = (rlvk_uniform_t *)RL_CALLOC(RLVK_MAX_SHADER_UNIFORMS, sizeof(rlvk_uniform_t));
     sh->uniformCount = 0;
     for (int stage = 0; stage < 2; stage++)
     {
-        VkRlSpvReflection *ref = stage ? &fsRef : &vsRef;
+        rlvk_spv_reflection_t *ref = stage ? &fsRef : &vsRef;
         for (int m = 0; m < ref->memberCount; m++)
         {
             int found = -1;
             for (int u = 0; u < sh->uniformCount; u++)
                 if (strcmp(sh->uniforms[u].name, ref->members[m].name) == 0) { found = u; break; }
-            if (found < 0 && sh->uniformCount < VKRL_MAX_SHADER_UNIFORMS)
+            if (found < 0 && sh->uniformCount < RLVK_MAX_SHADER_UNIFORMS)
             {
                 found = sh->uniformCount++;
                 strncpy(sh->uniforms[found].name, ref->members[m].name, 63);
@@ -3763,7 +3784,7 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
             int found = -1;
             for (int u = 0; u < sh->uniformCount; u++)
                 if (strcmp(sh->uniforms[u].name, ref->samplers[sm].name) == 0) { found = u; break; }
-            if (found < 0 && sh->uniformCount < VKRL_MAX_SHADER_UNIFORMS)
+            if (found < 0 && sh->uniformCount < RLVK_MAX_SHADER_UNIFORMS)
             {
                 found = sh->uniformCount++;
                 strncpy(sh->uniforms[found].name, ref->samplers[sm].name, 63);
@@ -3776,7 +3797,7 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     // Vertex attribute locations by canonical raylib name
     for (int a = 0; a < vsRef.inputCount; a++)
     {
-        int c = vkCanonicalAttribIndex(vsRef.inputs[a].name);
+        int c = rlvk_canonical_attrib_index(vsRef.inputs[a].name);
         if (c >= 0) sh->attribLocs[c] = vsRef.inputs[a].location;
     }
 
@@ -3787,7 +3808,7 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     sh->fsStage = sh->fsBlockSize ? (unsigned char *)RL_CALLOC(1, sh->fsBlockSize) : NULL;
     sh->usesUbo = true;
 
-    TRACELOG(RL_LOG_INFO, "VKRL: [ID %u] shader program compiled (%d uniforms, VS block %uB at %u, FS block %uB at %u)",
+    TRACELOG(RL_LOG_INFO, "RLVK: [ID %u] shader program compiled (%d uniforms, VS block %uB at %u, FS block %uB at %u)",
         slot, sh->uniformCount, sh->vsBlockSize, vsRef.blockBinding, sh->fsBlockSize, fsRef.blockBinding);
     return slot;
 }
@@ -3795,45 +3816,45 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 // Compile the STOCK raylib default shader at runtime (uniform reflection => full glUniform
 // semantics + custom-shader support). Falls back to the embedded SPIR-V default when shaderc
 // is unavailable.
-static void vkInitRuntimeDefaultShader(void)
+static void rlvk_init_runtime_default_shader(void)
 {
-    if (!vkLoadShaderc())
+    if (!rlvk_load_shaderc())
     {
-        TRACELOG(RL_LOG_INFO, "VKRL: shaderc_shared.dll not found — embedded default shader only (no custom shaders)");
+        TRACELOG(RL_LOG_INFO, "RLVK: shaderc_shared.dll not found - embedded default shader only (no custom shaders)");
         return;
     }
     unsigned int slot = rlLoadShaderProgram(NULL, NULL);
-    if (slot == 0 || slot == VKRL.defaultShaderSlot) return;   // compile failed, keep fallback
+    if (slot == 0 || slot == RLVK.defaultShaderSlot) return;   // compile failed, keep fallback
 
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[slot];
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[slot];
     int *L = sh->locs;
-    L[SHADER_LOC_VERTEX_POSITION]   = sh->attribLocs[VKRL_ATTRIB_POSITION];
-    L[SHADER_LOC_VERTEX_TEXCOORD01] = sh->attribLocs[VKRL_ATTRIB_TEXCOORD];
-    L[SHADER_LOC_VERTEX_NORMAL]     = sh->attribLocs[VKRL_ATTRIB_NORMAL];
-    L[SHADER_LOC_VERTEX_COLOR]      = sh->attribLocs[VKRL_ATTRIB_COLOR];
+    L[SHADER_LOC_VERTEX_POSITION]   = sh->attribLocs[RLVK_ATTRIB_POSITION];
+    L[SHADER_LOC_VERTEX_TEXCOORD01] = sh->attribLocs[RLVK_ATTRIB_TEXCOORD];
+    L[SHADER_LOC_VERTEX_NORMAL]     = sh->attribLocs[RLVK_ATTRIB_NORMAL];
+    L[SHADER_LOC_VERTEX_COLOR]      = sh->attribLocs[RLVK_ATTRIB_COLOR];
     L[SHADER_LOC_MATRIX_MVP]        = rlGetLocationUniform(slot, "mvp");
     L[SHADER_LOC_COLOR_DIFFUSE]     = rlGetLocationUniform(slot, "colDiffuse");
     L[SHADER_LOC_MAP_DIFFUSE]       = rlGetLocationUniform(slot, "texture0");
 
-    VKRL.defaultShaderSlot       = slot;
-    VKRL.defaultShaderLocs       = L;
-    VKRL.State.currentShaderSlot = slot;
-    VKRL.State.activeShaderSlot  = slot;
-    VKRL.State.currentShaderLocs = L;
-    TRACELOG(RL_LOG_INFO, "VKRL: default shader compiled from stock raylib GLSL (runtime path active)");
+    RLVK.defaultShaderSlot       = slot;
+    RLVK.defaultShaderLocs       = L;
+    RLVK.State.currentShaderSlot = slot;
+    RLVK.State.activeShaderSlot  = slot;
+    RLVK.State.currentShaderLocs = L;
+    TRACELOG(RL_LOG_INFO, "RLVK: default shader compiled from stock raylib GLSL (runtime path active)");
 }
 
-unsigned int rlLoadShaderProgramEx(unsigned int vsId, unsigned int fsId)        { (void)vsId;(void)fsId; return VKRL_INVALID_SLOT; }
-unsigned int rlLoadShaderProgramCompute(unsigned int csId)                       { (void)csId; return VKRL_INVALID_SLOT; }
+unsigned int rlLoadShaderProgramEx(unsigned int vsId, unsigned int fsId)        { (void)vsId;(void)fsId; return RLVK_INVALID_SLOT; }
+unsigned int rlLoadShaderProgramCompute(unsigned int csId)                       { (void)csId; return RLVK_INVALID_SLOT; }
 
 void rlUnloadShader(unsigned int id)
 {
-    if (id == 0 || id >= VKRL_MAX_SHADER_SLOTS) return;
-    VkRlShaderSlot *s = &VKRL.shaderSlots[id];
+    if (id == 0 || id >= RLVK_MAX_SHADER_SLOTS) return;
+    rlvk_shader_slot_t *s = &RLVK.shaderSlots[id];
     if (!s->inUse) return;
-    if (s->vert && vk.DestroyShaderEXT) vk.DestroyShaderEXT(VKRL.device, s->vert, VK_ALLOC);
-    if (s->frag && vk.DestroyShaderEXT) vk.DestroyShaderEXT(VKRL.device, s->frag, VK_ALLOC);
-    if (s->comp && vk.DestroyShaderEXT) vk.DestroyShaderEXT(VKRL.device, s->comp, VK_ALLOC);
+    if (s->vert && vk.DestroyShaderEXT) vk.DestroyShaderEXT(RLVK.device, s->vert, RLVK_ALLOC);
+    if (s->frag && vk.DestroyShaderEXT) vk.DestroyShaderEXT(RLVK.device, s->frag, RLVK_ALLOC);
+    if (s->comp && vk.DestroyShaderEXT) vk.DestroyShaderEXT(RLVK.device, s->comp, RLVK_ALLOC);
     s->vert = s->frag = s->comp = VK_NULL_HANDLE;
     s->inUse = false;
 }
@@ -3841,26 +3862,26 @@ void rlUnloadShaderProgram(unsigned int id) { rlUnloadShader(id); }
 
 int rlGetLocationUniform(unsigned int id, const char *name)
 {
-    if (id == 0 || id >= VKRL_MAX_SHADER_SLOTS || !name) return -1;
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[id];
+    if (id == 0 || id >= RLVK_MAX_SHADER_SLOTS || !name) return -1;
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[id];
     for (int i = 0; i < sh->uniformCount; i++)
         if (strcmp(sh->uniforms[i].name, name) == 0) return i;
     return -1;
 }
 int rlGetLocationAttrib(unsigned int id, const char *name)
 {
-    if (id == 0 || id >= VKRL_MAX_SHADER_SLOTS || !name) return -1;
-    int c = vkCanonicalAttribIndex(name);
-    return (c >= 0) ? VKRL.shaderSlots[id].attribLocs[c] : -1;
+    if (id == 0 || id >= RLVK_MAX_SHADER_SLOTS || !name) return -1;
+    int c = rlvk_canonical_attrib_index(name);
+    return (c >= 0) ? RLVK.shaderSlots[id].attribLocs[c] : -1;
 }
 
 void rlSetUniform(int loc, const void *value, int uniformType, int count)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     if (!sh->usesUbo)
     {
         // Embedded fallback shader: capture DrawMesh's colDiffuse (push-constant path)
-        if (loc == VKRL_ULOC_COLDIFFUSE && value) memcpy(VKRL.State.meshColDiffuse, value, sizeof(float)*4);
+        if (loc == RLVK_ULOC_COLDIFFUSE && value) memcpy(RLVK.State.meshColDiffuse, value, sizeof(float)*4);
         return;
     }
     if (loc < 0 || loc >= sh->uniformCount || !value) return;
@@ -3871,7 +3892,7 @@ void rlSetUniform(int loc, const void *value, int uniformType, int count)
         (uniformType == RL_SHADER_UNIFORM_INT || uniformType == RL_SHADER_UNIFORM_SAMPLER2D))
     {
         int b = sh->uniforms[loc].samplerBinding;
-        if (b >= 0 && b < VKRL_MAX_TEXTURE_UNITS) sh->bindingUnit[b] = *(const int *)value;
+        if (b >= 0 && b < RLVK_MAX_TEXTURE_UNITS) sh->bindingUnit[b] = *(const int *)value;
         return;
     }
 
@@ -3886,17 +3907,17 @@ void rlSetUniform(int loc, const void *value, int uniformType, int count)
         {
             // glUniform1i on a sampler: associates the sampler's binding with a GL texture unit
             int b = sh->uniforms[loc].samplerBinding;
-            if (b >= 0 && b < VKRL_MAX_TEXTURE_UNITS) sh->bindingUnit[b] = *(const int *)value;
+            if (b >= 0 && b < RLVK_MAX_TEXTURE_UNITS) sh->bindingUnit[b] = *(const int *)value;
             return;
         }
         default: return;
     }
 
-    if (count <= 1) vkShaderWriteUniform(sh, loc, value, elemBytes);
+    if (count <= 1) rlvk_shader_write_uniform(sh, loc, value, elemBytes);
     else
     {
         // std140 array stride is 16 for scalar/vec2/vec3/vec4 elements; source data is packed
-        VkRlUniform *u = &sh->uniforms[loc];
+        rlvk_uniform_t *u = &sh->uniforms[loc];
         for (int i = 0; i < count; i++)
         {
             const unsigned char *src = (const unsigned char *)value + (size_t)i*elemBytes;
@@ -3907,23 +3928,23 @@ void rlSetUniform(int loc, const void *value, int uniformType, int count)
 }
 void rlSetUniformMatrix(int loc, Matrix mat)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     if (!sh->usesUbo)
     {
-        if (loc == VKRL_ULOC_MVP) VKRL.State.meshMVP = mat;   // fallback DrawMesh capture
+        if (loc == RLVK_ULOC_MVP) RLVK.State.meshMVP = mat;   // fallback DrawMesh capture
         return;
     }
     // rlMatrixToFloat order (column-major) == std140 mat4 memory layout
     float f[16] = {
         mat.m0, mat.m1, mat.m2, mat.m3, mat.m4, mat.m5, mat.m6, mat.m7,
         mat.m8, mat.m9, mat.m10, mat.m11, mat.m12, mat.m13, mat.m14, mat.m15 };
-    vkShaderWriteUniform(sh, loc, f, sizeof(f));
+    rlvk_shader_write_uniform(sh, loc, f, sizeof(f));
 }
 void rlSetUniformMatrices(int loc, const Matrix *mat, int count)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount || !mat) return;
-    VkRlUniform *u = &sh->uniforms[loc];
+    rlvk_uniform_t *u = &sh->uniforms[loc];
     for (int i = 0; i < count; i++)
     {
         float f[16] = {
@@ -3935,15 +3956,15 @@ void rlSetUniformMatrices(int loc, const Matrix *mat, int count)
 }
 void rlSetUniformSampler(int loc, unsigned int textureId)
 {
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     if (!sh->usesUbo || loc < 0 || loc >= sh->uniformCount) return;
     int b = sh->uniforms[loc].samplerBinding;
-    if (b < 0 || b >= VKRL_MAX_TEXTURE_UNITS) return;
+    if (b < 0 || b >= RLVK_MAX_TEXTURE_UNITS) return;
 
     // Some callers pass a texture UNIT index (rlSetUniformSampler(loc, 1) after binding at unit 1
-    // — GL resolves this by binding-model coincidence): a small value naming a unit that has a
+    // - GL resolves this by binding-model coincidence): a small value naming a unit that has a
     // texture bound aliases that unit LIVE. Anything else is a texture id, bound directly.
-    if (textureId >= 1 && textureId <= 4 && VKRL.State.activeTextureSlots[textureId] != 0)
+    if (textureId >= 1 && textureId <= 4 && RLVK.State.activeTextureSlots[textureId] != 0)
     {
         sh->bindingUnit[b] = (int)textureId;
         sh->bindingTexture[b] = 0;
@@ -3956,29 +3977,28 @@ void rlSetUniformSampler(int loc, unsigned int textureId)
 
 void rlSetShader(unsigned int id, int *locs)
 {
-    uint32_t slot = (id == 0) ? VKRL.defaultShaderSlot : id;
-    if (VKRL.State.currentShaderSlot != slot) rlDrawRenderBatch(VKRL.currentBatch);   // flush old-shader geometry (mirrors rlgl)
-    if (locs && id != 0 && id < VKRL_MAX_SHADER_SLOTS)
-        memcpy(VKRL.shaderSlots[id].locs, locs, sizeof(int)*RL_MAX_SHADER_LOCATIONS);
-    VKRL.State.currentShaderSlot = slot;
-    VKRL.State.activeShaderSlot  = slot;
-    VKRL.State.currentShaderLocs = (id != 0 && id < VKRL_MAX_SHADER_SLOTS) ?
-        VKRL.shaderSlots[id].locs : VKRL.defaultShaderLocs;
+    uint32_t slot = (id == 0) ? RLVK.defaultShaderSlot : id;
+    if (RLVK.State.currentShaderSlot != slot) rlDrawRenderBatch(RLVK.currentBatch);   // flush old-shader geometry (mirrors rlgl)
+    if (locs && id != 0 && id < RLVK_MAX_SHADER_SLOTS)
+        memcpy(RLVK.shaderSlots[id].locs, locs, sizeof(int)*RL_MAX_SHADER_LOCATIONS);
+    RLVK.State.currentShaderSlot = slot;
+    RLVK.State.activeShaderSlot  = slot;
+    RLVK.State.currentShaderLocs = (id != 0 && id < RLVK_MAX_SHADER_SLOTS) ?
+        RLVK.shaderSlots[id].locs : RLVK.defaultShaderLocs;
 }
 
-//==================================================================================
-// Module Functions Definition - Compute / SSBO
-//==================================================================================
+// Compute shaders and shader buffer objects (SSBO)
+//-----------------------------------------------------------------------------------------
 
 void rlComputeShaderDispatch(unsigned int gx, unsigned int gy, unsigned int gz)
 { (void)gx;(void)gy;(void)gz; }
 
 unsigned int rlLoadShaderBuffer(unsigned int size, const void *data, int usageHint)
 {
-    if (!isGpuReady) return VKRL_INVALID_SLOT;
-    uint32_t slot = vkAllocBufferSlot();
-    if (slot == VKRL_INVALID_SLOT) return VKRL_INVALID_SLOT;
-    VkRlBufferSlot *b = &VKRL.bufferSlots[slot];
+    if (!isGpuReady) return RLVK_INVALID_SLOT;
+    uint32_t slot = rlvk_alloc_buffer_slot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
+    rlvk_buffer_slot_t *b = &RLVK.bufferSlots[slot];
     b->sizeBytes = size;
     b->usageHint = usageHint;
     // TODO(vk): vkCreateBuffer(STORAGE_BUFFER_BIT | SHADER_DEVICE_ADDRESS_BIT),
@@ -3987,37 +4007,35 @@ unsigned int rlLoadShaderBuffer(unsigned int size, const void *data, int usageHi
     return slot;
 }
 
-void rlUnloadShaderBuffer(unsigned int id)                                                { if (id != 0 && id < VKRL_MAX_BUFFER_SLOTS) VKRL.bufferSlots[id].inUse = false; }
+void rlUnloadShaderBuffer(unsigned int id)                                                { if (id != 0 && id < RLVK_MAX_BUFFER_SLOTS) RLVK.bufferSlots[id].inUse = false; }
 void rlUpdateShaderBuffer(unsigned int id, const void *d, unsigned int s, unsigned int o) { (void)id;(void)d;(void)s;(void)o; }
 void rlBindShaderBuffer  (unsigned int id, unsigned int index)                             { (void)id;(void)index; }
 void rlReadShaderBuffer  (unsigned int id, void *d, unsigned int c, unsigned int o)       { (void)id;(void)d;(void)c;(void)o; }
 void rlCopyShaderBuffer  (unsigned int dst, unsigned int src, unsigned int dOff, unsigned int sOff, unsigned int c)
 { (void)dst;(void)src;(void)dOff;(void)sOff;(void)c; }
-unsigned int rlGetShaderBufferSize(unsigned int id) { return (id < VKRL_MAX_BUFFER_SLOTS) ? VKRL.bufferSlots[id].sizeBytes : 0; }
+unsigned int rlGetShaderBufferSize(unsigned int id) { return (id < RLVK_MAX_BUFFER_SLOTS) ? RLVK.bufferSlots[id].sizeBytes : 0; }
 
 void rlBindImageTexture(unsigned int id, unsigned int idx, int f, bool ro) { (void)id;(void)idx;(void)f;(void)ro; }
 
-//==================================================================================
-// Module Functions Definition - Matrix state getters/setters
-//==================================================================================
+// Matrix state management
+//-----------------------------------------------------------------------------------------
 
-Matrix rlGetMatrixModelview(void)               { return VKRL.State.modelview; }
-Matrix rlGetMatrixProjection(void)              { return VKRL.State.projection; }
-Matrix rlGetMatrixTransform(void)               { return VKRL.State.transform; }
-Matrix rlGetMatrixProjectionStereo(int eye)     { return VKRL.State.projectionStereo[eye & 1]; }
-Matrix rlGetMatrixViewOffsetStereo(int eye)     { return VKRL.State.viewOffsetStereo[eye & 1]; }
+Matrix rlGetMatrixModelview(void)               { return RLVK.State.modelview; }
+Matrix rlGetMatrixProjection(void)              { return RLVK.State.projection; }
+Matrix rlGetMatrixTransform(void)               { return RLVK.State.transform; }
+Matrix rlGetMatrixProjectionStereo(int eye)     { return RLVK.State.projectionStereo[eye & 1]; }
+Matrix rlGetMatrixViewOffsetStereo(int eye)     { return RLVK.State.viewOffsetStereo[eye & 1]; }
 
-void rlSetMatrixProjection(Matrix p)            { VKRL.State.projection = p; }
-void rlSetMatrixModelview (Matrix v)            { VKRL.State.modelview  = v; }
-void rlSetMatrixProjectionStereo(Matrix r, Matrix l) { VKRL.State.projectionStereo[0] = r; VKRL.State.projectionStereo[1] = l; }
-void rlSetMatrixViewOffsetStereo(Matrix r, Matrix l) { VKRL.State.viewOffsetStereo[0] = r; VKRL.State.viewOffsetStereo[1] = l; }
+void rlSetMatrixProjection(Matrix p)            { RLVK.State.projection = p; }
+void rlSetMatrixModelview (Matrix v)            { RLVK.State.modelview  = v; }
+void rlSetMatrixProjectionStereo(Matrix r, Matrix l) { RLVK.State.projectionStereo[0] = r; RLVK.State.projectionStereo[1] = l; }
+void rlSetMatrixViewOffsetStereo(Matrix r, Matrix l) { RLVK.State.viewOffsetStereo[0] = r; RLVK.State.viewOffsetStereo[1] = l; }
 
-//==================================================================================
-// Module Functions Definition - Builtins
-//==================================================================================
+// Default internal resources (default texture, default shader)
+//-----------------------------------------------------------------------------------------
 
 void rlLoadDrawCube(void) {}
-// Draw a fullscreen NDC quad (interleaved pos3+uv2, triangle strip) with the CURRENT shader —
+// Draw a fullscreen NDC quad (interleaved pos3+uv2, triangle strip) with the CURRENT shader -
 // used by post-processing / deferred lighting passes. The quad VBO is created once and cached.
 void rlLoadDrawQuad(void)
 {
@@ -4029,49 +4047,49 @@ void rlLoadDrawQuad(void)
          1.0f, -1.0f, 0.0f,   1.0f, 0.0f,
     };
     static uint32_t quadVbo = 0;
-    if (quadVbo == 0) quadVbo = vkCreateVBO(quadVerts, (int)sizeof(quadVerts), false);
-    if (quadVbo == VKRL_INVALID_SLOT) return;
+    if (quadVbo == 0) quadVbo = rlvk_create_vbo(quadVerts, (int)sizeof(quadVerts), false);
+    if (quadVbo == RLVK_INVALID_SLOT) return;
 
-    vkBeginFrame();
-    if (!VKRL.frameActive) return;
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    rlvk_begin_frame();
+    if (!RLVK.frameActive) return;
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
 
-    vkApplyDrawState(cb);
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[VKRL.State.activeShaderSlot];
+    rlvk_apply_draw_state(cb);
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
     vk.CmdBindShadersEXT(cb, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
         (VkShaderEXT[]){ sh->vert, sh->frag });
 
     // Interleaved pos+uv from one binding, at the shader's reflected locations
     VkVertexInputAttributeDescription2EXT qattrs[2]; uint32_t qn = 0;
-    if (sh->attribLocs[VKRL_ATTRIB_POSITION] >= 0)
+    if (sh->attribLocs[RLVK_ATTRIB_POSITION] >= 0)
         qattrs[qn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0 };
-    if (sh->attribLocs[VKRL_ATTRIB_TEXCOORD] >= 0)
+            .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_POSITION], .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0 };
+    if (sh->attribLocs[RLVK_ATTRIB_TEXCOORD] >= 0)
         qattrs[qn++] = (VkVertexInputAttributeDescription2EXT){ VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
-            .location = (uint32_t)sh->attribLocs[VKRL_ATTRIB_TEXCOORD], .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 3*sizeof(float) };
+            .location = (uint32_t)sh->attribLocs[RLVK_ATTRIB_TEXCOORD], .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 3*sizeof(float) };
     vk.CmdSetVertexInputEXT(cb,
         1, (VkVertexInputBindingDescription2EXT[]){
             { VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = 5*sizeof(float), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 },
         }, qn, qattrs);
     vkCmdBindVertexBuffers(cb, 0, 1,
-        (VkBuffer[]){ VKRL.bufferSlots[quadVbo].buffer }, (VkDeviceSize[]){ 0 });
+        (VkBuffer[]){ RLVK.bufferSlots[quadVbo].buffer }, (VkDeviceSize[]){ 0 });
 
     if (sh->usesUbo)
     {
-        vkBindShaderUbos(cb, sh);
-        vkBindShaderSamplers(cb, sh, true);
+        rlvk_bind_shader_ubos(cb, sh);
+        rlvk_bind_shader_samplers(cb, sh, true);
     }
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
     vk.CmdDraw(cb, 4, 1, 0, 0);
 }
 
-//==================================================================================
-// Internal helpers — Vulkan setup
-//==================================================================================
+//----------------------------------------------------------------------------------
+// Internal Functions Definition - Vulkan initialization and frame lifecycle
+//----------------------------------------------------------------------------------
 
-static bool vkInitInstance(void)
+static bool rlvk_init_instance(void)
 {
     // Surface extensions so the platform layer can create a VkSurfaceKHR (via glfwCreateWindowSurface).
     static const char *instanceExtensions[] = {
@@ -4093,19 +4111,19 @@ static bool vkInitInstance(void)
                 .pApplicationName = "raylib",
                 .apiVersion       = VK_API_VERSION_1_4,
             },
-            .enabledExtensionCount   = COUNT(instanceExtensions),
+            .enabledExtensionCount   = RLVK_COUNTOF(instanceExtensions),
             .ppEnabledExtensionNames = instanceExtensions,
-        }, VK_ALLOC, &VKRL.instance) == VK_SUCCESS;
+        }, RLVK_ALLOC, &RLVK.instance) == VK_SUCCESS;
 }
 
-static bool vkPickPhysicalDevice(void)
+static bool rlvk_pick_physical_device(void)
 {
     uint32_t count = 0;
-    vkEnumeratePhysicalDevices(VKRL.instance, &count, NULL);
+    vkEnumeratePhysicalDevices(RLVK.instance, &count, NULL);
     if (count == 0) return false;
 
     VkPhysicalDevice *devs = (VkPhysicalDevice *)RL_MALLOC(count*sizeof(VkPhysicalDevice));
-    vkEnumeratePhysicalDevices(VKRL.instance, &count, devs);
+    vkEnumeratePhysicalDevices(RLVK.instance, &count, devs);
 
     int bestScore = -1;
     VkPhysicalDevice best = VK_NULL_HANDLE;
@@ -4120,13 +4138,13 @@ static bool vkPickPhysicalDevice(void)
     }
     RL_FREE(devs);
     if (!best) return false;
-    VKRL.physicalDevice = best;
+    RLVK.physicalDevice = best;
 
     // Log the selected device (mirrors the GL backend's device info output)
     VkPhysicalDeviceDriverProperties driverProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
     VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driverProps };
     vkGetPhysicalDeviceProperties2(best, &props2);
-    TRACELOG(RL_LOG_INFO, "VKRL: Vulkan device information:");
+    TRACELOG(RL_LOG_INFO, "RLVK: Vulkan device information:");
     TRACELOG(RL_LOG_INFO, "    > Device:   %s", props2.properties.deviceName);
     TRACELOG(RL_LOG_INFO, "    > Driver:   %s %s", driverProps.driverName, driverProps.driverInfo);
     TRACELOG(RL_LOG_INFO, "    > API:      %u.%u.%u",
@@ -4135,53 +4153,53 @@ static bool vkPickPhysicalDevice(void)
              VK_API_VERSION_PATCH(props2.properties.apiVersion));
 
     // TODO(vk): real queries via vkEnumerateDeviceExtensionProperties + vkGetPhysicalDeviceFeatures2.
-    VKRL.Caps.shaderObject              = true;
-    VKRL.Caps.hostImageCopy             = true;
-    VKRL.Caps.dynamicRenderingLocalRead = true;
-    VKRL.Caps.maxBindlessTextures       = VKRL_BINDLESS_MAX_TEXTURES;
+    RLVK.Caps.shaderObject              = true;
+    RLVK.Caps.hostImageCopy             = true;
+    RLVK.Caps.dynamicRenderingLocalRead = true;
+    RLVK.Caps.maxBindlessTextures       = RLVK_BINDLESS_MAX_TEXTURES;
 
     uint32_t qfCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(best, &qfCount, NULL);
     VkQueueFamilyProperties *qfs = (VkQueueFamilyProperties *)RL_MALLOC(qfCount*sizeof(VkQueueFamilyProperties));
     vkGetPhysicalDeviceQueueFamilyProperties(best, &qfCount, qfs);
-    VKRL.graphicsFamily = UINT32_MAX;
-    VKRL.transferFamily = UINT32_MAX;
+    RLVK.graphicsFamily = UINT32_MAX;
+    RLVK.transferFamily = UINT32_MAX;
     for (uint32_t i = 0; i < qfCount; i++)
     {
-        if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && VKRL.graphicsFamily == UINT32_MAX) VKRL.graphicsFamily = i;
-        if ((qfs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && VKRL.transferFamily == UINT32_MAX) VKRL.transferFamily = i;
+        if ((qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && RLVK.graphicsFamily == UINT32_MAX) RLVK.graphicsFamily = i;
+        if ((qfs[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && RLVK.transferFamily == UINT32_MAX) RLVK.transferFamily = i;
     }
-    if (VKRL.transferFamily == UINT32_MAX) VKRL.transferFamily = VKRL.graphicsFamily;
+    if (RLVK.transferFamily == UINT32_MAX) RLVK.transferFamily = RLVK.graphicsFamily;
     RL_FREE(qfs);
-    return VKRL.graphicsFamily != UINT32_MAX;
+    return RLVK.graphicsFamily != UINT32_MAX;
 }
 
-static bool vkInitLogicalDevice(void)
+static bool rlvk_init_logical_device(void)
 {
-    static const char *deviceExtensions[VKRL_DEV_EXT_COUNT] = {
-        [VKRL_DEV_EXT_SHADER_OBJECT     ] = VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
-        [VKRL_DEV_EXT_HOST_IMAGE_COPY   ] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
-        [VKRL_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
-        [VKRL_DEV_EXT_SAMPLE_LOCATIONS  ] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
-        [VKRL_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+    static const char *deviceExtensions[RLVK_DEV_EXT_COUNT] = {
+        [RLVK_DEV_EXT_SHADER_OBJECT     ] = VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
+        [RLVK_DEV_EXT_HOST_IMAGE_COPY   ] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
+        [RLVK_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+        [RLVK_DEV_EXT_SAMPLE_LOCATIONS  ] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+        [RLVK_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
     };
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo queues[VKRL_QUEUE_COUNT] = {
-        [VKRL_QUEUE_GRAPHICS] = {
+    VkDeviceQueueCreateInfo queues[RLVK_QUEUE_COUNT] = {
+        [RLVK_QUEUE_GRAPHICS] = {
             VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = VKRL.graphicsFamily,
+            .queueFamilyIndex = RLVK.graphicsFamily,
             .queueCount       = 1,
             .pQueuePriorities = &prio,
         },
-        [VKRL_QUEUE_TRANSFER] = {
+        [RLVK_QUEUE_TRANSFER] = {
             VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = VKRL.transferFamily,
+            .queueFamilyIndex = RLVK.transferFamily,
             .queueCount       = 1,
             .pQueuePriorities = &prio,
         },
     };
-    uint32_t queueCount = (VKRL.transferFamily != VKRL.graphicsFamily) ? VKRL_QUEUE_COUNT : 1;
+    uint32_t queueCount = (RLVK.transferFamily != RLVK.graphicsFamily) ? RLVK_QUEUE_COUNT : 1;
 
     // Requested features, declared as a stack chain (innermost first) and linked via pNext.
     // shaderObject is not promoted to 1.4 core, so its feature struct stays in the chain; hostImageCopy
@@ -4239,35 +4257,35 @@ static bool vkInitLogicalDevice(void)
         },
     };
 
-    return vkCreateDevice(VKRL.physicalDevice,
+    return vkCreateDevice(RLVK.physicalDevice,
         &(VkDeviceCreateInfo){
             VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
             &features2,
             .queueCreateInfoCount    = queueCount,
             .pQueueCreateInfos       = queues,
-            .enabledExtensionCount   = COUNT(deviceExtensions),
+            .enabledExtensionCount   = RLVK_COUNTOF(deviceExtensions),
             .ppEnabledExtensionNames = deviceExtensions,
-        }, VK_ALLOC, &VKRL.device) == VK_SUCCESS
-        && (vkGetDeviceQueue(VKRL.device, VKRL.graphicsFamily, 0, &VKRL.graphicsQueue), 1)
-        && (vkGetDeviceQueue(VKRL.device, VKRL.transferFamily, 0, &VKRL.transferQueue), 1);
+        }, RLVK_ALLOC, &RLVK.device) == VK_SUCCESS
+        && (vkGetDeviceQueue(RLVK.device, RLVK.graphicsFamily, 0, &RLVK.graphicsQueue), 1)
+        && (vkGetDeviceQueue(RLVK.device, RLVK.transferFamily, 0, &RLVK.transferQueue), 1);
 }
 
-static void vkLoadEntrypoints(void)
+static void rlvk_load_entrypoints(void)
 {
-#define PFN_FUNC(_func)                                                                  \
-    vk._func = (PFN_vk##_func)vkGetDeviceProcAddr(VKRL.device, "vk" #_func);             \
-    CHECK(vk._func == NULL, "Couldn't load vk" #_func);
-    PFN_FUNCS
-#undef PFN_FUNC
+#define RLVK_PFN_FUNC(_func)                                                                  \
+    vk._func = (PFN_vk##_func)vkGetDeviceProcAddr(RLVK.device, "vk" #_func);             \
+    RLVK_CHECK_LOG(vk._func == NULL, "Couldn't load vk" #_func);
+    RLVK_PFN_FUNCS
+#undef RLVK_PFN_FUNC
 }
 
 // PIVOT: set 0 is a push-descriptor layout of combined image samplers, one binding per GL texture
 // unit (binding 0 = texture0). Each draw pushes the textures it consumes via vkCmdPushDescriptorSet
-// — no descriptor pool, no persistent set, exact rlgl texture-unit semantics.
-static bool vkInitBindless(void)
+// - no descriptor pool, no persistent set, exact rlgl texture-unit semantics.
+static bool rlvk_init_bindless(void)
 {
-    VkDescriptorSetLayoutBinding bindings[VKRL_SET0_BINDING_COUNT];
-    for (uint32_t i = 0; i < VKRL_MAX_TEXTURE_UNITS; i++)
+    VkDescriptorSetLayoutBinding bindings[RLVK_SET0_BINDING_COUNT];
+    for (uint32_t i = 0; i < RLVK_MAX_TEXTURE_UNITS; i++)
     {
         bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding         = i,
@@ -4276,33 +4294,33 @@ static bool vkInitBindless(void)
             .stageFlags      = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
         };
     }
-    bindings[VKRL_UBO_BINDING_VS] = (VkDescriptorSetLayoutBinding){
-        .binding = VKRL_UBO_BINDING_VS, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    bindings[RLVK_UBO_BINDING_VS] = (VkDescriptorSetLayoutBinding){
+        .binding = RLVK_UBO_BINDING_VS, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT };
-    bindings[VKRL_UBO_BINDING_FS] = (VkDescriptorSetLayoutBinding){
-        .binding = VKRL_UBO_BINDING_FS, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    bindings[RLVK_UBO_BINDING_FS] = (VkDescriptorSetLayoutBinding){
+        .binding = RLVK_UBO_BINDING_FS, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
-    VK_CHECK(vkCreateDescriptorSetLayout(VKRL.device,
+    RLVK_CHECK(vkCreateDescriptorSetLayout(RLVK.device,
         &(VkDescriptorSetLayoutCreateInfo){
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             .flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-            .bindingCount = VKRL_SET0_BINDING_COUNT,
+            .bindingCount = RLVK_SET0_BINDING_COUNT,
             .pBindings    = bindings,
-        }, VK_ALLOC, &VKRL.bindlessLayout));
+        }, RLVK_ALLOC, &RLVK.bindlessLayout));
     return true;
 }
 
 // Push one texture at a GL-texture-unit binding of set 0
-static void vkPushTexture(VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot)
+static void rlvk_push_texture(VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot)
 {
-    VkRlTextureSlot *t = &VKRL.textureSlots[textureSlot];
+    rlvk_texture_slot_t *t = &RLVK.textureSlots[textureSlot];
     // A texture that is an ATTACHMENT of the currently-open scope can't be sampled (GL calls
-    // this a feedback loop and leaves it undefined — stale unit bindings from a previous frame
+    // this a feedback loop and leaves it undefined - stale unit bindings from a previous frame
     // hit this in the deferred example). Substitute the default texture: same "undefined" class,
     // but layout-legal.
     if (t->currentLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || !t->view)
-        t = &VKRL.textureSlots[VKRL.defaultTextureSlot];
-    vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout, 0, 1,
+        t = &RLVK.textureSlots[RLVK.defaultTextureSlot];
+    vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
         &(VkWriteDescriptorSet){
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstBinding      = binding,
@@ -4316,19 +4334,19 @@ static void vkPushTexture(VkCommandBuffer cb, uint32_t binding, uint32_t texture
         });
 }
 
-static bool vkInitDefaultShader(void)
+static bool rlvk_init_default_shader(void)
 {
     VkPushConstantRange pcRange = {
-        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkRlPushConstants) };
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rlvk_push_constants_t) };
 
     // Pipeline layout: shader objects have no VkPipeline, but push constants / descriptor binding
     // still require a compatible VkPipelineLayout.
-    VK_CHECK(vkCreatePipelineLayout(VKRL.device,
+    RLVK_CHECK(vkCreatePipelineLayout(RLVK.device,
         &(VkPipelineLayoutCreateInfo){
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            .setLayoutCount         = 1, .pSetLayouts            = &VKRL.bindlessLayout,
+            .setLayoutCount         = 1, .pSetLayouts            = &RLVK.bindlessLayout,
             .pushConstantRangeCount = 1, .pPushConstantRanges    = &pcRange,
-        }, VK_ALLOC, &VKRL.pipelineLayout));
+        }, RLVK_ALLOC, &RLVK.pipelineLayout));
 
     // Linked VS + FS shader objects created in one call for best performance
     VkShaderCreateInfoEXT infos[2] = {
@@ -4339,7 +4357,7 @@ static bool vkInitDefaultShader(void)
           .codeSize               = sizeof(rlvkDefaultVertSpv),
           .pCode                  = rlvkDefaultVertSpv,
           .pName                  = "main",
-          .setLayoutCount         = 1, .pSetLayouts         = &VKRL.bindlessLayout,
+          .setLayoutCount         = 1, .pSetLayouts         = &RLVK.bindlessLayout,
           .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
         { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
           .stage                  = VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -4347,97 +4365,97 @@ static bool vkInitDefaultShader(void)
           .codeSize               = sizeof(rlvkDefaultFragSpv),
           .pCode                  = rlvkDefaultFragSpv,
           .pName                  = "main",
-          .setLayoutCount         = 1, .pSetLayouts         = &VKRL.bindlessLayout,
+          .setLayoutCount         = 1, .pSetLayouts         = &RLVK.bindlessLayout,
           .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
     };
 
     VkShaderEXT shaders[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-    VkResult r = vk.CreateShadersEXT(VKRL.device, 2, infos, VK_ALLOC, shaders);
-    if (r != VK_SUCCESS) { TRACELOG(RL_LOG_ERROR, "VKRL: vkCreateShadersEXT => %d", (int)r); return false; }
+    VkResult r = vk.CreateShadersEXT(RLVK.device, 2, infos, RLVK_ALLOC, shaders);
+    if (r != VK_SUCCESS) { TRACELOG(RL_LOG_ERROR, "RLVK: vkCreateShadersEXT => %d", (int)r); return false; }
 
-    uint32_t slot = vkAllocShaderSlot();
-    if (slot == VKRL_INVALID_SLOT) return false;
-    VKRL.shaderSlots[slot].vert = shaders[0];
-    VKRL.shaderSlots[slot].frag = shaders[1];
-    for (int i = 0; i < RL_MAX_SHADER_LOCATIONS; i++) VKRL.shaderSlots[slot].locs[i] = -1;
+    uint32_t slot = rlvk_alloc_shader_slot();
+    if (slot == RLVK_INVALID_SLOT) return false;
+    RLVK.shaderSlots[slot].vert = shaders[0];
+    RLVK.shaderSlots[slot].frag = shaders[1];
+    for (int i = 0; i < RL_MAX_SHADER_LOCATIONS; i++) RLVK.shaderSlots[slot].locs[i] = -1;
 
     // Default shader locations DrawMesh reads (decoded back in rlSetUniform*/rlSetVertexAttribute).
     // Everything left at -1 makes DrawMesh skip that uniform (matView/matModel/matNormal/etc.).
-    int *L = VKRL.shaderSlots[slot].locs;
-    L[SHADER_LOC_VERTEX_POSITION]   = VKRL_ALOC_POSITION;
-    L[SHADER_LOC_VERTEX_TEXCOORD01] = VKRL_ALOC_TEXCOORD;
-    L[SHADER_LOC_VERTEX_NORMAL]     = VKRL_ALOC_NORMAL;
-    L[SHADER_LOC_VERTEX_COLOR]      = VKRL_ALOC_COLOR;
-    L[SHADER_LOC_MATRIX_MVP]        = VKRL_ULOC_MVP;
-    L[SHADER_LOC_COLOR_DIFFUSE]     = VKRL_ULOC_COLDIFFUSE;
-    L[SHADER_LOC_MAP_DIFFUSE]       = VKRL_ULOC_TEXTURE0;
+    int *L = RLVK.shaderSlots[slot].locs;
+    L[SHADER_LOC_VERTEX_POSITION]   = RLVK_ALOC_POSITION;
+    L[SHADER_LOC_VERTEX_TEXCOORD01] = RLVK_ALOC_TEXCOORD;
+    L[SHADER_LOC_VERTEX_NORMAL]     = RLVK_ALOC_NORMAL;
+    L[SHADER_LOC_VERTEX_COLOR]      = RLVK_ALOC_COLOR;
+    L[SHADER_LOC_MATRIX_MVP]        = RLVK_ULOC_MVP;
+    L[SHADER_LOC_COLOR_DIFFUSE]     = RLVK_ULOC_COLDIFFUSE;
+    L[SHADER_LOC_MAP_DIFFUSE]       = RLVK_ULOC_TEXTURE0;
 
     // Embedded shader uses explicit layout locations 0/1/3 and push constants (usesUbo = false)
-    VkRlShaderSlot *sh = &VKRL.shaderSlots[slot];
-    for (int i = 0; i < VKRL_ATTRIB_COUNT; i++) sh->attribLocs[i] = -1;
-    sh->attribLocs[VKRL_ATTRIB_POSITION] = 0;
-    sh->attribLocs[VKRL_ATTRIB_TEXCOORD] = 1;
-    sh->attribLocs[VKRL_ATTRIB_COLOR]    = 3;
-    for (int i = 0; i < VKRL_MAX_TEXTURE_UNITS; i++) { sh->bindingUnit[i] = i; sh->bindingTexture[i] = 0; }
+    rlvk_shader_slot_t *sh = &RLVK.shaderSlots[slot];
+    for (int i = 0; i < RLVK_ATTRIB_COUNT; i++) sh->attribLocs[i] = -1;
+    sh->attribLocs[RLVK_ATTRIB_POSITION] = 0;
+    sh->attribLocs[RLVK_ATTRIB_TEXCOORD] = 1;
+    sh->attribLocs[RLVK_ATTRIB_COLOR]    = 3;
+    for (int i = 0; i < RLVK_MAX_TEXTURE_UNITS; i++) { sh->bindingUnit[i] = i; sh->bindingTexture[i] = 0; }
 
-    VKRL.defaultShaderSlot = slot;
+    RLVK.defaultShaderSlot = slot;
     return true;
 }
 
 // Set every dynamic state a shader-object draw requires (no VkPipeline to bake defaults into)
-static void vkApplyDrawState(VkCommandBuffer cb)
+static void rlvk_apply_draw_state(VkCommandBuffer cb)
 {
     // Swapchain scope: negative-height viewport flips Y so GL-authored clip space (Y up)
     // presents correctly. FBO scopes render WITHOUT the flip (GL render textures are bottom-up).
-    float vx = (float)VKRL.State.viewportX, vy = (float)VKRL.State.viewportY;
-    float vw = (float)VKRL.State.viewportW, vh = (float)VKRL.State.viewportH;
-    if (vw <= 0.0f || vh <= 0.0f) { vw = (float)VKRL.scope.width; vh = (float)VKRL.scope.height; }
-    if (VKRL.scope.flipY) vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ vx, vy + vh, vw, -vh, 0.0f, 1.0f });
+    float vx = (float)RLVK.State.viewportX, vy = (float)RLVK.State.viewportY;
+    float vw = (float)RLVK.State.viewportW, vh = (float)RLVK.State.viewportH;
+    if (vw <= 0.0f || vh <= 0.0f) { vw = (float)RLVK.scope.width; vh = (float)RLVK.scope.height; }
+    if (RLVK.scope.flipY) vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ vx, vy + vh, vw, -vh, 0.0f, 1.0f });
     else                  vk.CmdSetViewportWithCount(cb, 1, &(VkViewport){ vx, vy, vw, vh, 0.0f, 1.0f });
 
-    if (VKRL.State.scissorEnabled)
+    if (RLVK.State.scissorEnabled)
     {
         // rcore passes GL scissor coords (bottom-left origin); convert for top-down targets and
         // clamp to the render area (GL accepts out-of-bounds rects, VkRect2D must not go negative)
-        int sx = VKRL.State.scissorX;
-        int sy = VKRL.scope.flipY ? ((int)VKRL.scope.height - (VKRL.State.scissorY + VKRL.State.scissorH)) : VKRL.State.scissorY;
-        int sw = VKRL.State.scissorW, shh = VKRL.State.scissorH;
+        int sx = RLVK.State.scissorX;
+        int sy = RLVK.scope.flipY ? ((int)RLVK.scope.height - (RLVK.State.scissorY + RLVK.State.scissorH)) : RLVK.State.scissorY;
+        int sw = RLVK.State.scissorW, shh = RLVK.State.scissorH;
         if (sx < 0) { sw += sx; sx = 0; }
         if (sy < 0) { shh += sy; sy = 0; }
-        if (sx + sw > (int)VKRL.scope.width)  sw  = (int)VKRL.scope.width - sx;
-        if (sy + shh > (int)VKRL.scope.height) shh = (int)VKRL.scope.height - sy;
+        if (sx + sw > (int)RLVK.scope.width)  sw  = (int)RLVK.scope.width - sx;
+        if (sy + shh > (int)RLVK.scope.height) shh = (int)RLVK.scope.height - sy;
         if (sw < 0) sw = 0;
         if (shh < 0) shh = 0;
         vk.CmdSetScissorWithCount(cb, 1, &(VkRect2D){ { sx, sy }, { (uint32_t)sw, (uint32_t)shh } });
     }
-    else vk.CmdSetScissorWithCount(cb, 1, &(VkRect2D){ { 0, 0 }, { VKRL.scope.width, VKRL.scope.height } });
+    else vk.CmdSetScissorWithCount(cb, 1, &(VkRect2D){ { 0, 0 }, { RLVK.scope.width, RLVK.scope.height } });
 
     vk.CmdSetRasterizerDiscardEnable(cb, VK_FALSE);
     VkCullModeFlags cullMode = VK_CULL_MODE_NONE;
-    if (VKRL.State.cullEnabled) cullMode = (VKRL.State.cullMode == RL_CULL_FACE_FRONT) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
+    if (RLVK.State.cullEnabled) cullMode = (RLVK.State.cullMode == RL_CULL_FACE_FRONT) ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
     vk.CmdSetCullMode          (cb, cullMode);
     // Winding in Vulkan's y-down framebuffer space: GL-CCW geometry through the swapchain's
     // NEGATIVE-height viewport stays visually CCW (Vulkan y-down convention => CCW front);
     // through an FBO's positive viewport it lands vertically mirrored => CW front. (Verified
     // against GL: batch text quads culled with the opposite choice.)
-    vk.CmdSetFrontFace         (cb, VKRL.scope.flipY ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    vk.CmdSetDepthTestEnable   (cb, VKRL.State.depthTest  ? VK_TRUE : VK_FALSE);
-    vk.CmdSetDepthWriteEnable  (cb, VKRL.State.depthWrite ? VK_TRUE : VK_FALSE);
+    vk.CmdSetFrontFace         (cb, RLVK.scope.flipY ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+    vk.CmdSetDepthTestEnable   (cb, RLVK.State.depthTest  ? VK_TRUE : VK_FALSE);
+    vk.CmdSetDepthWriteEnable  (cb, RLVK.State.depthWrite ? VK_TRUE : VK_FALSE);
     vk.CmdSetDepthCompareOp    (cb, VK_COMPARE_OP_LESS_OR_EQUAL);
     vk.CmdSetDepthBiasEnable   (cb, VK_FALSE);
     vk.CmdSetStencilTestEnable (cb, VK_FALSE);
     vk.CmdSetPrimitiveRestartEnable(cb, VK_FALSE);
-    vk.CmdSetPolygonModeEXT        (cb, VKRL.State.pointMode ? VK_POLYGON_MODE_POINT :
-                                         VKRL.State.wireMode  ? VK_POLYGON_MODE_LINE  : VK_POLYGON_MODE_FILL);
-    VkSampleCountFlagBits scopeSamples = (VKRL.scope.samples == 4) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+    vk.CmdSetPolygonModeEXT        (cb, RLVK.State.pointMode ? VK_POLYGON_MODE_POINT :
+                                         RLVK.State.wireMode  ? VK_POLYGON_MODE_LINE  : VK_POLYGON_MODE_FILL);
+    VkSampleCountFlagBits scopeSamples = (RLVK.scope.samples == 4) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
     vk.CmdSetRasterizationSamplesEXT(cb, scopeSamples);
     vk.CmdSetSampleMaskEXT     (cb, scopeSamples, (VkSampleMask[]){ 0xFFFFFFFFu });
 
     // UNMIRRORED rendering makes VK's continuous framebuffer y equal GL's window y, so GL's
     // reported sample positions (glGetMultisamplefv: (.375,.875)(.875,.625)(.125,.375)(.625,.125))
-    // apply VERBATIM — the Y-mirror of Vulkan's standard pattern. (Under the old negative-height
+    // apply VERBATIM - the Y-mirror of Vulkan's standard pattern. (Under the old negative-height
     // viewport the default pattern was the physical match instead.)
-    if (VKRL.scope.samples > 1)
+    if (RLVK.scope.samples > 1)
     {
         vk.CmdSetSampleLocationsEnableEXT(cb, VK_TRUE);
         vk.CmdSetSampleLocationsEXT(cb, &(VkSampleLocationsInfoEXT){
@@ -4462,7 +4480,7 @@ static void vkApplyDrawState(VkCommandBuffer cb)
         .srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
         .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         .alphaBlendOp        = VK_BLEND_OP_ADD };
-    switch (VKRL.State.blendMode)
+    switch (RLVK.State.blendMode)
     {
         case RL_BLEND_ALPHA: break;   // defaults above
         case RL_BLEND_ADDITIVE:
@@ -4487,34 +4505,34 @@ static void vkApplyDrawState(VkCommandBuffer cb)
             be.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; be.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             break;
         case RL_BLEND_CUSTOM:
-            be.srcColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendSrc);
-            be.dstColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendDst);
-            be.colorBlendOp        = vkBlendOpFromGL(VKRL.State.blendEq);
+            be.srcColorBlendFactor = rlvk_blend_factor_from_gl(RLVK.State.blendSrc);
+            be.dstColorBlendFactor = rlvk_blend_factor_from_gl(RLVK.State.blendDst);
+            be.colorBlendOp        = rlvk_blend_op_from_gl(RLVK.State.blendEq);
             be.srcAlphaBlendFactor = be.srcColorBlendFactor;
             be.dstAlphaBlendFactor = be.dstColorBlendFactor;
             be.alphaBlendOp        = be.colorBlendOp;
             break;
         case RL_BLEND_CUSTOM_SEPARATE:
-            be.srcColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendSrcRGB);
-            be.dstColorBlendFactor = vkBlendFactorFromGL(VKRL.State.blendDstRGB);
-            be.colorBlendOp        = vkBlendOpFromGL(VKRL.State.blendEqRGB);
-            be.srcAlphaBlendFactor = vkBlendFactorFromGL(VKRL.State.blendSrcA);
-            be.dstAlphaBlendFactor = vkBlendFactorFromGL(VKRL.State.blendDstA);
-            be.alphaBlendOp        = vkBlendOpFromGL(VKRL.State.blendEqA);
+            be.srcColorBlendFactor = rlvk_blend_factor_from_gl(RLVK.State.blendSrcRGB);
+            be.dstColorBlendFactor = rlvk_blend_factor_from_gl(RLVK.State.blendDstRGB);
+            be.colorBlendOp        = rlvk_blend_op_from_gl(RLVK.State.blendEqRGB);
+            be.srcAlphaBlendFactor = rlvk_blend_factor_from_gl(RLVK.State.blendSrcA);
+            be.dstAlphaBlendFactor = rlvk_blend_factor_from_gl(RLVK.State.blendDstA);
+            be.alphaBlendOp        = rlvk_blend_op_from_gl(RLVK.State.blendEqA);
             break;
         default: break;
     }
-    uint32_t caCount = (VKRL.scope.colorCount > 0) ? VKRL.scope.colorCount : 1;
+    uint32_t caCount = (RLVK.scope.colorCount > 0) ? RLVK.scope.colorCount : 1;
     VkBool32 blendOn[8]; VkColorBlendEquationEXT eqs[8]; VkColorComponentFlags masks[8];
     for (uint32_t a = 0; a < caCount && a < 8; a++)
     {
         // Float attachments (gbuffers) don't blend: their shaders output vec3 with UNDEFINED
         // alpha; NVIDIA GL behaves as alpha=1 (blend is a no-op), other drivers may see 0 and
         // erase the attachment. Disabling blend reproduces the observed GL result exactly.
-        VkFormat cf = VKRL.scope.colorFormats[a];
+        VkFormat cf = RLVK.scope.colorFormats[a];
         bool isFloat = (cf == VK_FORMAT_R16G16B16A16_SFLOAT) || (cf == VK_FORMAT_R32G32B32A32_SFLOAT) ||
                        (cf == VK_FORMAT_R16_SFLOAT) || (cf == VK_FORMAT_R32_SFLOAT);
-        blendOn[a] = (VKRL.State.colorBlendEnabled && !isFloat) ? VK_TRUE : VK_FALSE;
+        blendOn[a] = (RLVK.State.colorBlendEnabled && !isFloat) ? VK_TRUE : VK_FALSE;
         eqs[a]     = be;
         masks[a]   = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -4523,16 +4541,16 @@ static void vkApplyDrawState(VkCommandBuffer cb)
     vk.CmdSetColorBlendEquationEXT(cb, 0, caCount, eqs);
     vk.CmdSetColorWriteMaskEXT(cb, 0, caCount, masks);
 
-    // GL-style [-1,1] clip-z accepted natively — user gl_Position code needs no remap
+    // GL-style [-1,1] clip-z accepted natively - user gl_Position code needs no remap
     vk.CmdSetDepthClipNegativeOneToOneEXT(cb, VK_TRUE);
-    // Vertex input state is set by each draw path (batch flush / vkDrawMesh) — real vertex buffers
+    // Vertex input state is set by each draw path (batch flush / rlvk_draw_mesh) - real vertex buffers
 
     // Line rasterization: Bresenham matches GL's aliased 1px line coverage; under MSAA, GL
     // rasterizes smooth rectangular lines with sample coverage, while Bresenham explicitly opts
-    // OUT of multisampling — so MSAA scopes use the implementation default (rectangular).
+    // OUT of multisampling - so MSAA scopes use the implementation default (rectangular).
     vk.CmdSetLineWidth(cb, 1.0f);
     vk.CmdSetLineStippleEnableEXT(cb, VK_FALSE);
-    vk.CmdSetLineRasterizationModeEXT(cb, (VKRL.scope.samples > 1) ?
+    vk.CmdSetLineRasterizationModeEXT(cb, (RLVK.scope.samples > 1) ?
         VK_LINE_RASTERIZATION_MODE_DEFAULT : VK_LINE_RASTERIZATION_MODE_BRESENHAM);
 }
 
@@ -4542,10 +4560,10 @@ static void vkApplyDrawState(VkCommandBuffer cb)
 // Called with NO rendering scope open (caller just ended the msaa scope); leaves none open.
 // The swapchain image (untouched since its UNDEFINED->COLOR_ATTACHMENT transition at frame
 // start) receives the resolved image and stays in COLOR_ATTACHMENT_OPTIMAL for present/readback.
-static void vkResolveMsaa(VkCommandBuffer cb)
+static void rlvk_resolve_msaa(VkCommandBuffer cb)
 {
-    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    uint32_t imageIndex = VKRL.currentImageIndex;
+    uint32_t fi         = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    uint32_t imageIndex = RLVK.currentImageIndex;
 
     // msaa color: COLOR_ATTACHMENT -> SHADER_READ_ONLY (texelFetch source)
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -4559,75 +4577,75 @@ static void vkResolveMsaa(VkCommandBuffer cb)
             .dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image            = VKRL.msaaImage[fi],
+            .image            = RLVK.msaaImage[fi],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         },
     });
 
     vk.CmdBeginRendering(cb, &(VkRenderingInfo){
         VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
         .layerCount           = 1,
         .colorAttachmentCount = 1,
         .pColorAttachments    = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = VKRL.swapchainViews[imageIndex],
+            .imageView   = RLVK.swapchainViews[imageIndex],
             .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,   // fully overwritten
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         },
     });
 
-    // Full draw state through vkApplyDrawState with a temporary 1x swapchain-target scope and
+    // Full draw state through rlvk_apply_draw_state with a temporary 1x swapchain-target scope and
     // neutral raster state (no blend/depth/cull/scissor), restored after recording the draw
-    struct VkRlScope savedScope = VKRL.scope;
-    bool sBlend = VKRL.State.colorBlendEnabled, sDepth = VKRL.State.depthTest,
-         sCull = VKRL.State.cullEnabled, sScissor = VKRL.State.scissorEnabled,
-         sWire = VKRL.State.wireMode, sPoint = VKRL.State.pointMode;
-    int sVx = VKRL.State.viewportX, sVy = VKRL.State.viewportY,
-        sVw = VKRL.State.viewportW, sVh = VKRL.State.viewportH;
-    int sBlendMode = VKRL.State.blendMode;
-    VKRL.scope.fbSlot = 0;
-    VKRL.scope.width  = VKRL.swapchainExtent.width;
-    VKRL.scope.height = VKRL.swapchainExtent.height;
-    VKRL.scope.colorCount = 1;
-    VKRL.scope.colorFormats[0] = VKRL.swapchainFormat;
-    VKRL.scope.samples = 1;
-    VKRL.scope.flipY   = false;
-    VKRL.State.colorBlendEnabled = false;
-    VKRL.State.depthTest = false;
-    VKRL.State.cullEnabled = false;
-    VKRL.State.scissorEnabled = false;
-    VKRL.State.wireMode = false;
-    VKRL.State.pointMode = false;
-    VKRL.State.blendMode = RL_BLEND_ALPHA;
-    VKRL.State.viewportX = 0; VKRL.State.viewportY = 0;
-    VKRL.State.viewportW = (int)VKRL.swapchainExtent.width;
-    VKRL.State.viewportH = (int)VKRL.swapchainExtent.height;
-    vkApplyDrawState(cb);
-    VKRL.scope = savedScope;
-    VKRL.State.colorBlendEnabled = sBlend; VKRL.State.depthTest = sDepth;
-    VKRL.State.cullEnabled = sCull; VKRL.State.scissorEnabled = sScissor;
-    VKRL.State.wireMode = sWire; VKRL.State.pointMode = sPoint;
-    VKRL.State.blendMode = sBlendMode;
-    VKRL.State.viewportX = sVx; VKRL.State.viewportY = sVy;
-    VKRL.State.viewportW = sVw; VKRL.State.viewportH = sVh;
+    struct rlvk_scope savedScope = RLVK.scope;
+    bool sBlend = RLVK.State.colorBlendEnabled, sDepth = RLVK.State.depthTest,
+         sCull = RLVK.State.cullEnabled, sScissor = RLVK.State.scissorEnabled,
+         sWire = RLVK.State.wireMode, sPoint = RLVK.State.pointMode;
+    int sVx = RLVK.State.viewportX, sVy = RLVK.State.viewportY,
+        sVw = RLVK.State.viewportW, sVh = RLVK.State.viewportH;
+    int sBlendMode = RLVK.State.blendMode;
+    RLVK.scope.fbSlot = 0;
+    RLVK.scope.width  = RLVK.swapchainExtent.width;
+    RLVK.scope.height = RLVK.swapchainExtent.height;
+    RLVK.scope.colorCount = 1;
+    RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
+    RLVK.scope.samples = 1;
+    RLVK.scope.flipY   = false;
+    RLVK.State.colorBlendEnabled = false;
+    RLVK.State.depthTest = false;
+    RLVK.State.cullEnabled = false;
+    RLVK.State.scissorEnabled = false;
+    RLVK.State.wireMode = false;
+    RLVK.State.pointMode = false;
+    RLVK.State.blendMode = RL_BLEND_ALPHA;
+    RLVK.State.viewportX = 0; RLVK.State.viewportY = 0;
+    RLVK.State.viewportW = (int)RLVK.swapchainExtent.width;
+    RLVK.State.viewportH = (int)RLVK.swapchainExtent.height;
+    rlvk_apply_draw_state(cb);
+    RLVK.scope = savedScope;
+    RLVK.State.colorBlendEnabled = sBlend; RLVK.State.depthTest = sDepth;
+    RLVK.State.cullEnabled = sCull; RLVK.State.scissorEnabled = sScissor;
+    RLVK.State.wireMode = sWire; RLVK.State.pointMode = sPoint;
+    RLVK.State.blendMode = sBlendMode;
+    RLVK.State.viewportX = sVx; RLVK.State.viewportY = sVy;
+    RLVK.State.viewportW = sVw; RLVK.State.viewportH = sVh;
 
     vk.CmdBindShadersEXT(cb, 2,
         (VkShaderStageFlagBits[]){ VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT },
-        (VkShaderEXT[]){ VKRL.resolveVert, VKRL.resolveFrag });
+        (VkShaderEXT[]){ RLVK.resolveVert, RLVK.resolveFrag });
     vk.CmdSetVertexInputEXT(cb, 0, NULL, 0, NULL);
     vk.CmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
-    vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, VKRL.pipelineLayout, 0, 1,
+    vk.CmdPushDescriptorSet(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
         &(VkWriteDescriptorSet){
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstBinding      = 0,
             .descriptorCount = 1,
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo      = &(VkDescriptorImageInfo){
-                .sampler     = VKRL.textureSlots[VKRL.defaultTextureSlot].sampler,   // texelFetch ignores it
-                .imageView   = VKRL.msaaView[fi],
+                .sampler     = RLVK.textureSlots[RLVK.defaultTextureSlot].sampler,   // texelFetch ignores it
+                .imageView   = RLVK.msaaView[fi],
                 .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             },
         });
@@ -4639,11 +4657,11 @@ static void vkResolveMsaa(VkCommandBuffer cb)
 // Non-MSAA path: Y-flip the unmirrored intermediate into the swapchain image with an exact
 // row-swap blit (NEAREST, same size). Leaves the swapchain in COLOR_ATTACHMENT_OPTIMAL so the
 // present/readback barriers are identical to the MSAA-resolve path.
-static void vkFlipToSwapchain(VkCommandBuffer cb)
+static void rlvk_flip_to_swapchain(VkCommandBuffer cb)
 {
-    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    uint32_t imageIndex = VKRL.currentImageIndex;
-    int w = (int)VKRL.swapchainExtent.width, h = (int)VKRL.swapchainExtent.height;
+    uint32_t fi         = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    uint32_t imageIndex = RLVK.currentImageIndex;
+    int w = (int)RLVK.swapchainExtent.width, h = (int)RLVK.swapchainExtent.height;
 
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
         VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -4656,7 +4674,7 @@ static void vkFlipToSwapchain(VkCommandBuffer cb)
                 .dstAccessMask    = VK_ACCESS_2_TRANSFER_READ_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                .image            = VKRL.interImage[fi],
+                .image            = RLVK.interImage[fi],
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             },
             {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -4665,14 +4683,14 @@ static void vkFlipToSwapchain(VkCommandBuffer cb)
                 .dstAccessMask    = VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                .image            = VKRL.swapchainImages[imageIndex],
+                .image            = RLVK.swapchainImages[imageIndex],
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             },
         },
     });
 
-    vk.CmdBlitImage(cb, VKRL.interImage[fi], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VKRL.swapchainImages[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+    vk.CmdBlitImage(cb, RLVK.interImage[fi], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        RLVK.swapchainImages[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
         &(VkImageBlit){
             .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             .srcOffsets     = { { 0, h, 0 }, { w, 0, 1 } },   // Y-mirrored source = row swap
@@ -4691,7 +4709,7 @@ static void vkFlipToSwapchain(VkCommandBuffer cb)
             .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
             .oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .image            = VKRL.swapchainImages[imageIndex],
+            .image            = RLVK.swapchainImages[imageIndex],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         },
     });
@@ -4699,43 +4717,43 @@ static void vkFlipToSwapchain(VkCommandBuffer cb)
 
 // After the last scope of the frame closes: get the frame's content into the swapchain image
 // (sRGB-correct resolve for MSAA, exact flip blit otherwise), COLOR_ATTACHMENT layout on exit.
-static void vkFinishSwapchainImage(VkCommandBuffer cb)
+static void rlvk_finish_swapchain_image(VkCommandBuffer cb)
 {
-    if (VKRL.msaaSamples > 1) vkResolveMsaa(cb);
-    else                      vkFlipToSwapchain(cb);
+    if (RLVK.msaaSamples > 1) rlvk_resolve_msaa(cb);
+    else                      rlvk_flip_to_swapchain(cb);
 }
 
-static bool vkInitFrameRing(void)
+static bool rlvk_init_frame_ring(void)
 {
-    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
     {
-        VK_CHECK(vkCreateCommandPool(VKRL.device,
+        RLVK_CHECK(vkCreateCommandPool(RLVK.device,
             &(VkCommandPoolCreateInfo){
                 VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                 .flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-                .queueFamilyIndex = VKRL.graphicsFamily,
-            }, VK_ALLOC, &VKRL.cmdPools[i]));
+                .queueFamilyIndex = RLVK.graphicsFamily,
+            }, RLVK_ALLOC, &RLVK.cmdPools[i]));
 
-        VK_CHECK(vkAllocateCommandBuffers(VKRL.device,
+        RLVK_CHECK(vkAllocateCommandBuffers(RLVK.device,
             &(VkCommandBufferAllocateInfo){
                 VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                .commandPool        = VKRL.cmdPools[i],
+                .commandPool        = RLVK.cmdPools[i],
                 .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                 .commandBufferCount = 1,
-            }, &VKRL.cmdBufs[i]));
+            }, &RLVK.cmdBufs[i]));
     }
 
-    return vkCreateSemaphore(VKRL.device,
+    return vkCreateSemaphore(RLVK.device,
         &(VkSemaphoreCreateInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
             &(VkSemaphoreTypeCreateInfo){
                 VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                 .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
             },
-        }, VK_ALLOC, &VKRL.timelineSemaphore) == VK_SUCCESS;
+        }, RLVK_ALLOC, &RLVK.timelineSemaphore) == VK_SUCCESS;
 }
 
-static bool vkCreateBatchBacking(int bufferElements, VkRlBatchBackingBuffer *out)
+static bool rlvk_create_batch_backing(int bufferElements, rlvk_batch_backing_t *out)
 {
     size_t posBytes = (size_t)bufferElements*3*4*sizeof(float);
     size_t uvBytes  = (size_t)bufferElements*2*4*sizeof(float);
@@ -4744,7 +4762,7 @@ static bool vkCreateBatchBacking(int bufferElements, VkRlBatchBackingBuffer *out
     size_t idxBytes = (size_t)bufferElements*6*sizeof(unsigned int);
     VkDeviceSize total = (VkDeviceSize)(posBytes + uvBytes + nrmBytes + colBytes + idxBytes);
 
-    VK_CHECK(vkCreateBuffer(VKRL.device,
+    RLVK_CHECK(vkCreateBuffer(RLVK.device,
         &(VkBufferCreateInfo){
             VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size  = total,
@@ -4754,12 +4772,12 @@ static bool vkCreateBatchBacking(int bufferElements, VkRlBatchBackingBuffer *out
                    | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
                    | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        }, VK_ALLOC, &out->buffer));
+        }, RLVK_ALLOC, &out->buffer));
 
     VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(VKRL.device, out->buffer, &req);
+    vkGetBufferMemoryRequirements(RLVK.device, out->buffer, &req);
 
-    VK_CHECK(vkAllocateMemory(VKRL.device,
+    RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             &(VkMemoryAllocateFlagsInfo){
@@ -4767,15 +4785,15 @@ static bool vkCreateBatchBacking(int bufferElements, VkRlBatchBackingBuffer *out
                 .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
             },
             .allocationSize  = req.size,
-            .memoryTypeIndex = vkFindMemoryType(req.memoryTypeBits,
+            .memoryTypeIndex = rlvk_find_memory_type(req.memoryTypeBits,
                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
-        }, VK_ALLOC, &out->memory));
+        }, RLVK_ALLOC, &out->memory));
 
-    VK_CHECK(vkBindBufferMemory(VKRL.device, out->buffer, out->memory, 0));
-    VK_CHECK(vkMapMemory(VKRL.device, out->memory, 0, total, 0, &out->mapped));
+    RLVK_CHECK(vkBindBufferMemory(RLVK.device, out->buffer, out->memory, 0));
+    RLVK_CHECK(vkMapMemory(RLVK.device, out->memory, 0, total, 0, &out->mapped));
 
-    out->baseAddr = vkGetBufferDeviceAddress(VKRL.device,
+    out->baseAddr = vkGetBufferDeviceAddress(RLVK.device,
         &(VkBufferDeviceAddressInfo){
             VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             .buffer = out->buffer,
@@ -4784,106 +4802,106 @@ static bool vkCreateBatchBacking(int bufferElements, VkRlBatchBackingBuffer *out
     return true;
 }
 
-static void vkDestroyBatchBacking(VkRlBatchBackingBuffer *b)
+static void rlvk_destroy_batch_backing(rlvk_batch_backing_t *b)
 {
-    if (b->memory) { vkUnmapMemory(VKRL.device, b->memory); vkFreeMemory(VKRL.device, b->memory, VK_ALLOC); }
-    if (b->buffer) vkDestroyBuffer(VKRL.device, b->buffer, VK_ALLOC);
+    if (b->memory) { vkUnmapMemory(RLVK.device, b->memory); vkFreeMemory(RLVK.device, b->memory, RLVK_ALLOC); }
+    if (b->buffer) vkDestroyBuffer(RLVK.device, b->buffer, RLVK_ALLOC);
     memset(b, 0, sizeof(*b));
 }
 
-static uint32_t vkFindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags wanted)
+static uint32_t rlvk_find_memory_type(uint32_t typeBits, VkMemoryPropertyFlags wanted)
 {
     VkPhysicalDeviceMemoryProperties props;
-    vkGetPhysicalDeviceMemoryProperties(VKRL.physicalDevice, &props);
+    vkGetPhysicalDeviceMemoryProperties(RLVK.physicalDevice, &props);
     for (uint32_t i = 0; i < props.memoryTypeCount; i++)
         if ((typeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & wanted) == wanted)
             return i;
     return UINT32_MAX;
 }
 
-static uint32_t vkAllocTextureSlot(void)
+static uint32_t rlvk_alloc_texture_slot(void)
 {
-    for (uint32_t i = 1; i < VKRL_MAX_TEXTURE_SLOTS; i++)
-        if (!VKRL.textureSlots[i].inUse)
+    for (uint32_t i = 1; i < RLVK_MAX_TEXTURE_SLOTS; i++)
+        if (!RLVK.textureSlots[i].inUse)
         {
-            VKRL.textureSlots[i].inUse         = true;
-            VKRL.textureSlots[i].bindlessIndex = VKRL.bindlessNextSlot++;
+            RLVK.textureSlots[i].inUse         = true;
+            RLVK.textureSlots[i].bindlessIndex = RLVK.bindlessNextSlot++;
             return i;
         }
-    return VKRL_INVALID_SLOT;
+    return RLVK_INVALID_SLOT;
 }
-static uint32_t vkAllocShaderSlot(void)
+static uint32_t rlvk_alloc_shader_slot(void)
 {
-    for (uint32_t i = 1; i < VKRL_MAX_SHADER_SLOTS; i++)
-        if (!VKRL.shaderSlots[i].inUse) { VKRL.shaderSlots[i].inUse = true; return i; }
-    return VKRL_INVALID_SLOT;
+    for (uint32_t i = 1; i < RLVK_MAX_SHADER_SLOTS; i++)
+        if (!RLVK.shaderSlots[i].inUse) { RLVK.shaderSlots[i].inUse = true; return i; }
+    return RLVK_INVALID_SLOT;
 }
-static uint32_t vkAllocFramebufferSlot(void)
+static uint32_t rlvk_alloc_framebuffer_slot(void)
 {
-    for (uint32_t i = 1; i < VKRL_MAX_FRAMEBUFFER_SLOTS; i++)
-        if (!VKRL.fbSlots[i].inUse) { VKRL.fbSlots[i].inUse = true; return i; }
-    return VKRL_INVALID_SLOT;
+    for (uint32_t i = 1; i < RLVK_MAX_FRAMEBUFFER_SLOTS; i++)
+        if (!RLVK.fbSlots[i].inUse) { RLVK.fbSlots[i].inUse = true; return i; }
+    return RLVK_INVALID_SLOT;
 }
-static uint32_t vkAllocBufferSlot(void)
+static uint32_t rlvk_alloc_buffer_slot(void)
 {
-    for (uint32_t i = 1; i < VKRL_MAX_BUFFER_SLOTS; i++)
-        if (!VKRL.bufferSlots[i].inUse) { VKRL.bufferSlots[i].inUse = true; return i; }
-    return VKRL_INVALID_SLOT;
+    for (uint32_t i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
+        if (!RLVK.bufferSlots[i].inUse) { RLVK.bufferSlots[i].inUse = true; return i; }
+    return RLVK_INVALID_SLOT;
 }
 
 //----------------------------------------------------------------------------------
 // Platform-layer hook (declared in rlvk.h, not rlgl.h).
 //----------------------------------------------------------------------------------
-VkInstance rlvkGetInstance(void) { return VKRL.instance; }
+VkInstance rlvkGetInstance(void) { return RLVK.instance; }
 
 void rlvkSetMsaaSamples(int samples)
 {
-    if (VKRL.swapchain) { TRACELOG(RL_LOG_WARNING, "VKRL: rlvkSetMsaaSamples must be called before the swapchain exists"); return; }
-    VKRL.msaaSamples = (samples >= 4) ? 4 : 1;
-    if (VKRL.msaaSamples > 1) TRACELOG(RL_LOG_INFO, "VKRL: MSAA x%d enabled (matches GL FLAG_MSAA_4X_HINT)", VKRL.msaaSamples);
+    if (RLVK.swapchain) { TRACELOG(RL_LOG_WARNING, "RLVK: rlvkSetMsaaSamples must be called before the swapchain exists"); return; }
+    RLVK.msaaSamples = (samples >= 4) ? 4 : 1;
+    if (RLVK.msaaSamples > 1) TRACELOG(RL_LOG_INFO, "RLVK: MSAA x%d enabled (matches GL FLAG_MSAA_4X_HINT)", RLVK.msaaSamples);
 }
 
 void rlvkAttachSurface(VkSurfaceKHR surface)
 {
-    VKRL.surface = surface;
+    RLVK.surface = surface;
     if (!isGpuReady) return;
 
     // Confirm the graphics queue family can present to this surface
     VkBool32 presentSupport = VK_FALSE;
-    vkGetPhysicalDeviceSurfaceSupportKHR(VKRL.physicalDevice, VKRL.graphicsFamily, surface, &presentSupport);
-    CHECK(!presentSupport, "graphics queue family cannot present to surface");
+    vkGetPhysicalDeviceSurfaceSupportKHR(RLVK.physicalDevice, RLVK.graphicsFamily, surface, &presentSupport);
+    RLVK_CHECK_LOG(!presentSupport, "graphics queue family cannot present to surface");
 
     // Surface capabilities -> extent + image count
     VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VKRL.physicalDevice, surface, &caps);
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(RLVK.physicalDevice, surface, &caps);
 
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX)
     {
-        extent.width  = (uint32_t)VKRL.State.framebufferWidth;
-        extent.height = (uint32_t)VKRL.State.framebufferHeight;
+        extent.width  = (uint32_t)RLVK.State.framebufferWidth;
+        extent.height = (uint32_t)RLVK.State.framebufferHeight;
     }
     if (extent.width  < caps.minImageExtent.width)  extent.width  = caps.minImageExtent.width;
     if (extent.height < caps.minImageExtent.height) extent.height = caps.minImageExtent.height;
 
     uint32_t imageCount = caps.minImageCount + 1;
     if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) imageCount = caps.maxImageCount;
-    if (imageCount > VKRL_MAX_SWAPCHAIN_IMAGES) imageCount = VKRL_MAX_SWAPCHAIN_IMAGES;
+    if (imageCount > RLVK_MAX_SWAPCHAIN_IMAGES) imageCount = RLVK_MAX_SWAPCHAIN_IMAGES;
 
     // Pick a UNORM (non-sRGB) BGRA format so stored bytes match the GL default framebuffer
     uint32_t fmtCount = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(VKRL.physicalDevice, surface, &fmtCount, NULL);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(RLVK.physicalDevice, surface, &fmtCount, NULL);
     VkSurfaceFormatKHR *fmts = (VkSurfaceFormatKHR *)RL_MALLOC(fmtCount*sizeof(VkSurfaceFormatKHR));
-    vkGetPhysicalDeviceSurfaceFormatsKHR(VKRL.physicalDevice, surface, &fmtCount, fmts);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(RLVK.physicalDevice, surface, &fmtCount, fmts);
     VkSurfaceFormatKHR chosen = fmts[0];
     for (uint32_t i = 0; i < fmtCount; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) { chosen = fmts[i]; break; }
     RL_FREE(fmts);
 
-    VKRL.swapchainFormat = chosen.format;
-    VKRL.swapchainExtent = extent;
+    RLVK.swapchainFormat = chosen.format;
+    RLVK.swapchainExtent = extent;
 
-    VK_CHECK(vkCreateSwapchainKHR(VKRL.device,
+    RLVK_CHECK(vkCreateSwapchainKHR(RLVK.device,
         &(VkSwapchainCreateInfoKHR){
             VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             .surface          = surface,
@@ -4898,123 +4916,123 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
             .compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
             .presentMode      = VK_PRESENT_MODE_FIFO_KHR,   // always supported
             .clipped          = VK_TRUE,
-        }, VK_ALLOC, &VKRL.swapchain));
+        }, RLVK_ALLOC, &RLVK.swapchain));
 
-    vkGetSwapchainImagesKHR(VKRL.device, VKRL.swapchain, &VKRL.swapchainImageCount, NULL);
-    if (VKRL.swapchainImageCount > VKRL_MAX_SWAPCHAIN_IMAGES) VKRL.swapchainImageCount = VKRL_MAX_SWAPCHAIN_IMAGES;
-    vkGetSwapchainImagesKHR(VKRL.device, VKRL.swapchain, &VKRL.swapchainImageCount, VKRL.swapchainImages);
+    vkGetSwapchainImagesKHR(RLVK.device, RLVK.swapchain, &RLVK.swapchainImageCount, NULL);
+    if (RLVK.swapchainImageCount > RLVK_MAX_SWAPCHAIN_IMAGES) RLVK.swapchainImageCount = RLVK_MAX_SWAPCHAIN_IMAGES;
+    vkGetSwapchainImagesKHR(RLVK.device, RLVK.swapchain, &RLVK.swapchainImageCount, RLVK.swapchainImages);
 
-    for (uint32_t i = 0; i < VKRL.swapchainImageCount; i++)
+    for (uint32_t i = 0; i < RLVK.swapchainImageCount; i++)
     {
-        VK_CHECK(vkCreateImageView(VKRL.device,
+        RLVK_CHECK(vkCreateImageView(RLVK.device,
             &(VkImageViewCreateInfo){
                 VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image            = VKRL.swapchainImages[i],
+                .image            = RLVK.swapchainImages[i],
                 .viewType         = VK_IMAGE_VIEW_TYPE_2D,
                 .format           = chosen.format,
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-            }, VK_ALLOC, &VKRL.swapchainViews[i]));
+            }, RLVK_ALLOC, &RLVK.swapchainViews[i]));
 
-        VK_CHECK(vkCreateSemaphore(VKRL.device,
+        RLVK_CHECK(vkCreateSemaphore(RLVK.device,
             &(VkSemaphoreCreateInfo){ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO },
-            VK_ALLOC, &VKRL.renderSemaphores[i]));
+            RLVK_ALLOC, &RLVK.renderSemaphores[i]));
     }
 
-    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
     {
-        VK_CHECK(vkCreateSemaphore(VKRL.device,
+        RLVK_CHECK(vkCreateSemaphore(RLVK.device,
             &(VkSemaphoreCreateInfo){ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO },
-            VK_ALLOC, &VKRL.acquireSemaphores[i]));
-        VK_CHECK(vkCreateFence(VKRL.device,
+            RLVK_ALLOC, &RLVK.acquireSemaphores[i]));
+        RLVK_CHECK(vkCreateFence(RLVK.device,
             &(VkFenceCreateInfo){ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT },
-            VK_ALLOC, &VKRL.frameFences[i]));
+            RLVK_ALLOC, &RLVK.frameFences[i]));
     }
 
     // One depth buffer per frame-in-flight (sized to the swapchain, cleared each frame)
-    VKRL.depthFormat = VK_FORMAT_D32_SFLOAT;
-    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    RLVK.depthFormat = VK_FORMAT_D32_SFLOAT;
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
     {
-        VK_CHECK(vkCreateImage(VKRL.device,
+        RLVK_CHECK(vkCreateImage(RLVK.device,
             &(VkImageCreateInfo){
                 VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                 .imageType     = VK_IMAGE_TYPE_2D,
-                .format        = VKRL.depthFormat,
+                .format        = RLVK.depthFormat,
                 .extent        = { extent.width, extent.height, 1 },
                 .mipLevels     = 1, .arrayLayers = 1,
-                .samples       = (VKRL.msaaSamples > 1) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
+                .samples       = (RLVK.msaaSamples > 1) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
                 .tiling        = VK_IMAGE_TILING_OPTIMAL,
                 .usage         = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            }, VK_ALLOC, &VKRL.depthImage[i]));
+            }, RLVK_ALLOC, &RLVK.depthImage[i]));
 
         VkMemoryRequirements dreq;
-        vkGetImageMemoryRequirements(VKRL.device, VKRL.depthImage[i], &dreq);
-        VK_CHECK(vkAllocateMemory(VKRL.device,
+        vkGetImageMemoryRequirements(RLVK.device, RLVK.depthImage[i], &dreq);
+        RLVK_CHECK(vkAllocateMemory(RLVK.device,
             &(VkMemoryAllocateInfo){
                 VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 .allocationSize  = dreq.size,
-                .memoryTypeIndex = vkFindMemoryType(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-            }, VK_ALLOC, &VKRL.depthMemory[i]));
-        VK_CHECK(vkBindImageMemory(VKRL.device, VKRL.depthImage[i], VKRL.depthMemory[i], 0));
+                .memoryTypeIndex = rlvk_find_memory_type(dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            }, RLVK_ALLOC, &RLVK.depthMemory[i]));
+        RLVK_CHECK(vkBindImageMemory(RLVK.device, RLVK.depthImage[i], RLVK.depthMemory[i], 0));
 
-        VK_CHECK(vkCreateImageView(VKRL.device,
+        RLVK_CHECK(vkCreateImageView(RLVK.device,
             &(VkImageViewCreateInfo){
                 VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image            = VKRL.depthImage[i],
+                .image            = RLVK.depthImage[i],
                 .viewType         = VK_IMAGE_VIEW_TYPE_2D,
-                .format           = VKRL.depthFormat,
+                .format           = RLVK.depthFormat,
                 .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
-            }, VK_ALLOC, &VKRL.depthView[i]));
+            }, RLVK_ALLOC, &RLVK.depthView[i]));
     }
 
     // 1x UNMIRRORED color targets (per frame-in-flight). ALL rendering targets these (or the
     // msaa images) with a POSITIVE viewport so rasterization happens in GL's memory orientation
-    // — every boundary tie-break (fill rule, Bresenham rows) then matches GL natively, which a
+    // - every boundary tie-break (fill rule, Bresenham rows) then matches GL natively, which a
     // negative-height viewport mirrors. The image is Y-flipped into the swapchain at present.
-    for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
     {
-        VK_CHECK(vkCreateImage(VKRL.device,
+        RLVK_CHECK(vkCreateImage(RLVK.device,
             &(VkImageCreateInfo){
                 VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                 .imageType     = VK_IMAGE_TYPE_2D,
-                .format        = VKRL.swapchainFormat,
+                .format        = RLVK.swapchainFormat,
                 .extent        = { extent.width, extent.height, 1 },
                 .mipLevels     = 1, .arrayLayers = 1,
                 .samples       = VK_SAMPLE_COUNT_1_BIT,
                 .tiling        = VK_IMAGE_TILING_OPTIMAL,
                 .usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            }, VK_ALLOC, &VKRL.interImage[i]));
+            }, RLVK_ALLOC, &RLVK.interImage[i]));
         VkMemoryRequirements ireq;
-        vkGetImageMemoryRequirements(VKRL.device, VKRL.interImage[i], &ireq);
-        VK_CHECK(vkAllocateMemory(VKRL.device,
+        vkGetImageMemoryRequirements(RLVK.device, RLVK.interImage[i], &ireq);
+        RLVK_CHECK(vkAllocateMemory(RLVK.device,
             &(VkMemoryAllocateInfo){
                 VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 .allocationSize  = ireq.size,
-                .memoryTypeIndex = vkFindMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-            }, VK_ALLOC, &VKRL.interMemory[i]));
-        VK_CHECK(vkBindImageMemory(VKRL.device, VKRL.interImage[i], VKRL.interMemory[i], 0));
-        VK_CHECK(vkCreateImageView(VKRL.device,
+                .memoryTypeIndex = rlvk_find_memory_type(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            }, RLVK_ALLOC, &RLVK.interMemory[i]));
+        RLVK_CHECK(vkBindImageMemory(RLVK.device, RLVK.interImage[i], RLVK.interMemory[i], 0));
+        RLVK_CHECK(vkCreateImageView(RLVK.device,
             &(VkImageViewCreateInfo){
                 VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image            = VKRL.interImage[i],
+                .image            = RLVK.interImage[i],
                 .viewType         = VK_IMAGE_VIEW_TYPE_2D,
-                .format           = VKRL.swapchainFormat,
+                .format           = RLVK.swapchainFormat,
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-            }, VK_ALLOC, &VKRL.interView[i]));
+            }, RLVK_ALLOC, &RLVK.interView[i]));
     }
 
     // 4x MSAA color targets (per frame-in-flight), resolved into the swapchain image at
-    // CmdEndRendering — matches the GL default framebuffer with FLAG_MSAA_4X_HINT
-    if (VKRL.msaaSamples > 1)
+    // CmdEndRendering - matches the GL default framebuffer with FLAG_MSAA_4X_HINT
+    if (RLVK.msaaSamples > 1)
     {
-        for (int i = 0; i < VKRL_FRAME_INDEX_COUNT; i++)
+        for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
         {
-            VK_CHECK(vkCreateImage(VKRL.device,
+            RLVK_CHECK(vkCreateImage(RLVK.device,
                 &(VkImageCreateInfo){
                     VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                     .imageType     = VK_IMAGE_TYPE_2D,
-                    .format        = VKRL.swapchainFormat,
+                    .format        = RLVK.swapchainFormat,
                     .extent        = { extent.width, extent.height, 1 },
                     .mipLevels     = 1, .arrayLayers = 1,
                     .samples       = VK_SAMPLE_COUNT_4_BIT,
@@ -5022,84 +5040,84 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                     // SAMPLED: the manual resolve pass reads the samples with texelFetch
                     .usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                }, VK_ALLOC, &VKRL.msaaImage[i]));
+                }, RLVK_ALLOC, &RLVK.msaaImage[i]));
             VkMemoryRequirements mreq;
-            vkGetImageMemoryRequirements(VKRL.device, VKRL.msaaImage[i], &mreq);
-            VK_CHECK(vkAllocateMemory(VKRL.device,
+            vkGetImageMemoryRequirements(RLVK.device, RLVK.msaaImage[i], &mreq);
+            RLVK_CHECK(vkAllocateMemory(RLVK.device,
                 &(VkMemoryAllocateInfo){
                     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                     .allocationSize  = mreq.size,
-                    .memoryTypeIndex = vkFindMemoryType(mreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-                }, VK_ALLOC, &VKRL.msaaMemory[i]));
-            VK_CHECK(vkBindImageMemory(VKRL.device, VKRL.msaaImage[i], VKRL.msaaMemory[i], 0));
-            VK_CHECK(vkCreateImageView(VKRL.device,
+                    .memoryTypeIndex = rlvk_find_memory_type(mreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                }, RLVK_ALLOC, &RLVK.msaaMemory[i]));
+            RLVK_CHECK(vkBindImageMemory(RLVK.device, RLVK.msaaImage[i], RLVK.msaaMemory[i], 0));
+            RLVK_CHECK(vkCreateImageView(RLVK.device,
                 &(VkImageViewCreateInfo){
                     VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                    .image            = VKRL.msaaImage[i],
+                    .image            = RLVK.msaaImage[i],
                     .viewType         = VK_IMAGE_VIEW_TYPE_2D,
-                    .format           = VKRL.swapchainFormat,
+                    .format           = RLVK.swapchainFormat,
                     .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-                }, VK_ALLOC, &VKRL.msaaView[i]));
+                }, RLVK_ALLOC, &RLVK.msaaView[i]));
         }
 
         // Manual resolve pass shaders (linked fullscreen-triangle VS + sRGB-resolve FS).
         // The fixed-function AVERAGE resolve averages raw values; NVIDIA GL's default-FB
-        // resolve decodes sRGB, averages linear, re-encodes — measured 137/188/225 for
+        // resolve decodes sRGB, averages linear, re-encodes - measured 137/188/225 for
         // 1/4, 1/2, 3/4 white coverage where linear gives 64/128/191.
-        if (!VKRL.resolveVert)
+        if (!RLVK.resolveVert)
         {
             VkPushConstantRange pcRange = {
-                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(VkRlPushConstants) };
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rlvk_push_constants_t) };
             VkShaderCreateInfoEXT infos[2] = {
                 { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
                   .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
                   .stage = VK_SHADER_STAGE_VERTEX_BIT, .nextStage = VK_SHADER_STAGE_FRAGMENT_BIT,
                   .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
                   .codeSize = sizeof(rlvkResolveVertSpv), .pCode = rlvkResolveVertSpv, .pName = "main",
-                  .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+                  .setLayoutCount = 1, .pSetLayouts = &RLVK.bindlessLayout,
                   .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
                 { VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
                   .flags = VK_SHADER_CREATE_LINK_STAGE_BIT_EXT,
                   .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
                   .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
                   .codeSize = sizeof(rlvkResolveFragSpv), .pCode = rlvkResolveFragSpv, .pName = "main",
-                  .setLayoutCount = 1, .pSetLayouts = &VKRL.bindlessLayout,
+                  .setLayoutCount = 1, .pSetLayouts = &RLVK.bindlessLayout,
                   .pushConstantRangeCount = 1, .pPushConstantRanges = &pcRange },
             };
             VkShaderEXT sh[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-            VK_CHECK(vk.CreateShadersEXT(VKRL.device, 2, infos, VK_ALLOC, sh));
-            VKRL.resolveVert = sh[0];
-            VKRL.resolveFrag = sh[1];
+            RLVK_CHECK(vk.CreateShadersEXT(RLVK.device, 2, infos, RLVK_ALLOC, sh));
+            RLVK.resolveVert = sh[0];
+            RLVK.resolveFrag = sh[1];
         }
     }
 
-    TRACELOG(RL_LOG_INFO, "VKRL: swapchain created (%ux%u, %u images)", extent.width, extent.height, VKRL.swapchainImageCount);
+    TRACELOG(RL_LOG_INFO, "RLVK: swapchain created (%ux%u, %u images)", extent.width, extent.height, RLVK.swapchainImageCount);
 }
 
 // Begin a frame: acquire a swapchain image, open the command buffer, transition the image to
 // COLOR_ATTACHMENT_OPTIMAL, and begin the dynamic-rendering scope with loadOp=CLEAR (the render
 // batch flush records draws into this scope; rlvkPresent closes and presents it).
-static void vkBeginFrame(void)
+static void rlvk_begin_frame(void)
 {
-    if (VKRL.frameActive || !isGpuReady || !VKRL.swapchain) return;
+    if (RLVK.frameActive || !isGpuReady || !RLVK.swapchain) return;
 
-    uint32_t fi = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    vkWaitForFences(VKRL.device, 1, &VKRL.frameFences[fi], VK_TRUE, UINT64_MAX);
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[fi], VK_TRUE, UINT64_MAX);
 
     uint32_t imageIndex = 0;
-    VkResult acq = vk.AcquireNextImageKHR(VKRL.device, VKRL.swapchain, UINT64_MAX,
-                       VKRL.acquireSemaphores[fi], VK_NULL_HANDLE, &imageIndex);
+    VkResult acq = vk.AcquireNextImageKHR(RLVK.device, RLVK.swapchain, UINT64_MAX,
+                       RLVK.acquireSemaphores[fi], VK_NULL_HANDLE, &imageIndex);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;    // TODO(vk): recreate swapchain on resize
-    VKRL.currentImageIndex = imageIndex;
+    RLVK.currentImageIndex = imageIndex;
 
-    vkResetFences(VKRL.device, 1, &VKRL.frameFences[fi]);
+    vkResetFences(RLVK.device, 1, &RLVK.frameFences[fi]);
 
-    VkCommandBuffer cb = VKRL.cmdBufs[fi];
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
     vk.ResetCommandBuffer(cb, 0);
     vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
 
-    VKRL.arenaOffset[fi] = 0;   // reset this frame's bump arena (the frame fence gates reuse)
+    RLVK.arenaOffset[fi] = 0;   // reset this frame's bump arena (the frame fence gates reuse)
 
     // Make host writes to the persistent-mapped vertex buffers visible to the vertex shader (BDA reads)
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -5128,7 +5146,7 @@ static void vkBeginFrame(void)
                 .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
                 .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .image            = (VKRL.msaaSamples > 1) ? VKRL.msaaImage[fi] : VKRL.interImage[fi],
+                .image            = (RLVK.msaaSamples > 1) ? RLVK.msaaImage[fi] : RLVK.interImage[fi],
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             },
         });
@@ -5146,7 +5164,7 @@ static void vkBeginFrame(void)
                 .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
                 .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .image            = VKRL.swapchainImages[imageIndex],
+                .image            = RLVK.swapchainImages[imageIndex],
                 .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
             },
             {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -5155,64 +5173,64 @@ static void vkBeginFrame(void)
                 .dstAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                 .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
                 .newLayout        = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                .image            = VKRL.depthImage[fi],
+                .image            = RLVK.depthImage[fi],
                 .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 },
             },
         },
     });
 
-    bool msaa = (VKRL.msaaSamples > 1);
+    bool msaa = (RLVK.msaaSamples > 1);
     vk.CmdBeginRendering(cb, &(VkRenderingInfo){
         VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { { 0, 0 }, VKRL.swapchainExtent },
+        .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
         .layerCount           = 1,
         .colorAttachmentCount = 1,
         .pColorAttachments    = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView          = msaa ? VKRL.msaaView[fi] : VKRL.interView[fi],
+            .imageView          = msaa ? RLVK.msaaView[fi] : RLVK.interView[fi],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue  = { .color = { .float32 = {
-                VKRL.State.clearR/255.0f, VKRL.State.clearG/255.0f,
-                VKRL.State.clearB/255.0f, VKRL.State.clearA/255.0f } } },
+                RLVK.State.clearR/255.0f, RLVK.State.clearG/255.0f,
+                RLVK.State.clearB/255.0f, RLVK.State.clearA/255.0f } } },
         },
         .pDepthAttachment     = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = VKRL.depthView[fi],
+            .imageView   = RLVK.depthView[fi],
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .clearValue  = { .depthStencil = { 1.0f, 0 } },
         },
     });
-    VKRL.scope.fbSlot = 0;
-    VKRL.scope.width  = VKRL.swapchainExtent.width;
-    VKRL.scope.height = VKRL.swapchainExtent.height;
-    VKRL.scope.colorCount = 1;
-    VKRL.scope.colorFormats[0] = VKRL.swapchainFormat;
-    VKRL.scope.samples = (uint32_t)VKRL.msaaSamples;
-    VKRL.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
+    RLVK.scope.fbSlot = 0;
+    RLVK.scope.width  = RLVK.swapchainExtent.width;
+    RLVK.scope.height = RLVK.swapchainExtent.height;
+    RLVK.scope.colorCount = 1;
+    RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
+    RLVK.scope.samples = (uint32_t)RLVK.msaaSamples;
+    RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
 
-    VKRL.frameActive = true;
+    RLVK.frameActive = true;
 }
 
 // Close the render scope, transition to PRESENT_SRC, submit and present. Called from the platform's
 // SwapScreenBuffer. If nothing drew this frame, still present a cleared frame.
 void rlvkPresent(void)
 {
-    if (getenv("VKRL_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG present FA=%d consumed=%d fc=%llu", (int)VKRL.frameActive, (int)VKRL.frameConsumed, (unsigned long long)VKRL.frameCounter);
-    if (!isGpuReady || !VKRL.swapchain) return;
-    if (VKRL.frameConsumed) { VKRL.frameConsumed = false; VKRL.frameCounter++; return; }  // rlReadScreenPixels already presented
-    if (!VKRL.frameActive) vkBeginFrame();
-    if (!VKRL.frameActive) return;                  // acquire failed (e.g. out-of-date)
+    if (getenv("RLVK_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG present FA=%d consumed=%d fc=%llu", (int)RLVK.frameActive, (int)RLVK.frameConsumed, (unsigned long long)RLVK.frameCounter);
+    if (!isGpuReady || !RLVK.swapchain) return;
+    if (RLVK.frameConsumed) { RLVK.frameConsumed = false; RLVK.frameCounter++; return; }  // rlReadScreenPixels already presented
+    if (!RLVK.frameActive) rlvk_begin_frame();
+    if (!RLVK.frameActive) return;                  // acquire failed (e.g. out-of-date)
 
-    uint32_t fi         = (uint32_t)(VKRL.frameCounter % VKRL_FRAME_INDEX_COUNT);
-    uint32_t imageIndex = VKRL.currentImageIndex;
-    VkCommandBuffer cb  = VKRL.cmdBufs[fi];
+    uint32_t fi         = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    uint32_t imageIndex = RLVK.currentImageIndex;
+    VkCommandBuffer cb  = RLVK.cmdBufs[fi];
 
     vk.CmdEndRendering(cb);
-    vkFinishSwapchainImage(cb);   // resolve (MSAA, sRGB-correct) or flip-blit into the swapchain
+    rlvk_finish_swapchain_image(cb);   // resolve (MSAA, sRGB-correct) or flip-blit into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
@@ -5225,19 +5243,19 @@ void rlvkPresent(void)
             .dstStageMask     = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
             .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .newLayout        = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .image            = VKRL.swapchainImages[imageIndex],
+            .image            = RLVK.swapchainImages[imageIndex],
             .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
         },
     });
 
     vk.EndCommandBuffer(cb);
 
-    vk.QueueSubmit2(VKRL.graphicsQueue, 1, &(VkSubmitInfo2){
+    vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
         VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount   = 1,
         .pWaitSemaphoreInfos      = &(VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = VKRL.acquireSemaphores[fi],
+            .semaphore = RLVK.acquireSemaphores[fi],
             .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
         .commandBufferInfoCount   = 1,
         .pCommandBufferInfos      = &(VkCommandBufferSubmitInfo){
@@ -5245,34 +5263,34 @@ void rlvkPresent(void)
         .signalSemaphoreInfoCount = 1,
         .pSignalSemaphoreInfos    = &(VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = VKRL.renderSemaphores[imageIndex],
+            .semaphore = RLVK.renderSemaphores[imageIndex],
             // Signal after all work (incl. the ->PRESENT_SRC transition) so the present waits for it
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT },
-    }, VKRL.frameFences[fi]);
+    }, RLVK.frameFences[fi]);
 
-    vk.QueuePresentKHR(VKRL.graphicsQueue, &(VkPresentInfoKHR){
+    vk.QueuePresentKHR(RLVK.graphicsQueue, &(VkPresentInfoKHR){
         VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores    = &VKRL.renderSemaphores[imageIndex],
+        .pWaitSemaphores    = &RLVK.renderSemaphores[imageIndex],
         .swapchainCount     = 1,
-        .pSwapchains        = &VKRL.swapchain,
+        .pSwapchains        = &RLVK.swapchain,
         .pImageIndices      = &imageIndex,
     });
 
-    VKRL.frameActive = false;
-    VKRL.frameCounter++;
+    RLVK.frameActive = false;
+    RLVK.frameCounter++;
 }
 
 //----------------------------------------------------------------------------------
-// Internal helpers — math & format mapping
+// Internal Functions Definition - Math and format mapping
 //----------------------------------------------------------------------------------
 
-static Matrix matrixIdentity(void)
+static Matrix rlvk_matrix_identity(void)
 {
     return (Matrix){ 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 }
 
-static Matrix matrixMultiply(Matrix l, Matrix r)
+static Matrix rlvk_matrix_multiply(Matrix l, Matrix r)
 {
     Matrix m;
     m.m0  = l.m0 *r.m0  + l.m1 *r.m4  + l.m2 *r.m8   + l.m3 *r.m12;
@@ -5294,7 +5312,7 @@ static Matrix matrixMultiply(Matrix l, Matrix r)
     return m;
 }
 
-static Matrix matrixTranspose(Matrix m)
+static Matrix rlvk_matrix_transpose(Matrix m)
 {
     return (Matrix){
         m.m0,  m.m4,  m.m8,  m.m12,
@@ -5304,7 +5322,7 @@ static Matrix matrixTranspose(Matrix m)
     };
 }
 
-static Matrix matrixInvert(Matrix m)
+static Matrix rlvk_matrix_invert(Matrix m)
 {
     float a00=m.m0, a01=m.m1, a02=m.m2, a03=m.m3;
     float a10=m.m4, a11=m.m5, a12=m.m6, a13=m.m7;
@@ -5315,7 +5333,7 @@ static Matrix matrixInvert(Matrix m)
     float b06=a20*a31-a21*a30, b07=a20*a32-a22*a30, b08=a20*a33-a23*a30;
     float b09=a21*a32-a22*a31, b10=a21*a33-a23*a31, b11=a22*a33-a23*a32;
     float det = b00*b11 - b01*b10 + b02*b09 + b03*b08 - b04*b07 + b05*b06;
-    if (fabsf(det) < 1e-8f) return matrixIdentity();
+    if (fabsf(det) < 1e-8f) return rlvk_matrix_identity();
     float inv = 1.0f/det;
     Matrix r;
     r.m0 =( a11*b11-a12*b10+a13*b09)*inv;
@@ -5337,7 +5355,7 @@ static Matrix matrixInvert(Matrix m)
     return r;
 }
 
-static int vkPixelDataSize(int width, int height, int format)
+static int rlvk_pixel_data_size(int width, int height, int format)
 {
     int bpp = 0;
     switch (format)
@@ -5357,7 +5375,7 @@ static int vkPixelDataSize(int width, int height, int format)
     return (width*height*bpp)/8;
 }
 
-static VkFormat vkFormatFromRlFormat(int format)
+static VkFormat rlvk_format_from_rl_format(int format)
 {
     switch (format)
     {
