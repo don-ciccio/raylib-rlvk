@@ -621,6 +621,7 @@ typedef struct rlvk_data_t {
 
     bool                    frameActive;        // a swapchain image is acquired and the render scope is open
     bool                    frameConsumed;      // rlReadScreenPixels already ended+presented this frame
+    bool                    acquireWaited;      // this frame's acquire semaphore was consumed by an earlier submit (mid-frame flush)
 
     // 8B-aligned smaller arrays
     rlvk_batch_backing_t  batchBacking[RLVK_FRAME_INDEX_COUNT];
@@ -725,6 +726,7 @@ static void         rlvk_begin_frame        (void);
 static void         rlvk_apply_draw_state    (VkCommandBuffer cb);
 static void         rlvk_defer_destroy       (VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory);
 static void         rlvk_resume_swapchain_scope(VkCommandBuffer cb);
+static void         rlvk_flush_frame           (void);
 static void         rlvk_resolve_msaa       (VkCommandBuffer cb);
 static void         rlvk_finish_swapchain_image(VkCommandBuffer cb);
 static void         rlvk_push_texture       (VkCommandBuffer cb, uint32_t binding, uint32_t textureSlot);
@@ -1952,6 +1954,64 @@ static void rlvk_resume_swapchain_scope(VkCommandBuffer cb)
     RLVK.scope.samples = (uint32_t)RLVK.msaaSamples;
     RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
     if (getenv("RLVK_DEBUG_FBO")) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (unsigned long long)RLVK.frameCounter, RLVK.currentImageIndex);
+}
+
+// Submit the current recording, wait for it to execute, and resume recording with all content
+// preserved. Host-side reads of GPU-written resources (mipmap level-0 readback, texture pixel
+// readback) require every RECORDED command to have executed first: GL runs such reads in
+// command order, so this backend must too (vkDeviceWaitIdle alone cannot execute work that
+// was never submitted). The same frame keeps accumulating afterwards: same arena, same
+// swapchain image (the acquire semaphore is consumed here; later submits skip it).
+static void rlvk_flush_frame(void)
+{
+    if (!RLVK.frameActive) return;
+    uint32_t fi = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cb = RLVK.cmdBufs[fi];
+
+    // Close any open FBO scope through its normal path (attachment layout transitions), then
+    // suspend the swapchain scope
+    uint32_t openFb = RLVK.scope.fbSlot;
+    if (openFb) rlDisableFramebuffer();
+    vk.CmdEndRendering(cb);
+    vk.EndCommandBuffer(cb);
+
+    vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = RLVK.acquireWaited? 0u : 1u,
+        .pWaitSemaphoreInfos    = &(VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = RLVK.acquireSemaphores[fi],
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos    = &(VkCommandBufferSubmitInfo){
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb },
+    }, RLVK.frameFences[fi]);
+    RLVK.acquireWaited = true;
+
+    vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[fi], VK_TRUE, UINT64_MAX);
+    vkResetFences(RLVK.device, 1, &RLVK.frameFences[fi]);
+
+    // Resume recording into the same frame: fresh command buffer, content preserved (LOAD)
+    vkResetCommandPool(RLVK.device, RLVK.cmdPools[fi], 0);
+    vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+
+    // Host writes made after this point (arena bump continues) must be visible again
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &(VkMemoryBarrier2){
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+            .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+                           | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT
+                           | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        },
+    });
+
+    rlvk_resume_swapchain_scope(cb);
+    if (openFb) rlEnableFramebuffer(openFb);
 }
 unsigned int rlGetActiveFramebuffer(void)        { return RLVK.State.currentFramebufferSlot; }
 void rlActiveDrawBuffers(int count)              { (void)count; }
@@ -3335,18 +3395,22 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     if (!t->image || t->format != VK_FORMAT_R8G8B8A8_UNORM) return;
     (void)format;
 
-    if (RLVK.frameActive || RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    // GL order: glGenerateMipmap reads the texture as already-rendered commands left it.
+    // Execute everything recorded so far (a render texture may have been drawn THIS frame),
+    // then drain in-flight work before the host-side level-0 readback below
+    rlvk_flush_frame();
+    if (RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
 
     // Read back level 0
     unsigned char *level0 = (unsigned char *)RL_MALLOC((size_t)w*h*4);
     vk.CopyImageToMemory(RLVK.device,
-        &(VkCopyImageToMemoryInfoEXT){
-            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+        &(VkCopyImageToMemoryInfo){
+            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO,
             .srcImage       = t->image,
             .srcImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             .regionCount    = 1,
-            .pRegions       = &(VkImageToMemoryCopyEXT){
-                VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+            .pRegions       = &(VkImageToMemoryCopy){
+                VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY,
                 .pHostPointer     = level0,
                 .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                 .imageExtent      = { (uint32_t)w, (uint32_t)h, 1 },
@@ -3469,15 +3533,19 @@ void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
     size_t gpuBytes = expanded ? pixels*4 : (size_t)rlvk_pixel_data_size(width, height, format);
     void *gpuData = RL_MALLOC(gpuBytes);
 
-    if (RLVK.frameActive || RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    // GL order: glGetTexImage sees the texture as already-issued commands left it. Execute the
+    // current recording first (a render texture read back mid-frame was returning zeros), then
+    // drain in-flight frames before the host-side copy
+    rlvk_flush_frame();
+    if (RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
     vk.CopyImageToMemory(RLVK.device,
-        &(VkCopyImageToMemoryInfoEXT){
-            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+        &(VkCopyImageToMemoryInfo){
+            VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO,
             .srcImage       = t->image,
             .srcImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             .regionCount    = 1,
-            .pRegions       = &(VkImageToMemoryCopyEXT){
-                VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+            .pRegions       = &(VkImageToMemoryCopy){
+                VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY,
                 .pHostPointer     = gpuData,
                 .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
                 .imageExtent      = { (uint32_t)width, (uint32_t)height, 1 },
@@ -3559,7 +3627,8 @@ unsigned char *rlReadScreenPixels(int width, int height)
 
     vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
         VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount   = 1, .pWaitSemaphoreInfos = &(VkSemaphoreSubmitInfo){
+        .waitSemaphoreInfoCount   = RLVK.acquireWaited? 0u : 1u,    // a mid-frame flush may have consumed it
+        .pWaitSemaphoreInfos      = &(VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = RLVK.acquireSemaphores[fi],
             .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
         .commandBufferInfoCount   = 1, .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){
@@ -3568,6 +3637,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = RLVK.renderSemaphores[imageIndex],
             .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } },
         RLVK.frameFences[fi]);
+    RLVK.acquireWaited = true;
 
     vk.QueuePresentKHR(RLVK.graphicsQueue, &(VkPresentInfoKHR){
         VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -5227,6 +5297,7 @@ static void rlvk_begin_frame(void)
                        RLVK.acquireSemaphores[fi], VK_NULL_HANDLE, &imageIndex);
     if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;    // TODO(vk): recreate swapchain on resize
     RLVK.currentImageIndex = imageIndex;
+    RLVK.acquireWaited = false;
 
     vkResetFences(RLVK.device, 1, &RLVK.frameFences[fi]);
 
@@ -5370,7 +5441,7 @@ void rlvkPresent(void)
 
     vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
         VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount   = 1,
+        .waitSemaphoreInfoCount   = RLVK.acquireWaited? 0u : 1u,    // a mid-frame flush may have consumed it
         .pWaitSemaphoreInfos      = &(VkSemaphoreSubmitInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = RLVK.acquireSemaphores[fi],
