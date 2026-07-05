@@ -2249,12 +2249,8 @@ void rlglInit(int width, int height)
     // constants - uv vec2(0,0) @0, opaque white @8, +Z normal @12, bone ids/weights @24/@28 both
     // set to GL's generic vertex attribute DEFAULT (0,0,0,1): with SUPPORT_GPU_SKINNING=0 raylib
     // never uploads bone buffers, and GL shaders read that default for the unbound attributes
-    // Padded to 256 bytes: VK_LAYER_KHRONOS_validation (SDK 1.4.313.1) mis-sizes zero-divisor
-    // instance-rate bindings (VUID-vkCmdDraw*-None-02721 false flag: a divisor-0 stride-0
-    // attribute fetches exactly formatSize bytes at the binding offset, provably in bounds);
-    // generous padding keeps every such fetch inside even the layer's wrong bound
-    struct { float uv[2]; unsigned int white; float normal[3]; unsigned char boneIds[4]; float boneW[4]; unsigned char pad[212]; } dummyData =
-        { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 }, { 0.0f, 0.0f, 0.0f, 1.0f }, { 0 } };
+    struct { float uv[2]; unsigned int white; float normal[3]; unsigned char boneIds[4]; float boneW[4]; } dummyData =
+        { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 }, { 0.0f, 0.0f, 0.0f, 1.0f } };
     RLVK.dummyAttribSlot = rlvk_create_vbo(&dummyData, sizeof(dummyData), false);
 
     // Runtime GLSL: when shaderc is available, replace the embedded default shader with the stock
@@ -4171,6 +4167,15 @@ static bool rlvk_init_instance(void)
         "VUID-vkCmdDrawIndexed-None-08612",
         "VUID-vkCmdDraw-None-08612",
 
+        // FALSE FLAG (SDK 1.4.313.1): the layer mis-sizes ZERO-DIVISOR instance-rate vertex
+        // bindings (the vertexAttributeInstanceRateZeroDivisor broadcast used for mesh
+        // attributes the vertex data lacks). A divisor-0 stride-0 attribute fetches exactly
+        // formatSize bytes at the binding offset; the layer flagged a 4-byte R8G8B8A8 fetch
+        // at relative offset 0 of a binding with 248 bytes available ("Vertices count: 0"
+        // betrays the broken bound computation - padding the buffer does not silence it).
+        "VUID-vkCmdDrawIndexed-None-02721",
+        "VUID-vkCmdDraw-None-02721",
+
         // GL semantics, not a defect: depth-only framebuffers (shadowmaps) legally run
         // fragment shaders whose color output has no attachment to land in; GL discards such
         // writes silently and this backend reproduces GL behavior bit-for-bit.
@@ -4196,9 +4201,11 @@ static bool rlvk_init_instance(void)
         "BestPractices-AMD-ClearAttachment-FastClearValues-color",
         // - One dedicated allocation per resource keeps the backend simple and mirrors the
         //   one-GL-object-per-resource model; a suballocator is a deliberate non-goal
+        //   (ReuseAllocations likewise advises pooling freed allocations)
         "BestPractices-vkAllocateMemory-small-allocation",
         "BestPractices-vkBindImageMemory-small-dedicated-allocation",
         "BestPractices-vkBindBufferMemory-small-dedicated-allocation",
+        "BestPractices-NVIDIA-AllocateMemory-ReuseAllocations",
     };
 
     return vkCreateInstance(
