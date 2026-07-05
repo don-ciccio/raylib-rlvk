@@ -2040,8 +2040,15 @@ void rlBlitFramebuffer(int sx, int sy, int sw, int sh, int dx, int dy, int dw, i
         .imageMemoryBarrierCount = 2,
         .pImageMemoryBarriers = (VkImageMemoryBarrier2[]){
             {   VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask     = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                .srcAccessMask    = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                // Access matched to the tracked OLD layout: after rlDisableFramebuffer the
+                // depth texture rests in SHADER_READ_ONLY (sampled); only when still bound
+                // as an attachment do prior depth writes need making available
+                .srcStageMask     = (srcDepth->currentLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)?
+                                        (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) :
+                                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                .srcAccessMask    = (srcDepth->currentLayout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)?
+                                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT :
+                                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 .dstStageMask     = VK_PIPELINE_STAGE_2_BLIT_BIT,
                 .dstAccessMask    = VK_ACCESS_2_TRANSFER_READ_BIT,
                 .oldLayout        = srcDepth->currentLayout,
