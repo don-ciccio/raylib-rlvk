@@ -4330,19 +4330,19 @@ static bool rlvk_init_logical_device(void)
         RLVK.Caps.pageableMemory = (hasPriority && hasPageable);
     }
 
-    float prio = 1.0f;
+    float queuePriority = 1.0f;
     VkDeviceQueueCreateInfo queues[RLVK_QUEUE_COUNT] = {
         [RLVK_QUEUE_GRAPHICS] = {
             VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = RLVK.graphicsFamily,
             .queueCount       = 1,
-            .pQueuePriorities = &prio,
+            .pQueuePriorities = &queuePriority,
         },
         [RLVK_QUEUE_TRANSFER] = {
             VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
             .queueFamilyIndex = RLVK.transferFamily,
             .queueCount       = 1,
-            .pQueuePriorities = &prio,
+            .pQueuePriorities = &queuePriority,
         },
     };
     uint32_t queueCount = (RLVK.transferFamily != RLVK.graphicsFamily) ? RLVK_QUEUE_COUNT : 1;
