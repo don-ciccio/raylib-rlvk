@@ -19,8 +19,9 @@ raylib v6.0 — A simple, easy-to-use C99 library for video games programming. N
 - `src/rtext.c` — Text rendering, font loading (TTF, FNT, BDF)
 - `src/rmodels.c` — 3D models, animation, mesh generation, collision
 - `src/raudio.c` — Audio loading, playback, streaming (WAV, OGG, MP3, FLAC, XM, MOD, QOA)
-- `src/rlgl.h` — OpenGL abstraction layer (header-only, standalone-capable). NEVER modify this header — the Vulkan backend (`rlvk.h`) implements the same API.
-- `src/rlvk.h` — Vulkan 1.4 backend implementation of `rlgl.h` (single-header library, `RLVK_IMPLEMENTATION` toggle). See "Vulkan Backend" section below.
+- `src/rlgl.h` — OpenGL abstraction layer (header-only, standalone-capable). NEVER modify this header — the Vulkan backend (`rlvk.h`) implements the same API. Three interchangeable graphics backends sit behind the `rl*` API: OpenGL drivers (rlgl's own GL paths), software (`rlsw.h`), and Vulkan (`rlvk.h`) — selected at compile time via `GRAPHICS=GRAPHICS_API_*`.
+- `src/rlvk.h` — Vulkan 1.4 backend implementation of `rlgl.h` (single-header library, `RLVK_IMPLEMENTATION` toggle, same integration role as `rlsw.h`). See "Vulkan Backend" section below.
+- `src/external/rlsw.h` — software rasterizer backend (`GRAPHICS_API_OPENGL_SOFTWARE`): implements the GL-1.1 subset that rlgl's GL-1.1 path consumes; CPU-deterministic (tested bit-exact against its own baseline).
 - `src/raymath.h` — Vector/matrix/quaternion math (header-only, standalone-capable)
 - `src/rcamera.h` — Camera systems (header-only, standalone-capable)
 - `src/rgestures.h` — Gesture detection (header-only, standalone-capable)
@@ -128,80 +129,41 @@ Required 1.1-core features: `multiview`.
 - Shader handles, texture handles, FB handles are slot indices into internal tables (not Vulkan handles directly). `unsigned int 0` = invalid slot.
 - The compile barrier: `rlvk.h` defines `GRAPHICS_API_VULKAN_14` and `GRAPHICS_API_OPENGL_33` (the latter solely to fix `rlVertexBuffer`'s struct layout). It does NOT define `RLGL_IMPLEMENTATION`. An `#error` triggers if `RLGL_IMPLEMENTATION` is also defined in the same build.
 
-### Coding conventions (mandatory in this file)
+### Coding conventions (mandatory in this file — rlsw-aligned, 2026-07-04)
 
-**Compound literals for all Vulkan struct construction.** `sType` is the first positional value (no `.sType =`). `pNext` is the second positional value when non-NULL — when NULL, omit it entirely. All other fields use designated initializers, and ONLY when non-default. Default-zero fields are omitted.
+`rlvk.h` follows the same house patterns as `rlgl.h`/`rlsw.h` so it reads as a sibling backend: raylib banner format (DESCRIPTION/FEATURES/CONFIGURATION/DEPENDENCIES/zlib), `RLVK_VERSION`, `RLVKAPI` function specifier, `#undef RLVK_IMPLEMENTATION` inside the implementation block, and rlgl.h's exact section skeleton (`Defines and Macros` / `Types and Structures Definition` / `Global Variables Definition` / `Module Functions Declaration` / `Module Functions Definition - Matrix operations | Vertex level operations | OpenGL style functions | rlgl functionality` with rlgl's subsection headers / `Internal Functions Definition`). No em-dashes in comments.
+
+**Naming (mirrors rlsw: `sw*` public / `sw_*` internal / `SW_*` macros / `RLSW` context):**
+- Public hooks: `rlvkPascalCase` with `RLVKAPI` (`rlvkAttachSurface`, `rlvkPresent`).
+- Internal statics: `rlvk_snake_case` (`rlvk_begin_frame`, `rlvk_apply_draw_state`, `rlvk_alloc_memory`, `rlvk_matrix_multiply`).
+- Internal types: `rlvk_*_t` (`rlvk_texture_slot_t`, `rlvk_shader_slot_t`, `rlvk_dead_resource_t`).
+- Macros/constants/tunables: `RLVK_*` (`RLVK_CHECK`, `RLVK_ALLOC` = NULL, `RLVK_COUNTOF`, `RLVK_CHECK_LOG`).
+- Global context: `RLVK` (type `rlvk_data_t`). The `vk` prefix therefore means ONLY the real Vulkan API; `vk.*` is the runtime-loaded entry-point dispatch table (`RLVK_PFN_FUNCS` X-macro).
+
+**Compound literals for all Vulkan struct construction.** `sType` is the first positional value (no `.sType =`). `pNext` is the second positional value when non-NULL — when NULL, omit it entirely. All other fields use designated initializers, and ONLY when non-default:
 
 ```c
-VK_CHECK(vkCreateSemaphore(VKRL.device,
+RLVK_CHECK(vkCreateSemaphore(RLVK.device,
     &(VkSemaphoreCreateInfo){
         VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
         &(VkSemaphoreTypeCreateInfo){
             VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
             .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
         },
-    }, VK_ALLOC, &VKRL.timelineSemaphore));
+    }, RLVK_ALLOC, &RLVK.timelineSemaphore));
 ```
 
-**Anonymous enums with `_COUNT`** for fixed lookup tables and array sizes:
+**Anonymous enums with `_COUNT`** for fixed tables (`RLVK_QUEUE_*`, `RLVK_DEV_EXT_*`), array designated initializers with bracket-enum indices for the corresponding tables. pNext chains: max one level of literal nesting; longer chains use sequential stack declarations.
 
-```c
-enum {
-    VKRL_QUEUE_GRAPHICS,
-    VKRL_QUEUE_TRANSFER,
-    VKRL_QUEUE_COUNT,
-};
-```
+**Struct field ordering — descending alignment, bools at the bottom** (8B handles/pointers/8B-arrays, then 4B ints/floats/enums, then 1B), larger arrays first within a tier. Applies to every struct including `rlvk_data_t` and its `State`/`Caps` substructs.
 
-**Array designated initializers with bracket-enum indices:**
+**Resource lifetime.** GPU objects released while a command buffer may still reference them (recorded OR executing) go through `rlvk_defer_destroy` — destroyed when their frame slot's fence is next waited. Never destroy directly mid-frame; `vkDeviceWaitIdle` does NOT protect a still-recording command buffer.
 
-```c
-static const char *deviceExtensions[VKRL_DEV_EXT_COUNT] = {
-    [VKRL_DEV_EXT_SHADER_OBJECT  ] = VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
-    [VKRL_DEV_EXT_HOST_IMAGE_COPY] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
-    [VKRL_DEV_EXT_SWAPCHAIN      ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-};
-```
-
-**`PFN_FUNCS` X-macro** for declaring and loading Vulkan function pointers (one definition list, used twice):
-
-```c
-#define PFN_FUNCS                       \
-    PFN_FUNC(CreateShadersEXT)          \
-    PFN_FUNC(CmdBindShadersEXT)         \
-    /* ... */
-
-#define PFN_FUNC(_func) static PFN_vk##_func vk##_func;
-PFN_FUNCS
-#undef PFN_FUNC
-
-// Inside vkLoadEntrypoints():
-#define PFN_FUNC(_func) vk##_func = (PFN_vk##_func)vkGetDeviceProcAddr(VKRL.device, "vk" #_func);
-PFN_FUNCS
-#undef PFN_FUNC
-```
-
-**Naming.** `vk` prefix (no underscore) for Vulkan-specific helpers that don't collide with the API: `vkPixelDataSize`, `vkFormatFromRlFormat`, `vkAllocTextureSlot`, `vkFindMemoryType`. Where collision would occur (e.g. `vkCreateInstance`), use `vkInit*` instead: `vkInitInstance`, `vkInitLogicalDevice`, `vkInitBindless`, `vkInitFrameRing`. Matrix helpers stay lower-camelCase: `matrixIdentity`, `matrixMultiply`. Internal `RLAPI` function bodies use the same `PascalCase` as the public API by definition.
-
-**Macros.** `VK_ALLOC` (= `NULL`), `COUNT(arr)`, `VK_CHECK(expr)` (logs on non-`VK_SUCCESS`), `CHECK(cond, msg)` (logs on truthy condition).
-
-**Struct field ordering — descending size, bools at the bottom.** Inside any `typedef struct` (or anonymous nested struct), order fields from largest alignment to smallest:
-
-1. 8B-aligned: pointers, handles (`VkInstance`/`VkDevice`/etc. are dispatchable handles, `VkBuffer`/`VkImage`/etc. are non-dispatchable but still 64-bit on 64-bit platforms), `uint64_t`, structs/arrays whose largest member is 8B-aligned.
-2. 4B-aligned: `int`, `uint32_t`, `float`, enums (`VkFormat`, `VkImageLayout`, etc.), arrays of 4B types, `Matrix` (which is 4B-aligned floats).
-3. 1B-aligned: `bool`, `unsigned char`, arrays of these.
-
-Within a tier, prefer larger total bytes first (large arrays before small fields of the same alignment) for readability.
-
-This applies to ALL structs in the file including the global `rlvkData` and its nested `State` and `Caps` substructs. The global `rlvkData` ordering puts the big slot tables first, then `State`, then smaller arrays/handles, then 4B and Caps, then bool-free 4B scalars.
+**Validation.** The suite is expected to run clean under full `VK_LAYER_KHRONOS_validation` settings (including GPU-AV and best practices). Verified false flags and accepted-by-design vendor advisories are suppressed IN CODE via the `VK_EXT_layer_settings` `message_id_filter` list in `rlvk_init_instance`, each entry with a justification comment and the layer version it was verified against. Never suppress without that documentation.
 
 ### Tunables
 
-Defined at the top of the file with `#ifndef` guards (override at build time):
-- `VKRL_BINDLESS_MAX_TEXTURES` (default 16384)
-- `VKRL_MAX_SHADER_SLOTS` (default 256)
-- `VKRL_MAX_FRAMEBUFFER_SLOTS` (default 64)
-- `VKRL_MAX_BUFFER_SLOTS` (default 4096)
+Defined near the top with `#ifndef` guards (override at build time): `RLVK_MAX_TEXTURE_SLOTS` (16384), `RLVK_MAX_SHADER_SLOTS` (256), `RLVK_MAX_FRAMEBUFFER_SLOTS` (64), `RLVK_MAX_BUFFER_SLOTS` (4096), `RLVK_MAX_DEAD_RESOURCES` (256), `RLVK_ARENA_SLOTS` (8).
 
 ### Platform integration (out of scope of `rlgl.h`)
 

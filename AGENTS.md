@@ -39,13 +39,30 @@ Branch `vulkan-backend`. **581 / 646 frames pass** (from 9 at project start), **
 - **Shading ULP just above tolerance** (~20 frames, deltas 3-28): normalmap, basic_lighting,
   pbr, simple_mask, fog, shadowmap, custom_uniform, vr (2 px) — pow/normalize noise.
 
-**Tolerance policy APPLIED (2026-07-04): the suite is GREEN — OVERALL PASS.**
+**Suite GREEN + VALIDATION CLEAN (2026-07-04, run 35): OVERALL PASS — 578 bit-exact +
+47 tolerated + 21 skipped, 0 failures — and ZERO Vulkan validation messages of any
+severity across every example under full VK_LAYER_KHRONOS_validation settings
+(GPU-assisted + sync + best practices, SDK 1.4.313.1).**
+
 `image_comparison_diff` gained an `allow <example> <maxDiffPixelsPerFrame>` config key:
-bit-exact remains the default; the 19 knife-edge examples above carry per-frame pixel
-budgets sized from measured run-30 worst frames with ~3x headroom (real regressions have
+bit-exact remains the default; the knife-edge examples above carry per-frame pixel
+budgets sized from measured worst frames with ~3x headroom (real regressions have
 always measured >= 1000s px, far above every budget). Tolerated frames print as `PASS~`
 and get their own section in report.html — allowances stay visible, never silent.
-Result: **581 bit-exact + 47 tolerated + 18 skipped = 0 failures, exit 0.**
+
+Validation campaign (runs 31-35): 63 unique message classes triaged to zero. Real fixes:
+swapchain/texture/arena usage bits, fence-gated deferred destruction (rlvk_defer_destroy —
+mid-record destroys invalidated command buffers), rlvk_flush_frame (GL-ordered host
+readbacks: submit+wait+resume; made lightmap PIXEL-PERFECT and fixed mid-frame
+LoadImageFromTexture), host-image-copy on 1.4 core names, whole-pool command reset,
+rlvk_alloc_memory consolidation with VK_EXT_memory_priority, barrier access masks matched
+to layouts. False flags + accepted-by-design advisories suppressed IN CODE with
+justification and layer version (message_id_filter, rlvk_init_instance). rlvk.h is fully
+rlsw-pattern aligned (rlvk_snake_case internals, RLVK context, raylib banner/sections).
+NOTE: equivalence captures must run with VK_LOADER_LAYERS_DISABLE='~all~' — a
+vkconfig-forced GPU-AV instruments shaders and perturbs rendered pixels (corrupted run
+32). shaders_rlgl_compute is excluded: compute dispatch is unimplemented. Suite runner:
+/c/msys64/tmp/claude/vk_suite.sh <runN>; validation sweep: val_sweep.sh.
 
 The software renderer (`src/external/rlsw.h`, `GRAPHICS=GRAPHICS_API_OPENGL_SOFTWARE`)
 has its own SELF-BASELINE suite (`image_comparison_rlsw.ini`): rlsw is a CPU rasterizer,
