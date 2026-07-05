@@ -75,7 +75,7 @@ function of the frame counter (fixed 60fps clock, fixed RNG seed, neutralized mo
 fixed), and `EndDrawing` screenshots frames `RAYLIB_SHOT_FRAMES` (default `0,10,30`) to
 `RAYLIB_SHOT_DIR`, then `exit(0)`.
 
-- Baseline (GL reference): `raylib_tests/image_equivalence/baseline/<example>/frame_00NN.png`.
+- Baseline (GL reference): `raylib_tests/image_equivalence/rlgl_baseline/<example>/frame_00NN.png`.
 - Candidate (Vulkan): `.../rlvk/<example>/...`. Config `image_comparison.ini` sets `cmp_dir rlvk`.
 - Tools (C99, in `raylib_tests/src/`): `image_comparison_capture`, `image_comparison_diff`
   (prints PASS/FAIL per frame + writes `report.html` with ref/candidate/amplified-diff images).
@@ -91,8 +91,8 @@ then build Vulkan lib → build examples.
 # 1. build vulkan+det lib (above), then the one example (link vulkan)
 # 2. capture 3 frames:
 ( cd examples/<cat> && RAYLIB_SHOT_DIR=/tmp/x RAYLIB_SHOT_FRAMES=0,10,30 timeout 12 ./the_example.exe )
-# 3. mini-diff vs baseline: put baseline/<ex> and rlvk/<ex> under a temp dir with a tiny
-#    image_comparison.ini (ref_dir baseline, cmp_dir rlvk, tolerance 2) and run image_comparison_diff.
+# 3. mini-diff vs baseline: put rlgl_baseline/<ex> and rlvk/<ex> under a temp dir with a tiny
+#    image_comparison.ini (ref_dir rlgl_baseline, cmp_dir rlvk, tolerance 2) and run image_comparison_diff.
 ```
 
 ### Verifying pixels

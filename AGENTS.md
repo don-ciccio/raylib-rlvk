@@ -63,7 +63,7 @@ cd src && mingw32-make GRAPHICS=GRAPHICS_API_VULKAN_14 RAYLIB_LIBTYPE=STATIC \
 #   VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation ./example.exe
 ```
 
-Image-equivalence tests live in the sibling repo `../raylib_tests` (baseline vs rlvk, per-frame
+Image-equivalence tests live in the sibling repo `../raylib_tests` (rlgl_baseline vs rlvk, per-frame
 PASS/FAIL + report.html). Comparison tools link GL raylib; examples link Vulkan raylib.
 
 ## Rules
