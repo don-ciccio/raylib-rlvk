@@ -64,7 +64,7 @@ cd src && mingw32-make GRAPHICS=GRAPHICS_API_VULKAN_14 RAYLIB_LIBTYPE=STATIC \
 ```
 
 Image-equivalence tests live in the sibling repo `../raylib_tests` (rlgl_baseline vs rlvk, per-frame
-PASS/FAIL + report.html). Comparison tools link GL raylib; examples link Vulkan raylib.
+PASS/FAIL + report_rlvk.html). Comparison tools link GL raylib; examples link Vulkan raylib.
 
 ## Rules
 - NEVER modify `rlgl.h`. Match its patterns in `rlvk.h`.
