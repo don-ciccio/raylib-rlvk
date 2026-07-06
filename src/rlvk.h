@@ -950,13 +950,16 @@ static bool rlvkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, ui
     shaderc_compile_options_t opts = p_shaderc_compile_options_initialize();
     p_shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
     p_shaderc_compile_options_set_vulkan_rules_relaxed(opts, true);
-    // NOTE: spirv-opt stays OFF. Two measured experiments: (1) optimization_level alone
-    // strips the symbol names the reflection contract and VS/FS name-matching need and breaks
-    // rendering; (2) optimization_level + generate_debug_info renders correctly but improves
-    // heavy fragment shaders by only ~0.15% - the driver re-optimizes SPIR-V regardless. The
-    // remaining ~2% deficit vs the GL driver's GLSL front-end on fragment-saturated scenes is
-    // driver codegen variance (outputs are bit-identical, so the math is the same), verified
-    // with vkCmdWriteTimestamp2 spans (RLVK_GPU_TRACE): present chain 0.06 ms, all else shader.
+    // NOTE: spirv-opt stays OFF. Measured experiments on fragment-ALU-saturated scenes:
+    // (1) optimization_level alone strips the symbol names reflection and VS/FS name-matching
+    // need and breaks rendering; (2) + generate_debug_info renders correctly but gains ~0.15%.
+    // The ~2% deficit vs rlgl on such scenes was then isolated conclusively: the SAME shader
+    // as GL-flavored SPIR-V through GL_ARB_gl_spirv runs at full GL speed (front-end innocent),
+    // a UBO-backed variant equals loose uniforms (storage innocent), clocks/utilization match
+    // (2925 MHz, 100%), the present chain is 0.06 ms, and outputs are bit-identical. What
+    // differs is the driver itself: NVIDIA's GL and Vulkan stacks carry separate shader
+    // compiler backends, and the Vulkan one schedules such shaders slightly worse. Not
+    // addressable from application code.
     p_shaderc_compile_options_set_auto_bind_uniforms(opts, true);
     p_shaderc_compile_options_set_auto_map_locations(opts, true);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_VS);
