@@ -88,12 +88,12 @@ NEVER define `RLGL_IMPLEMENTATION` and `RLVK_IMPLEMENTATION` in the same build �
 
 ### Status
 
-Initial skeleton. Real implementations: matrix stack, vertex submission hot path, render-batch allocation with persistent-mapped GPU buffer, Vulkan instance/device/queue creation, bindless descriptor set, frame ring. Stubbed (with TODO markers and design notes): texture upload, shader-object creation, framebuffer rendering scope management, the actual draw flush in `rlDrawRenderBatch`.
+Feature-complete against the image-equivalence suite (raylib_tests: 578 bit-exact + 47 tolerated + 21 skipped vs the GL baseline, zero Vulkan validation findings under full layer settings). Remaining known gap: compute dispatch / SSBO binding (`shaders_rlgl_compute` excluded).
 
 ### Hard requirements — Vulkan 1.4 minimum
 
 Required device extensions:
-- `VK_EXT_shader_object` — replaces all `VkPipeline` objects with `VkShaderEXT`. There are NO pipelines in this backend.
+- `VK_EXT_shader_object` — `VkShaderEXT` objects are still created per shader slot, but since the 2026-07-05 pipeline pivot the draw paths bind cached `VkPipeline`s instead (see Architecture commitments); the extension requirement is slated for demotion to optional once the shader-object code is removed.
 - `VK_EXT_host_image_copy` — direct CPU→VkImage upload, no staging buffer dance.
 - `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively (`vkCmdSetDepthClipNegativeOneToOneEXT`), so shaders (including user shaders) need no clip-z remap.
 - `VK_EXT_sample_locations` — MSAA scopes set GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern) so edge coverage matches the GL backend bit-for-bit under unmirrored rendering.
@@ -108,7 +108,7 @@ Required 1.1-core features: `multiview`.
 
 ### Architecture commitments
 
-- **No `VkPipeline` objects.** Shader objects are bound via `vkCmdBindShadersEXT`. Linked stages use `VK_SHADER_CREATE_LINK_STAGE_BIT_EXT` for performance. `vkGetShaderBinaryDataEXT` persists per-shader binaries to disk for warm starts.
+- **Cached `VkPipeline` draw path.** (ARCHITECTURE PIVOT 2026-07-05, reverses the original "no pipelines" commitment after draw-cost measurements.) GL-equivalent state is baked into monolithic pipelines keyed by `rlvkPipelineKey` (shader slot, topology, vertex layout, blend, cull/polygon, depth, samples + GL sample locations, attachment formats) and bound once per state combo; only viewport and scissor stay dynamic (`VK_DYNAMIC_STATE_*_WITH_COUNT`), both dedup-gated. The `VkPipelineCache` is persisted to disk (`%TEMP%/raylib_rlvk.pipelinecache`) so warm runs create every pipeline instantly. raylib workloads use a small bounded key set (`RLVK_MAX_PIPELINES` 256). `VK_EXT_graphics_pipeline_library` fast-linking is detected (`Caps.graphicsPipelineLibrary`) but not yet wired (`RLVK_FASTLINK` reserved).
 - **No `VkRenderPass` / `VkFramebuffer` objects.** All rendering uses `vkCmdBeginRendering` / `vkCmdEndRendering`. `rlEnableFramebuffer` is bookkeeping; the rendering scope opens lazily at next draw.
 - **Per-unit push-descriptor textures.** (ARCHITECTURE PIVOT 2026-07-03, replaces the original bindless design.) Set 0 is a push-descriptor layout of combined image samplers, one binding per GL texture unit (binding 0 = `texture0`). Each draw pushes the textures its shader consumes via `vkCmdPushDescriptorSet`, matching rlgl's texture-unit model exactly; draws split per texture like rlgl (which the batch logic always did anyway).
 - **Real vertex input.** (PIVOT.) Batch and mesh vertex data are bound as actual vertex buffers via `vkCmdSetVertexInputEXT` at raylib's canonical attribute locations (0=position, 1=texcoord, 2=normal, 3=color), so stock raylib GLSL vertex shaders (`in vec3 vertexPosition;` …) compile unmodified. Missing mesh attributes are satisfied with the instance-rate divisor-0 broadcast trick (`vertexAttributeInstanceRateZeroDivisor`, 1.4 core).
@@ -173,8 +173,8 @@ The Vulkan instance/device are created in `rlglInit`. The platform layer (`platf
 
 - `VK_EXT_descriptor_buffer` — push descriptors + BDA cover everything needed; descriptor buffer would refactor without simplifying.
 - **Bindless texture array** — the original design; abandoned in the 2026-07-03 pivot. Draws were already split per texture (rlgl semantics), so bindless bought nothing and forced a `texIndex` dialect into every shader, breaking stock-GLSL compatibility.
-- `VK_EXT_graphics_pipeline_library` — obsoleted by shader objects.
-- `VkPipelineCache` — replaced by per-shader binary caching via `vkGetShaderBinaryDataEXT`.
+- `VK_EXT_graphics_pipeline_library` — detected and feature-enabled when present (`Caps.graphicsPipelineLibrary`), reserved for `RLVK_FASTLINK` fast-linked pipeline builds; not yet consumed.
+- `vkGetShaderBinaryDataEXT` per-shader binary caching — the originally planned warm-start story; superseded by the 2026-07-05 pipeline pivot's disk-persisted `VkPipelineCache` (never implemented).
 - Mesh shaders, descriptor buffer, fragment shading rate, ray tracing — out of scope for raylib's immediate-mode batched workload.
 
 ### Build integration (TODO)
