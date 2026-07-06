@@ -958,8 +958,16 @@ static bool rlvkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, ui
     // a UBO-backed variant equals loose uniforms (storage innocent), clocks/utilization match
     // (2925 MHz, 100%), the present chain is 0.06 ms, and outputs are bit-identical. What
     // differs is the driver itself: NVIDIA's GL and Vulkan stacks carry separate shader
-    // compiler backends, and the Vulkan one schedules such shaders slightly worse. Not
-    // addressable from application code.
+    // compiler backends, and the Vulkan one schedules such shaders slightly worse. The gap
+    // follows the API STACK, not the shader representation - GL compiles GLSL text and
+    // SPIR-V binaries equally fast, so converting SPIR-V back to GLSL could not help even
+    // if Vulkan accepted GLSL (it only accepts SPIR-V). Not addressable from application
+    // code; recheck after driver updates.
+    // Spec-level levers audited (Vulkan-Docs appendices/spirvenv.adoc): absent explicit FP
+    // execution modes Vulkan already assumes AllowContract/AllowReassoc/AllowRecip/
+    // AllowTransform + NSZ/NotInf/NotNaN, so no unset fast-math flag exists; robustBufferAccess
+    // is not enabled here (would pessimize codegen); no DISABLE_OPTIMIZATION pipeline flag is
+    // set; VK_NV_glsl_shader (GLSL direct to Vulkan) is not exposed by modern NVIDIA drivers.
     p_shaderc_compile_options_set_auto_bind_uniforms(opts, true);
     p_shaderc_compile_options_set_auto_map_locations(opts, true);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_VS);
