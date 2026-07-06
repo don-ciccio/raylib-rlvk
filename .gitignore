@@ -138,3 +138,4 @@ raylib.com/
 src/*protocol.h
 src/*protocol-code.h
 src/*protocol-code.c
+.claude/settings.local.json
