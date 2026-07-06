@@ -342,7 +342,6 @@ enum {
 // through VkPhysicalDeviceVulkan14Features.hostImageCopy (requesting VK_EXT_host_image_copy
 // on a 1.4 device raises a deprecated-extension validation warning)
 enum {
-    RLVK_DEV_EXT_SHADER_OBJECT,
     RLVK_DEV_EXT_DEPTH_CLIP_CONTROL,
     RLVK_DEV_EXT_SAMPLE_LOCATIONS,
     RLVK_DEV_EXT_SWAPCHAIN,
@@ -377,10 +376,6 @@ enum {
 //----------------------------------------------------------------------------------
 #define RLVK_PFN_FUNCS                                       \
     /* shader_object */                                 \
-    RLVK_PFN_FUNC(CreateShadersEXT)                          \
-    RLVK_PFN_FUNC(DestroyShaderEXT)                          \
-    RLVK_PFN_FUNC(GetShaderBinaryDataEXT)                    \
-    RLVK_PFN_FUNC(CmdBindShadersEXT)                         \
     /* host_image_copy */                               \
     RLVK_PFN_FUNC(CopyMemoryToImage)                      \
     RLVK_PFN_FUNC(CopyImageToMemory)                      \
@@ -391,36 +386,8 @@ enum {
     RLVK_PFN_FUNC(CmdPipelineBarrier2)                       \
     RLVK_PFN_FUNC(QueueSubmit2)                              \
     /* dynamic_rendering_local_read (1.4 core, un-suffixed names) */ \
-    RLVK_PFN_FUNC(CmdSetRenderingAttachmentLocations)        \
-    RLVK_PFN_FUNC(CmdSetRenderingInputAttachmentIndices)     \
     /* extended dynamic state (1.3 core, used heavily) */\
-    RLVK_PFN_FUNC(CmdSetCullMode)                            \
-    RLVK_PFN_FUNC(CmdSetFrontFace)                           \
-    RLVK_PFN_FUNC(CmdSetDepthTestEnable)                     \
-    RLVK_PFN_FUNC(CmdSetDepthWriteEnable)                    \
-    RLVK_PFN_FUNC(CmdSetDepthCompareOp)                      \
-    RLVK_PFN_FUNC(CmdSetPrimitiveTopology)                   \
-    RLVK_PFN_FUNC(CmdSetPrimitiveRestartEnable)              \
-    RLVK_PFN_FUNC(CmdSetRasterizerDiscardEnable)             \
-    RLVK_PFN_FUNC(CmdSetStencilTestEnable)                   \
-    RLVK_PFN_FUNC(CmdSetDepthBiasEnable)                     \
-    RLVK_PFN_FUNC(CmdSetViewportWithCount)                   \
-    RLVK_PFN_FUNC(CmdSetScissorWithCount)                    \
     /* EDS3 (pulled in by shader_object) */             \
-    RLVK_PFN_FUNC(CmdSetPolygonModeEXT)                      \
-    RLVK_PFN_FUNC(CmdSetRasterizationSamplesEXT)             \
-    RLVK_PFN_FUNC(CmdSetSampleMaskEXT)                       \
-    RLVK_PFN_FUNC(CmdSetAlphaToCoverageEnableEXT)            \
-    RLVK_PFN_FUNC(CmdSetColorBlendEnableEXT)                 \
-    RLVK_PFN_FUNC(CmdSetColorBlendEquationEXT)               \
-    RLVK_PFN_FUNC(CmdSetColorWriteMaskEXT)                   \
-    RLVK_PFN_FUNC(CmdSetVertexInputEXT)                      \
-    RLVK_PFN_FUNC(CmdSetLineRasterizationModeEXT)            \
-    RLVK_PFN_FUNC(CmdSetLineStippleEnableEXT)                \
-    RLVK_PFN_FUNC(CmdSetLineWidth)                           \
-    RLVK_PFN_FUNC(CmdSetDepthClipNegativeOneToOneEXT)        \
-    RLVK_PFN_FUNC(CmdSetSampleLocationsEnableEXT)            \
-    RLVK_PFN_FUNC(CmdSetSampleLocationsEXT)                  \
     /* maintenance5 (1.4 core) */                       \
     RLVK_PFN_FUNC(CmdBindIndexBuffer2)                       \
     /* push descriptors (1.4 core) */                   \
@@ -429,23 +396,16 @@ enum {
     RLVK_PFN_FUNC(BeginCommandBuffer)                        \
     RLVK_PFN_FUNC(EndCommandBuffer)                          \
     RLVK_PFN_FUNC(CmdPushConstants)                          \
-    RLVK_PFN_FUNC(CmdBindDescriptorSets)                     \
-    RLVK_PFN_FUNC(CmdBindVertexBuffers)                      \
     RLVK_PFN_FUNC(CmdDraw)                                   \
     RLVK_PFN_FUNC(CmdDrawIndexed)                            \
-    RLVK_PFN_FUNC(CmdDispatch)                               \
     RLVK_PFN_FUNC(CmdBlitImage)                              \
     RLVK_PFN_FUNC(CmdCopyImageToBuffer)                      \
-    RLVK_PFN_FUNC(UpdateDescriptorSets)                      \
-    RLVK_PFN_FUNC(WaitSemaphores)                            \
-    RLVK_PFN_FUNC(SignalSemaphore)                           \
-    RLVK_PFN_FUNC(GetSemaphoreCounterValue)                  \
     /* swapchain (loaded once surface is attached) */   \
     RLVK_PFN_FUNC(AcquireNextImageKHR)                       \
     RLVK_PFN_FUNC(QueuePresentKHR)                           \
 
 // Function pointers live inside a struct so their names don't collide with the actual
-// Vulkan API symbols declared in vulkan.h. Call as `vk.CmdBindShadersEXT(...)`.
+// Vulkan API symbols declared in vulkan.h. Call as `vk.CmdPushDescriptorSet(...)`.
 static struct {
 #define RLVK_PFN_FUNC(_func) PFN_vk##_func _func;
     RLVK_PFN_FUNCS
@@ -505,9 +465,6 @@ typedef struct rlvkUniform {
 } rlvkUniform;
 
 typedef struct rlvkShaderSlot {
-    VkShaderEXT         vert;                   // Vertex shader object
-    VkShaderEXT         frag;                   // Fragment shader object
-    VkShaderEXT         comp;                   // Compute shader object (dispatch not implemented)
     VkShaderModule      vertMod;                // VS module for the static-pipeline (pipeline-cache) draw path
     VkShaderModule      fragMod;                // FS module for the static-pipeline (pipeline-cache) draw path
     rlvkUniform        *uniforms;               // reflected uniform table ("location" = index here)
@@ -732,7 +689,6 @@ typedef struct rlvkData {
     VkImageView             interView  [RLVK_FRAME_INDEX_COUNT];
     VkDeviceMemory          interMemory[RLVK_FRAME_INDEX_COUNT];
     rlvkDeadResource    deadResources[RLVK_FRAME_INDEX_COUNT][RLVK_MAX_DEAD_RESOURCES];   // deferred destruction, fence-gated
-    VkShaderEXT             resolveVert, resolveFrag;   // manual sRGB-correct MSAA resolve pass
     VkShaderModule          resolveVertMod, resolveFragMod; // resolve shader modules (pipeline path)
     rlvkPipelineEntry       pipelines[RLVK_MAX_PIPELINES];  // cached pipelines by baked-state key
     VkPipelineCache         pipelineCache;      // driver pipeline cache, persisted to disk across runs
@@ -842,6 +798,7 @@ static void         rlvkBeginFrame        (void);                  // Begin fram
 static void         rlvkDeferDestroy      (VkBuffer buffer, VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory); // Queue GPU objects for fence-gated destruction
 static void         rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer); // Re-open the swapchain scope preserving content
 static void         rlvkFlushFrame        (void);                  // Submit current recording, wait, resume (GL-ordered readbacks)
+static void         rlvkWaitInFlightFrames(void);                  // Fence-wait all submitted frames (no vkDeviceWaitIdle)
 static void         rlvkInitPipelineCache (void);                  // Create the driver pipeline cache, seed from disk
 static void         rlvkSavePipelineCache (void);                  // Persist the driver pipeline cache to disk
 static bool         rlvkBindPipeline      (VkCommandBuffer cmdBuffer, unsigned char topology, unsigned short vertexLayout, uint32_t shaderSlot); // Bind the cached pipeline for the current state
@@ -2143,6 +2100,16 @@ static void rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer)
 // command order, so this backend must too (vkDeviceWaitIdle alone cannot execute work that
 // was never submitted). The same frame keeps accumulating afterwards: same arena, same
 // swapchain image (the acquire semaphore is consumed here; later submits skip it).
+// Wait the fences of every frame slot except the one currently recording: precise completion
+// of all submitted graphics work without vkDeviceWaitIdle's whole-device drain (the recording
+// slot's fence is reset with nothing pending, so including it would deadlock)
+static void rlvkWaitInFlightFrames(void)
+{
+    uint32_t recording = RLVK.frameActive? (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT) : UINT32_MAX;
+    for (uint32_t i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
+        if (i != recording) vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[i], VK_TRUE, UINT64_MAX);
+}
+
 static void rlvkFlushFrame(void)
 {
     if (!RLVK.frameActive) return;
@@ -2475,7 +2442,7 @@ void rlglInit(int width, int height)
 
     isGpuReady = true;
 
-    // Default shader (linked VkShaderEXT VS+FS) + pipeline layout for push constants / descriptors
+    // Default shader (embedded SPIR-V modules) + pipeline layout for push constants / descriptors
     if (!rlvkInitDefaultShader()) { TRACELOG(RL_LOG_FATAL, "RLVK: default shader creation failed"); isGpuReady = false; return; }
 
     // Default 1x1 white texture: untextured draws (shapes) sample it, so white*vertexColor = vertexColor
@@ -2514,7 +2481,7 @@ void rlglInit(int width, int height)
 void rlglClose(void)
 {
     if (!isGpuReady) return;
-    if (RLVK.device) vkDeviceWaitIdle(RLVK.device);
+    if (RLVK.device) vkDeviceWaitIdle(RLVK.device);   // shutdown teardown: the one place a full device drain is the right tool
 
     // Release the persistent-mapped batch backing buffers and the per-frame bump arenas
     for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
@@ -2636,7 +2603,7 @@ rlRenderBatch rlLoadRenderBatch(int numBuffers, int bufferElements)
 void rlUnloadRenderBatch(rlRenderBatch batch)
 {
     if (!isGpuReady) return;
-    vkDeviceWaitIdle(RLVK.device);
+    rlvkWaitInFlightFrames();
 
     for (int i = 0; i < batch.bufferCount; i++)
     {
@@ -3569,7 +3536,7 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
     }
 
     // No frame being recorded (init-time upload): direct host image copy after a full wait
-    if (RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    rlvkWaitInFlightFrames();
     vk.CopyMemoryToImage(RLVK.device,
         &(VkCopyMemoryToImageInfo){
             VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
@@ -3670,7 +3637,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     // Execute everything recorded so far (a render texture may have been drawn THIS frame),
     // then drain in-flight work before the host-side level-0 readback below
     rlvkFlushFrame();
-    if (RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    rlvkWaitInFlightFrames();
 
     // Read back level 0
     unsigned char *level0 = (unsigned char *)RL_MALLOC((size_t)w*h*4);
@@ -3809,7 +3776,7 @@ void *rlReadTexturePixels(unsigned int id, int width, int height, int format)
     // current recording first (a render texture read back mid-frame was returning zeros), then
     // drain in-flight frames before the host-side copy
     rlvkFlushFrame();
-    if (RLVK.frameCounter > 0) vkDeviceWaitIdle(RLVK.device);
+    rlvkWaitInFlightFrames();
     vk.CopyImageToMemory(RLVK.device,
         &(VkCopyImageToMemoryInfo){
             VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO,
@@ -3992,7 +3959,7 @@ void rlCopyFramebuffer(int x, int y, int w, int h, int f, void *p) { (void)x;(vo
 // Resize internal framebuffer
 void rlResizeFramebuffer(int w, int h)                              { (void)w;(void)h; }
 
-// Shaders management (VkShaderEXT shader objects, no VkPipeline)
+// Shaders management (SPIR-V shader modules consumed by the cached-pipeline draw path)
 //-----------------------------------------------------------------------------------------
 
 // Load (compile) shader and return shader id
@@ -4145,10 +4112,7 @@ void rlUnloadShader(unsigned int id)
     if (id == 0 || id >= RLVK_MAX_SHADER_SLOTS) return;
     rlvkShaderSlot *s = &RLVK.shaderSlots[id];
     if (!s->inUse) return;
-    if (s->vert && vk.DestroyShaderEXT) vk.DestroyShaderEXT(RLVK.device, s->vert, RLVK_ALLOC);
-    if (s->frag && vk.DestroyShaderEXT) vk.DestroyShaderEXT(RLVK.device, s->frag, RLVK_ALLOC);
-    if (s->comp && vk.DestroyShaderEXT) vk.DestroyShaderEXT(RLVK.device, s->comp, RLVK_ALLOC);
-    s->vert = s->frag = s->comp = VK_NULL_HANDLE;
+
     s->inUse = false;
 }
 // Unload shader program
@@ -4184,9 +4148,6 @@ void rlSetUniform(int loc, const void *value, int uniformType, int count)
         return;
     }
     if (loc < 0 || loc >= shader->uniformCount || !value) return;
-
-    // glUniform1i on a sampler location sets its GL texture unit regardless of declared type
-    // (DrawMesh passes RL_SHADER_UNIFORM_INT for its material map samplers)
     if (shader->uniforms[loc].samplerBinding >= 0 &&
         (uniformType == RL_SHADER_UNIFORM_INT || uniformType == RL_SHADER_UNIFORM_SAMPLER2D))
     {
@@ -4601,7 +4562,6 @@ static bool rlvkPickPhysicalDevice(void)
 static bool rlvkInitLogicalDevice(void)
 {
     const char *deviceExtensions[RLVK_DEV_EXT_COUNT + 4] = {
-        [RLVK_DEV_EXT_SHADER_OBJECT     ] = VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
         [RLVK_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
         [RLVK_DEV_EXT_SAMPLE_LOCATIONS  ] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
         [RLVK_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
@@ -4660,16 +4620,11 @@ static bool rlvkInitLogicalDevice(void)
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
         .depthClipControl = VK_TRUE,    // GL-style [-1,1] clip-z, no shader remap
     };
-    VkPhysicalDeviceShaderObjectFeaturesEXT shaderObjectFeatures = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-        &depthClipControlFeatures,
-        .shaderObject = VK_TRUE,
-    };
     // Optional memory-priority features (NVIDIA best practice), linked into the chain only
     // when the extensions are available
     VkPhysicalDeviceMemoryPriorityFeaturesEXT memoryPriorityFeatures = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
-        &shaderObjectFeatures,
+        &depthClipControlFeatures,
         .memoryPriority = VK_TRUE,
     };
     VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageableMemoryFeatures = {
@@ -4679,7 +4634,7 @@ static bool rlvkInitLogicalDevice(void)
     };
     void *featureChainHead = RLVK.Caps.pageableMemory? (void *)&pageableMemoryFeatures :
                              RLVK.Caps.memoryPriority? (void *)&memoryPriorityFeatures :
-                                                       (void *)&shaderObjectFeatures;
+                                                       (void *)&depthClipControlFeatures;
     // Optional graphics-pipeline-library feature: fast-linked pipelines for the cached draw path
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplFeatures = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
@@ -4690,7 +4645,6 @@ static bool rlvkInitLogicalDevice(void)
     VkPhysicalDeviceVulkan14Features vulkan14Features = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
         featureChainHead,
-        .dynamicRenderingLocalRead              = VK_TRUE,
         .pushDescriptor                         = VK_TRUE,
         .maintenance5                           = VK_TRUE,
         .maintenance6                           = VK_TRUE,
@@ -4709,22 +4663,11 @@ static bool rlvkInitLogicalDevice(void)
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         &vulkan13Features,
         .bufferDeviceAddress                          = VK_TRUE,
-        .descriptorIndexing                           = VK_TRUE,
-        .runtimeDescriptorArray                       = VK_TRUE,
-        .shaderSampledImageArrayNonUniformIndexing    = VK_TRUE,
-        .descriptorBindingPartiallyBound              = VK_TRUE,
-        .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
-        .descriptorBindingVariableDescriptorCount     = VK_TRUE,
         .timelineSemaphore                            = VK_TRUE,
-    };
-    VkPhysicalDeviceVulkan11Features vulkan11Features = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-        &vulkan12Features,
-        .multiview = VK_TRUE,
     };
     VkPhysicalDeviceFeatures2 features2 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        &vulkan11Features,
+        &vulkan12Features,
         .features = {
             .wideLines        = VK_TRUE,
             .fillModeNonSolid = VK_TRUE,
