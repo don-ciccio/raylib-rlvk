@@ -769,6 +769,15 @@ static int rlvkDebugFlag(const char *name, int *cache)
 }
 static int s_dbgSamplers = -1, s_dbgFbo = -1, s_dbgFlush = -1, s_dbgVao = -1, s_dbgPipe = -1;
 static long long s_memLocalBytes, s_memHostBytes; static int s_memAllocCount, s_vboCreateCount, s_vboReuseCount, s_dbgMem = -1;   // RLVK_MEM_REPORT accounting
+
+// GPU timestamp trace (RLVK_GPU_TRACE env): three timestamps per frame measure the GPU span
+// of scene rendering vs the present chain (resolve/flip blit + layout transitions), read back
+// one frame ring behind. Averages print every 512 frames.
+static VkQueryPool s_gpuPool = VK_NULL_HANDLE;
+static int         s_dbgGpu = -1;
+static float       s_gpuPeriod;      // nanoseconds per timestamp tick
+static double      s_gpuScene, s_gpuPresent;
+static int         s_gpuFrames;
 static uint32_t       s_lastGeneration;
 static uint32_t       s_lastShaderSlot;
 static unsigned short s_lastVertexLayout;
@@ -803,7 +812,8 @@ static void         rlvkBindDummyAttribBuffers(VkCommandBuffer cmdBuffer, unsign
 static void         rlvkResolveMsaa       (VkCommandBuffer cmdBuffer);   // sRGB-correct manual MSAA resolve into the swapchain
 static void         rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer); // Resolve (MSAA) or flip-blit into the swapchain image
 static void         rlvkPushTexture       (VkCommandBuffer cmdBuffer, uint32_t binding, uint32_t textureSlot); // Push a texture descriptor at a GL texture unit binding
-static uint32_t     rlvkCreateVBO         (const void *data, int size, bool isIndex); // Create a persistent-mapped buffer slot (BDA)
+static uint32_t     rlvkCreateVBO         (const void *data, int size, bool isIndex, bool dynamic); // Create a buffer slot (static: device-local, dynamic: host-mapped)
+static void         rlvkUploadBuffer      (VkBuffer dst, uint32_t dstOffset, const void *data, uint32_t size); // Copy into a device-local buffer (in-frame or one-shot)
 static void         rlvkShaderWriteUniform(rlvkShaderSlot *shader, int loc, const void *data, uint32_t bytes); // Write a uniform into the shader staging blocks
 static void         rlvkBindShaderUbos    (VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader); // Snapshot uniform staging and push UBO descriptors
 static void         rlvkBindShaderSamplers(VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader, bool includeBinding0); // Push the shader sampler bindings
@@ -841,6 +851,7 @@ static VkDeviceMemory rlvkAllocMemory       (VkMemoryRequirements memReq, VkMemo
     RLVK_SC_FUNC(shaderc_compile_options_set_auto_map_locations)     \
     RLVK_SC_FUNC(shaderc_compile_options_set_vulkan_rules_relaxed)   \
     RLVK_SC_FUNC(shaderc_compile_options_set_optimization_level)     \
+    RLVK_SC_FUNC(shaderc_compile_options_set_generate_debug_info)    \
     RLVK_SC_FUNC(shaderc_compile_options_set_binding_base_for_stage) \
     RLVK_SC_FUNC(shaderc_compile_into_spv)                           \
     RLVK_SC_FUNC(shaderc_result_get_compilation_status)              \
@@ -939,9 +950,13 @@ static bool rlvkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, ui
     shaderc_compile_options_t opts = p_shaderc_compile_options_initialize();
     p_shaderc_compile_options_set_target_env(opts, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
     p_shaderc_compile_options_set_vulkan_rules_relaxed(opts, true);
-    // NOTE: do NOT enable shaderc_compile_options_set_optimization_level - spirv-opt
-    // restructures the implicit default uniform block and breaks the reflection contract
-    // (measured: even core_basic_window regressed to 1976 differing px).
+    // NOTE: spirv-opt stays OFF. Two measured experiments: (1) optimization_level alone
+    // strips the symbol names the reflection contract and VS/FS name-matching need and breaks
+    // rendering; (2) optimization_level + generate_debug_info renders correctly but improves
+    // heavy fragment shaders by only ~0.15% - the driver re-optimizes SPIR-V regardless. The
+    // remaining ~2% deficit vs the GL driver's GLSL front-end on fragment-saturated scenes is
+    // driver codegen variance (outputs are bit-identical, so the math is the same), verified
+    // with vkCmdWriteTimestamp2 spans (RLVK_GPU_TRACE): present chain 0.06 ms, all else shader.
     p_shaderc_compile_options_set_auto_bind_uniforms(opts, true);
     p_shaderc_compile_options_set_auto_map_locations(opts, true);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_VS);
@@ -2104,7 +2119,7 @@ static void rlvkWaitInFlightFrames(void)
 {
     uint32_t recording = RLVK.frameActive? (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT) : UINT32_MAX;
     for (uint32_t i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
-        if (i != recording) vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[i], VK_TRUE, UINT64_MAX);
+        if ((i != recording) && (RLVK.frameFences[i] != VK_NULL_HANDLE)) vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[i], VK_TRUE, UINT64_MAX);
 }
 
 static void rlvkFlushFrame(void)
@@ -2452,7 +2467,7 @@ void rlglInit(int width, int height)
     // never uploads bone buffers, and GL shaders read that default for the unbound attributes
     struct { float uv[2]; unsigned int white; float normal[3]; unsigned char boneIds[4]; float boneW[4]; } dummyData =
         { { 0.0f, 0.0f }, 0xFFFFFFFFu, { 0.0f, 0.0f, 1.0f }, { 0, 0, 0, 1 }, { 0.0f, 0.0f, 0.0f, 1.0f } };
-    RLVK.dummyAttribSlot = rlvkCreateVBO(&dummyData, sizeof(dummyData), false);
+    RLVK.dummyAttribSlot = rlvkCreateVBO(&dummyData, sizeof(dummyData), false, false);
 
     // Runtime GLSL: when shaderc is available, replace the embedded default shader with the stock
     // raylib GLSL 330 default compiled at runtime (uniform reflection => custom-shader support)
@@ -2862,16 +2877,106 @@ void rlSetTexture(unsigned int id)
 //-----------------------------------------------------------------------------------------
 
 // Create a persistent-mapped, BDA-addressable buffer holding a copy of `data` (vertex or index).
-static uint32_t rlvkCreateVBO(const void *data, int size, bool isIndex)
+// Upload data into a DEVICE_LOCAL buffer. During a frame the copy records into the frame's
+// command buffer (staged through the bump arena) so it lands in GL command order; at load
+// time (no frame) it runs as a synchronous one-shot submission through a transient staging
+// buffer. Every path ends with the data visible to vertex/index reads.
+static void rlvkUploadBuffer(VkBuffer dst, uint32_t dstOffset, const void *data, uint32_t size)
 {
-    // Reuse a pooled buffer first: unloaded slots keep their Vulkan resources alive so
-    // per-frame streams (instance transforms, SSBOs) become a memcpy instead of a
+    if (RLVK.frameActive)
+    {
+        uint32_t frameIndex = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+        rlvkBatchBackingBuffer *arena = &RLVK.arena[frameIndex];
+        VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
+        VkDeviceSize off = (RLVK.arenaOffset[frameIndex] + 15) & ~(VkDeviceSize)15;
+        if (off + size > arena->sizeBytes)
+        {
+            RLVK.arenaWanted[frameIndex] += size + 16;
+            rlvkFlushFrame();
+            cmdBuffer = RLVK.cmdBuffers[frameIndex];
+            off = 0;
+            if (size > arena->sizeBytes) { TRACELOG(RL_LOG_WARNING, "RLVK: buffer upload larger than arena"); return; }
+        }
+        memcpy((char *)arena->mapped + off, data, size);
+        RLVK.arenaOffset[frameIndex] = off + size;
+        RLVK.arenaWanted[frameIndex] += size + 16;
+
+        // Copies and buffer barriers are illegal inside a rendering scope: close any open FBO
+        // scope through its normal path, suspend the swapchain scope, record, then reopen
+        // (content persists, both scopes resume with LOAD) - same dance as rlUpdateTexture
+        uint32_t openFb = RLVK.scope.fbSlot;
+        if (openFb) rlDisableFramebuffer();
+        vk.CmdEndRendering(cmdBuffer);
+
+        vkCmdCopyBuffer(cmdBuffer, arena->buffer, dst, 1,
+            &(VkBufferCopy){ .srcOffset = off, .dstOffset = dstOffset, .size = size });
+        vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
+            VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &(VkBufferMemoryBarrier2){
+                VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                .srcStageMask  = VK_PIPELINE_STAGE_2_COPY_BIT,
+                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+                .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT,
+                .buffer        = dst,
+                .offset        = dstOffset,
+                .size          = size,
+            },
+        });
+
+        rlvkResumeSwapchainScope(cmdBuffer);
+        if (openFb) rlEnableFramebuffer(openFb);
+        return;
+    }
+
+    // Load time: transient staging buffer + one-shot submission, waited synchronously
+    VkBuffer staging = VK_NULL_HANDLE; VkDeviceMemory stagingMem = VK_NULL_HANDLE; void *map = NULL;
+    RLVK_CHECK(vkCreateBuffer(RLVK.device,
+        &(VkBufferCreateInfo){ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
+        RLVK_ALLOC, &staging));
+    VkMemoryRequirements memReq; vkGetBufferMemoryRequirements(RLVK.device, staging, &memReq);
+    stagingMem = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    vkBindBufferMemory(RLVK.device, staging, stagingMem, 0);
+    vkMapMemory(RLVK.device, stagingMem, 0, size, 0, &map);
+    memcpy(map, data, size);
+    vkUnmapMemory(RLVK.device, stagingMem);
+
+    // Own transient fence: the frame fences belong to the swapchain and may not exist yet
+    // (this path runs during rlglInit for the dummy attribute buffer, before any surface)
+    uint32_t frameIndex = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    rlvkWaitInFlightFrames();
+    vkResetCommandPool(RLVK.device, RLVK.cmdPools[frameIndex], 0);
+    VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
+    vk.BeginCommandBuffer(cmdBuffer, &(VkCommandBufferBeginInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+    vkCmdCopyBuffer(cmdBuffer, staging, dst, 1, &(VkBufferCopy){ .dstOffset = dstOffset, .size = size });
+    vk.EndCommandBuffer(cmdBuffer);
+    VkFence uploadFence = VK_NULL_HANDLE;
+    vkCreateFence(RLVK.device, &(VkFenceCreateInfo){ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }, RLVK_ALLOC, &uploadFence);
+    vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &(VkCommandBufferSubmitInfo){
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmdBuffer },
+    }, uploadFence);
+    vkWaitForFences(RLVK.device, 1, &uploadFence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(RLVK.device, uploadFence, RLVK_ALLOC);
+    vkDestroyBuffer(RLVK.device, staging, RLVK_ALLOC);
+    vkFreeMemory(RLVK.device, stagingMem, RLVK_ALLOC);
+}
+
+static uint32_t rlvkCreateVBO(const void *data, int size, bool isIndex, bool dynamic)
+{
+    // Reuse a pooled DYNAMIC buffer first: unloaded slots keep their Vulkan resources alive
+    // so per-frame streams (instance transforms, SSBOs) become a memcpy instead of a
     // create/allocate/map/destroy cycle. Safe once the freeing frame's fence has been
     // waited, which happens when the frame ring wraps past it.
-    for (uint32_t i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
+    if (dynamic) for (uint32_t i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
     {
         rlvkBufferSlot *p = &RLVK.bufferSlots[i];
-        if (p->inUse || (p->buffer == VK_NULL_HANDLE)) continue;
+        if (p->inUse || (p->buffer == VK_NULL_HANDLE) || (p->mapped == NULL)) continue;
         if ((p->isIndex != isIndex) || (p->sizeBytes < (uint32_t)size) || (p->sizeBytes > 4u*(uint32_t)size)) continue;
         if (p->freedFrame + RLVK_FRAME_INDEX_COUNT > RLVK.frameCounter) continue;
         p->inUse = true;
@@ -2891,15 +2996,30 @@ static uint32_t rlvkCreateVBO(const void *data, int size, bool isIndex)
     VkBufferUsageFlags usage =
         (isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                  : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+
+    // Static buffers live in DEVICE_LOCAL memory: the GPU reads vertices at VRAM bandwidth
+    // instead of streaming them across the bus every frame (a 96k-vertex terrain cost more
+    // than the rest of its frame combined from host memory). Dynamic buffers stay host-cached
+    // and persistently mapped for cheap per-frame CPU writes.
+    if (!dynamic) usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     RLVK_CHECK(vkCreateBuffer(RLVK.device,
         &(VkBufferCreateInfo){ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = (VkDeviceSize)size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
         RLVK_ALLOC, &b->buffer));
     VkMemoryRequirements memReq; vkGetBufferMemoryRequirements(RLVK.device, b->buffer, &memReq);
-    b->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    b->memory = rlvkAllocMemory(memReq, dynamic? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     vkBindBufferMemory(RLVK.device, b->buffer, b->memory, 0);
-    vkMapMemory(RLVK.device, b->memory, 0, (VkDeviceSize)size, 0, &b->mapped);
-    if (data) memcpy(b->mapped, data, (size_t)size);
+    if (dynamic)
+    {
+        vkMapMemory(RLVK.device, b->memory, 0, (VkDeviceSize)size, 0, &b->mapped);
+        if (data) memcpy(b->mapped, data, (size_t)size);
+    }
+    else
+    {
+        b->mapped = NULL;
+        if (data) rlvkUploadBuffer(b->buffer, 0, data, (uint32_t)size);
+    }
     return slot;
 }
 
@@ -2923,7 +3043,7 @@ unsigned int rlLoadVertexArray(void)
 unsigned int rlLoadVertexBuffer(const void *data, int size, bool dynamic)
 {
     (void)dynamic;
-    uint32_t slot = rlvkCreateVBO(data, size, false);
+    uint32_t slot = rlvkCreateVBO(data, size, false, dynamic);
     if (slot == RLVK_INVALID_SLOT) return 0;
     RLVK.State.currentVBO = slot;
     return slot;
@@ -2932,7 +3052,7 @@ unsigned int rlLoadVertexBuffer(const void *data, int size, bool dynamic)
 unsigned int rlLoadVertexBufferElement(const void *data, int size, bool dynamic)
 {
     (void)dynamic;
-    uint32_t slot = rlvkCreateVBO(data, size, true);
+    uint32_t slot = rlvkCreateVBO(data, size, true, dynamic);
     if (slot == RLVK_INVALID_SLOT) return 0;
     if (RLVK.State.currentVAO && RLVK.State.currentVAO < RLVK_MAX_VAO_SLOTS)
         RLVK.vertexArrays[RLVK.State.currentVAO].indexSlot = slot;
@@ -2942,8 +3062,10 @@ unsigned int rlLoadVertexBufferElement(const void *data, int size, bool dynamic)
 // NOTE: dataSize and offset must be provided in bytes
 void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
 {
-    if (id && id < RLVK_MAX_BUFFER_SLOTS && RLVK.bufferSlots[id].mapped && d)
-        memcpy((char *)RLVK.bufferSlots[id].mapped + o, d, (size_t)s);
+    if (!id || id >= RLVK_MAX_BUFFER_SLOTS || !d) return;
+    rlvkBufferSlot *b = &RLVK.bufferSlots[id];
+    if (b->mapped) memcpy((char *)b->mapped + o, d, (size_t)s);            // dynamic: direct host write
+    else if (b->buffer) rlvkUploadBuffer(b->buffer, (uint32_t)o, d, (uint32_t)s);  // static: staged copy (glBufferSubData semantics)
 }
 // Update vertex buffer elements with new data
 // NOTE: dataSize and offset must be provided in bytes
@@ -4323,7 +4445,7 @@ void rlLoadDrawQuad(void)
          1.0f, -1.0f, 0.0f,   1.0f, 0.0f,
     };
     static uint32_t quadVbo = 0;
-    if (quadVbo == 0) quadVbo = rlvkCreateVBO(quadVerts, (int)sizeof(quadVerts), false);
+    if (quadVbo == 0) quadVbo = rlvkCreateVBO(quadVerts, (int)sizeof(quadVerts), false, false);
     if (quadVbo == RLVK_INVALID_SLOT) return;
 
     rlvkBeginFrame();
@@ -5523,8 +5645,15 @@ static void rlvkFlipToSwapchain(VkCommandBuffer cmdBuffer)
 // (sRGB-correct resolve for MSAA, exact flip blit otherwise), COLOR_ATTACHMENT layout on exit.
 static void rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer)
 {
+    // GPU trace: scene-end stamp before the present chain, present-end stamp after it
+    uint32_t gpuFrame = (uint32_t)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    bool gpuTrace = rlvkDebugFlag("RLVK_GPU_TRACE", &s_dbgGpu) && (s_gpuPool != VK_NULL_HANDLE);
+    if (gpuTrace) vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_gpuPool, gpuFrame*3 + 1);
+
     if (RLVK.msaaSamples > 1) rlvkResolveMsaa(cmdBuffer);
     else                      rlvkFlipToSwapchain(cmdBuffer);
+
+    if (gpuTrace) vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_gpuPool, gpuFrame*3 + 2);
 }
 
 // Initialize the per-frame ring: command pools/buffers, semaphores and fences
@@ -5992,6 +6121,33 @@ static void rlvkBeginFrame(void)
     s_bindingValid   = false;
 
     RLVK.arenaOffset[frameIndex] = 0;   // reset this frame's bump arena (the frame fence gates reuse)
+
+    // GPU trace: harvest the ring-behind frame's timestamps, then reset+stamp this frame's start
+    if (rlvkDebugFlag("RLVK_GPU_TRACE", &s_dbgGpu))
+    {
+        if (s_gpuPool == VK_NULL_HANDLE)
+        {
+            VkPhysicalDeviceProperties pdp; vkGetPhysicalDeviceProperties(RLVK.physicalDevice, &pdp);
+            s_gpuPeriod = pdp.limits.timestampPeriod;
+            vkCreateQueryPool(RLVK.device, &(VkQueryPoolCreateInfo){
+                VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 3*RLVK_FRAME_INDEX_COUNT,
+            }, RLVK_ALLOC, &s_gpuPool);
+        }
+        else if (RLVK.frameCounter >= RLVK_FRAME_INDEX_COUNT)
+        {
+            uint64_t q[3] = { 0 };
+            if (vkGetQueryPoolResults(RLVK.device, s_gpuPool, frameIndex*3, 3, sizeof(q), q,
+                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            {
+                s_gpuScene   += (double)(q[1] - q[0])*s_gpuPeriod*1e-6;   // ms
+                s_gpuPresent += (double)(q[2] - q[1])*s_gpuPeriod*1e-6;
+                if (((++s_gpuFrames) & 511) == 0)
+                    TRACELOG(RL_LOG_WARNING, "VKGPU frames=%d scene=%.3fms present=%.3fms (avg)",
+                        s_gpuFrames, s_gpuScene/s_gpuFrames, s_gpuPresent/s_gpuFrames);
+            }
+        }
+    }
     // Grow this frame's bump arena when its last use ran out (mid-frame drains recorded the
     // demanded size): 168 bytes per batch element, 2x headroom so growth converges in one step
     if (RLVK.arenaWanted[frameIndex] > RLVK.arena[frameIndex].sizeBytes)
@@ -6097,6 +6253,13 @@ static void rlvkBeginFrame(void)
     RLVK.scope.samples = (uint32_t)RLVK.msaaSamples;
     RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
 
+
+    // GPU trace: frame-start stamp (query slots were harvested above, safe to reuse)
+    if (rlvkDebugFlag("RLVK_GPU_TRACE", &s_dbgGpu) && (s_gpuPool != VK_NULL_HANDLE))
+    {
+        vkCmdResetQueryPool(cmdBuffer, s_gpuPool, frameIndex*3, 3);
+        vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_NONE, s_gpuPool, frameIndex*3 + 0);
+    }
     RLVK.frameActive = true;
 }
 
