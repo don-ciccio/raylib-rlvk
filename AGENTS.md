@@ -58,7 +58,7 @@ LoadImageFromTexture), host-image-copy on 1.4 core names, whole-pool command res
 rlvk_alloc_memory consolidation with VK_EXT_memory_priority, barrier access masks matched
 to layouts. False flags + accepted-by-design advisories suppressed IN CODE with
 justification and layer version (message_id_filter, rlvk_init_instance). rlvk.h is fully
-rlsw-pattern aligned (rlvk_snake_case internals, RLVK context, raylib banner/sections).
+rlgl-voice aligned (rlvk-prefixed camelCase statics, rlvkData context type, raylib banner/sections; superseded the brief rlsw snake_case pass).
 NOTE: equivalence captures must run with VK_LOADER_LAYERS_DISABLE='~all~' — a
 vkconfig-forced GPU-AV instruments shaders and perturbs rendered pixels (corrupted run
 32). shaders_rlgl_compute is excluded: compute dispatch is unimplemented. Suite runner:

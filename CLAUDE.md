@@ -4,6 +4,14 @@
 
 raylib v6.0 — A simple, easy-to-use C99 library for video games programming. No external dependencies. Licensed under zlib/libpng.
 
+## Session lessons — read first
+
+`.claude/memory/` holds one lesson per file (one-line summary on the first line). Read the
+summary lines at the start of every session before substantive work. Record new corrections
+and confirmed approaches there, including why they mattered; update existing notes rather
+than creating duplicates; delete notes proven incorrect; do not save what this file, the
+tracker, or git history already records.
+
 ## Build
 
 - **CMake** (primary, v3.25+): `cmake -B build && cmake --build build`
