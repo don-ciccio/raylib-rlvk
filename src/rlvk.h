@@ -424,7 +424,6 @@ typedef struct rlvkBatchBackingBuffer {
     VkBuffer            buffer;                 // Buffer handle
     VkDeviceMemory      memory;                 // Backing device memory
     void               *mapped;                 // Persistent host mapping
-    VkDeviceAddress     baseAddr;
     uint32_t            sizeBytes;              // Buffer size in bytes
     uint32_t            freedFrame;             // Frame counter at unload (pooled-reuse fence gate)
 } rlvkBatchBackingBuffer;
@@ -498,7 +497,6 @@ typedef struct rlvkBufferSlot {
     VkBuffer            buffer;                 // Buffer handle
     VkDeviceMemory      memory;                 // Backing device memory
     void               *mapped;                 // Persistent host mapping
-    VkDeviceAddress     addr;                   // Buffer device address (BDA)
     uint32_t            sizeBytes;              // Buffer size in bytes
     uint32_t            freedFrame;             // Frame counter at unload (pooled-reuse fence gate)
     int                 usageHint;              // rlgl usage hint (static/dynamic/stream)
@@ -670,7 +668,6 @@ typedef struct rlvkData {
     VkDescriptorPool        bindlessPool;
     VkDescriptorSet         bindlessSet;
     VkPipelineLayout        pipelineLayout;     // for push constants + descriptor binding with shader objects
-    VkSemaphore             timelineSemaphore;
 
     // Swapchain + per-frame present synchronization
     VkSwapchainKHR          swapchain;
@@ -820,7 +817,7 @@ static uint32_t     rlvkAllocShaderSlot      (void);               // Get a free
 static uint32_t     rlvkAllocFramebufferSlot (void);               // Get a free framebuffer slot index
 static uint32_t     rlvkAllocBufferSlot      (void);               // Get a free buffer slot index
 static uint32_t     rlvkFindMemoryType       (uint32_t typeBits, VkMemoryPropertyFlags wanted); // Find a device memory type index
-static VkDeviceMemory rlvkAllocMemory       (VkMemoryRequirements memReq, VkMemoryPropertyFlags props, bool deviceAddress); // Allocate resource memory (type, BDA flag, priority)
+static VkDeviceMemory rlvkAllocMemory       (VkMemoryRequirements memReq, VkMemoryPropertyFlags props); // Allocate resource memory (type + priority)
 
 // rlvkAttachSurface is declared in the public section above (rlvk.h, not rlgl.h).
 
@@ -2891,7 +2888,7 @@ static uint32_t rlvkCreateVBO(const void *data, int size, bool isIndex)
     s_vboCreateCount++;
     b->sizeBytes = (uint32_t)size;
     b->isIndex   = isIndex;
-    VkBufferUsageFlags usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+    VkBufferUsageFlags usage =
         (isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                  : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
     RLVK_CHECK(vkCreateBuffer(RLVK.device,
@@ -2899,12 +2896,10 @@ static uint32_t rlvkCreateVBO(const void *data, int size, bool isIndex)
             .size = (VkDeviceSize)size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
         RLVK_ALLOC, &b->buffer));
     VkMemoryRequirements memReq; vkGetBufferMemoryRequirements(RLVK.device, b->buffer, &memReq);
-    b->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+    b->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     vkBindBufferMemory(RLVK.device, b->buffer, b->memory, 0);
     vkMapMemory(RLVK.device, b->memory, 0, (VkDeviceSize)size, 0, &b->mapped);
     if (data) memcpy(b->mapped, data, (size_t)size);
-    b->addr = vkGetBufferDeviceAddress(RLVK.device,
-        &(VkBufferDeviceAddressInfo){ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b->buffer });
     return slot;
 }
 
@@ -3220,7 +3215,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
 
     VkMemoryRequirements memReq;
     vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
-    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
 
     // Host-side layout transition, then host->image copy (no command buffer, no staging)
@@ -3310,7 +3305,7 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
         }, RLVK_ALLOC, &t->image));
     VkMemoryRequirements memReq;
     vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
-    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
     RLVK_CHECK(vkCreateImageView(RLVK.device,
         &(VkImageViewCreateInfo){
@@ -3382,7 +3377,7 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
         }, RLVK_ALLOC, &t->image));
     VkMemoryRequirements memReq;
     vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
-    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
 
     vk.TransitionImageLayout(RLVK.device, 1,
@@ -3678,7 +3673,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
         }, RLVK_ALLOC, &t->image));
     VkMemoryRequirements memReq;
     vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
-    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
     vk.TransitionImageLayout(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfo){
@@ -3829,7 +3824,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
         .size = sizeBytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
         RLVK_ALLOC, &rbBuf));
     VkMemoryRequirements memReq; vkGetBufferMemoryRequirements(RLVK.device, rbBuf, &memReq);
-    rbMem = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
+    rbMem = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     vkBindBufferMemory(RLVK.device, rbBuf, rbMem, 0);
     vkMapMemory(RLVK.device, rbMem, 0, sizeBytes, 0, &rbMapped);
 
@@ -4659,15 +4654,9 @@ static bool rlvkInitLogicalDevice(void)
         .dynamicRendering = VK_TRUE,
         .synchronization2 = VK_TRUE,
     };
-    VkPhysicalDeviceVulkan12Features vulkan12Features = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        &vulkan13Features,
-        .bufferDeviceAddress                          = VK_TRUE,
-        .timelineSemaphore                            = VK_TRUE,
-    };
     VkPhysicalDeviceFeatures2 features2 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        &vulkan12Features,
+        &vulkan13Features,
         .features = {
             .wideLines        = VK_TRUE,
             .fillModeNonSolid = VK_TRUE,
@@ -5561,14 +5550,9 @@ static bool rlvkInitFrameRing(void)
             }, &RLVK.cmdBuffers[i]));
     }
 
-    return vkCreateSemaphore(RLVK.device,
-        &(VkSemaphoreCreateInfo){
-            VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-            &(VkSemaphoreTypeCreateInfo){
-                VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-            },
-        }, RLVK_ALLOC, &RLVK.timelineSemaphore) == VK_SUCCESS;
+    // Frame pacing is fence-based; no timeline semaphore is created (the original design's
+    // timeline pacing was replaced by per-slot fences)
+    return true;
 }
 
 // Create a persistently-mapped host-visible buffer backing a render batch
@@ -5590,23 +5574,18 @@ static bool rlvkCreateBatchBacking(int bufferElements, rlvkBatchBackingBuffer *o
                    | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                    | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT      // rlUpdateTexture stages in-frame texture updates here
-                   | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                  ,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         }, RLVK_ALLOC, &out->buffer));
 
     VkMemoryRequirements memReq;
     vkGetBufferMemoryRequirements(RLVK.device, out->buffer, &memReq);
 
-    out->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+    out->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
     RLVK_CHECK(vkBindBufferMemory(RLVK.device, out->buffer, out->memory, 0));
     RLVK_CHECK(vkMapMemory(RLVK.device, out->memory, 0, total, 0, &out->mapped));
 
-    out->baseAddr = vkGetBufferDeviceAddress(RLVK.device,
-        &(VkBufferDeviceAddressInfo){
-            VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-            .buffer = out->buffer,
-        });
     out->sizeBytes = (uint32_t)total;
     return true;
 }
@@ -5633,7 +5612,7 @@ static uint32_t rlvkFindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags want
 // flag, and the memory-priority hint (NVIDIA best practice, when VK_EXT_memory_priority is
 // available) handled in ONE place for every allocation in the backend
 
-static VkDeviceMemory rlvkAllocMemory(VkMemoryRequirements memReq, VkMemoryPropertyFlags props, bool deviceAddress)
+static VkDeviceMemory rlvkAllocMemory(VkMemoryRequirements memReq, VkMemoryPropertyFlags props)
 {
     // Host-visible allocations prefer HOST_CACHED: the CPU streams into these constantly
     // (per-vertex batch writes, flush copies, instance transforms), and cached system memory
@@ -5649,16 +5628,11 @@ static VkDeviceMemory rlvkAllocMemory(VkMemoryRequirements memReq, VkMemoryPrope
         VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
         .priority = (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)? 1.0f : 0.5f,
     };
-    VkMemoryAllocateFlagsInfo flagsInfo = {
-        VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-        RLVK.Caps.memoryPriority? &priorityInfo : NULL,
-        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-    };
     VkDeviceMemory memory = VK_NULL_HANDLE;
     RLVK_CHECK(vkAllocateMemory(RLVK.device,
         &(VkMemoryAllocateInfo){
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            deviceAddress? (void *)&flagsInfo : (RLVK.Caps.memoryPriority? (void *)&priorityInfo : NULL),
+            RLVK.Caps.memoryPriority? (void *)&priorityInfo : NULL,
             .allocationSize  = memReq.size,
             .memoryTypeIndex = rlvkFindMemoryType(memReq.memoryTypeBits, props),
         }, RLVK_ALLOC, &memory));
@@ -5846,7 +5820,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
 
         VkMemoryRequirements memReq;
         vkGetImageMemoryRequirements(RLVK.device, RLVK.depthImage[i], &memReq);
-        RLVK.depthMemory[i] = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+        RLVK.depthMemory[i] = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         RLVK_CHECK(vkBindImageMemory(RLVK.device, RLVK.depthImage[i], RLVK.depthMemory[i], 0));
 
         RLVK_CHECK(vkCreateImageView(RLVK.device,
@@ -5879,7 +5853,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
             }, RLVK_ALLOC, &RLVK.interImage[i]));
         VkMemoryRequirements memReq;
         vkGetImageMemoryRequirements(RLVK.device, RLVK.interImage[i], &memReq);
-        RLVK.interMemory[i] = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+        RLVK.interMemory[i] = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         RLVK_CHECK(vkBindImageMemory(RLVK.device, RLVK.interImage[i], RLVK.interMemory[i], 0));
         RLVK_CHECK(vkCreateImageView(RLVK.device,
             &(VkImageViewCreateInfo){
@@ -5912,7 +5886,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                 }, RLVK_ALLOC, &RLVK.msaaImage[i]));
             VkMemoryRequirements memReq;
             vkGetImageMemoryRequirements(RLVK.device, RLVK.msaaImage[i], &memReq);
-            RLVK.msaaMemory[i] = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false);
+            RLVK.msaaMemory[i] = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             RLVK_CHECK(vkBindImageMemory(RLVK.device, RLVK.msaaImage[i], RLVK.msaaMemory[i], 0));
             RLVK_CHECK(vkCreateImageView(RLVK.device,
                 &(VkImageViewCreateInfo){
