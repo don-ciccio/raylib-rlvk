@@ -28,7 +28,7 @@ tracker, or git history already records.
 - `src/rmodels.c` — 3D models, animation, mesh generation, collision
 - `src/raudio.c` — Audio loading, playback, streaming (WAV, OGG, MP3, FLAC, XM, MOD, QOA)
 - `src/rlgl.h` — OpenGL abstraction layer (header-only, standalone-capable). NEVER modify this header — the Vulkan backend (`rlvk.h`) implements the same API. Three interchangeable graphics backends sit behind the `rl*` API: OpenGL drivers (rlgl's own GL paths), software (`rlsw.h`), and Vulkan (`rlvk.h`) — selected at compile time via `GRAPHICS=GRAPHICS_API_*`.
-- `src/rlvk.h` — Vulkan 1.4 backend implementation of `rlgl.h` (single-header library, `RLVK_IMPLEMENTATION` toggle, same integration role as `rlsw.h`). See "Vulkan Backend" section below.
+- `src/rlvk.h` — Vulkan 1.3 backend implementation of `rlgl.h` (single-header library, `RLVK_IMPLEMENTATION` toggle, same integration role as `rlsw.h`). See "Vulkan Backend" section below.
 - `src/external/rlsw.h` — software rasterizer backend (`GRAPHICS_API_OPENGL_SOFTWARE`): implements the GL-1.1 subset that rlgl's GL-1.1 path consumes; CPU-deterministic (tested bit-exact against its own baseline).
 - `src/raymath.h` — Vector/matrix/quaternion math (header-only, standalone-capable)
 - `src/rcamera.h` — Camera systems (header-only, standalone-capable)
@@ -74,7 +74,7 @@ No unit test framework. Testing is done through:
 
 ## Vulkan Backend (`src/rlvk.h`)
 
-A Vulkan 1.4 backend that implements the **exact same `rlgl.h` API** as the OpenGL backend. The header is included verbatim — `rlgl.h` is **never modified**. `rlvk.h` provides function bodies for every `RLAPI` symbol declared there.
+A Vulkan 1.3 backend that implements the **exact same `rlgl.h` API** as the OpenGL backend. The header is included verbatim — `rlgl.h` is **never modified**. `rlvk.h` provides function bodies for every `RLAPI` symbol declared there.
 
 ### Single-header usage
 
@@ -98,21 +98,24 @@ NEVER define `RLGL_IMPLEMENTATION` and `RLVK_IMPLEMENTATION` in the same build �
 
 Feature-complete against the image-equivalence suite (raylib_tests: 578 bit-exact + 47 tolerated + 21 skipped vs the GL baseline, zero Vulkan validation findings under full layer settings). Remaining known gap: compute dispatch / SSBO binding (`shaders_rlgl_compute` excluded).
 
-### Hard requirements — Vulkan 1.4 minimum
+### Hard requirements — Vulkan 1.3 minimum (retargeted 2026-07-07 from the original 1.4 floor)
 
-Required device extensions (each checked individually before `vkCreateDevice` with a precise missing-X fatal log):
-- `VK_EXT_host_image_copy` (1.4-core feature `hostImageCopy`) — direct CPU→VkImage upload, no staging buffer dance.
+Required device extensions (each checked individually before `vkCreateDevice` with a precise missing-X fatal log; the first four are 1.4-core-promoted, so every 1.4 driver also ships them):
+- `VK_KHR_push_descriptor` — set-0 per-draw texture pushes (`vkCmdPushDescriptorSetKHR`).
+- `VK_EXT_host_image_copy` (feature `hostImageCopy`) — direct CPU→VkImage upload, no staging buffer dance (`vkCopyMemoryToImageEXT`/`vkTransitionImageLayoutEXT`).
+- `VK_EXT_line_rasterization` (feature `bresenhamLines`) — match GL's 1px line pixel coverage.
+- `VK_EXT_vertex_attribute_divisor` (features `vertexAttributeInstanceRateDivisor` + `ZeroDivisor`) — divisor-0 broadcast for missing mesh attributes.
 - `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively, so shaders (including user shaders) need no clip-z remap.
 - `VK_EXT_sample_locations` — MSAA pipelines bake GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern) so edge coverage matches the GL backend bit-for-bit under unmirrored rendering. 4x custom-location support is verified via `VkPhysicalDeviceSampleLocationsPropertiesEXT` (`Caps.sampleLocations4x`); without it MSAA falls back to the implementation pattern with a warning (pixel-equivalence degraded, not fatal).
 - `VK_KHR_swapchain`.
 
-Required 1.4-core features (`VkPhysicalDeviceVulkan14Features`): `pushDescriptor`, `maintenance5`, `maintenance6`, `hostImageCopy`, `bresenhamLines`, `vertexAttributeInstanceRateDivisor`, `vertexAttributeInstanceRateZeroDivisor`.
-
-Required 1.3-core features: `dynamicRendering`, `synchronization2`.
+Required 1.3-core features: `dynamicRendering`, `synchronization2`. (SPIR-V 1.6 from shaderc's `vulkan_1_3` target is the hard floor: going below 1.3 would need KHR dynamic-rendering/sync2 extensions AND a SPIR-V retarget.)
 
 Required 1.0 features: `wideLines`, `fillModeNonSolid`; plus `VK_EXT_depth_clip_control`'s `depthClipControl`.
 
-The 2026-07-05/06 feature diet REMOVED former requirements: `VK_EXT_shader_object` (dead code deleted with the pipeline pivot), `bufferDeviceAddress` and all six descriptor-indexing features (zero consumers after the push-descriptor pivot), `timelineSemaphore` (binary semaphores + fences suffice), `multiview` and `dynamicRenderingLocalRead` (stereo is rlgl's per-eye flush loop). Do not reintroduce them without a consumer.
+The 2026-07-05/06 feature diet REMOVED former requirements: `VK_EXT_shader_object` (dead code deleted with the pipeline pivot), `bufferDeviceAddress` and all six descriptor-indexing features (zero consumers after the push-descriptor pivot), `timelineSemaphore` (binary semaphores + fences suffice), `multiview` and `dynamicRenderingLocalRead` (stereo is rlgl's per-eye flush loop). The 2026-07-07 retarget to 1.3 additionally dropped `maintenance5` (only consumer was a cosmetic `vkCmdBindIndexBuffer2`) and `maintenance6` (zero consumers). Do not reintroduce any of them without a consumer.
+
+NOTE: the compile-time backend selector stays `GRAPHICS_API_VULKAN_14` (a build-system identifier wired through scripts and docs); the runtime device minimum is 1.3.
 
 ### Architecture commitments
 

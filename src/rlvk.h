@@ -1,10 +1,11 @@
 /**********************************************************************************************
 *
-*   rlvk v1.0 - A Vulkan 1.4 backend implementation of the rlgl API
+*   rlvk v1.0 - A Vulkan 1.3 backend implementation of the rlgl API
 *
 *   DESCRIPTION:
 *       rlvk is an alternative backend for the rlgl abstraction layer, implementing the
-*       complete rlgl API on Vulkan 1.4, becoming a direct replacement for the OpenGL
+*       complete rlgl API on Vulkan 1.3 (plus four widely-shipped extensions), becoming
+*       a direct replacement for the OpenGL
 *       backends when a Vulkan-only environment is required. It plays the same role for
 *       Vulkan that rlsw plays for software rendering: same rl* API, different rasterizer.
 *
@@ -55,7 +56,9 @@
 *           #define RLVK_MAX_BUFFER_SLOTS            4096   // Maximum buffer slot table size
 *
 *   DEPENDENCIES:
-*       - Vulkan 1.4 loader and headers (vulkan-1.dll / libvulkan.so, <vulkan/vulkan.h>)
+*       - Vulkan loader and 1.4+ headers (vulkan-1.dll / libvulkan.so, <vulkan/vulkan.h>);
+*         the device minimum is Vulkan 1.3 + VK_KHR_push_descriptor, VK_EXT_host_image_copy,
+*         VK_EXT_line_rasterization, VK_EXT_vertex_attribute_divisor
 *       - Required device extensions: VK_EXT_shader_object, VK_EXT_host_image_copy,
 *         VK_EXT_depth_clip_control, VK_EXT_sample_locations, VK_KHR_swapchain
 *       - shaderc_shared.dll (loaded at runtime) for GLSL->SPIR-V; when absent, only the
@@ -338,13 +341,17 @@ enum {
     RLVK_QUEUE_COUNT,
 };
 
-// NOTE: Host image copy is NOT requested as an extension: it is Vulkan 1.4 core, enabled
-// through VkPhysicalDeviceVulkan14Features.hostImageCopy (requesting VK_EXT_host_image_copy
-// on a 1.4 device raises a deprecated-extension validation warning)
+// NOTE: The 1.3 floor requests the extension spellings: VK_KHR_push_descriptor,
+// VK_EXT_host_image_copy, VK_EXT_line_rasterization, VK_EXT_vertex_attribute_divisor
+// (all 1.4-core-promoted, so every 1.4 driver has them too)
 enum {
     RLVK_DEV_EXT_DEPTH_CLIP_CONTROL,
     RLVK_DEV_EXT_SAMPLE_LOCATIONS,
     RLVK_DEV_EXT_SWAPCHAIN,
+    RLVK_DEV_EXT_PUSH_DESCRIPTOR,
+    RLVK_DEV_EXT_HOST_IMAGE_COPY,
+    RLVK_DEV_EXT_LINE_RASTERIZATION,
+    RLVK_DEV_EXT_VERTEX_ATTRIBUTE_DIVISOR,
     RLVK_DEV_EXT_COUNT,
 };
 
@@ -377,9 +384,9 @@ enum {
 #define RLVK_PFN_FUNCS                                       \
     /* shader_object */                                 \
     /* host_image_copy */                               \
-    RLVK_PFN_FUNC(CopyMemoryToImage)                      \
+    RLVK_PFN_FUNC(CopyMemoryToImageEXT)                      \
     RLVK_PFN_FUNC(CopyImageToMemory)                      \
-    RLVK_PFN_FUNC(TransitionImageLayout)                  \
+    RLVK_PFN_FUNC(TransitionImageLayoutEXT)                  \
     /* dynamic rendering / sync2 (1.3 core, loaded for hot path) */ \
     RLVK_PFN_FUNC(CmdBeginRendering)                         \
     RLVK_PFN_FUNC(CmdEndRendering)                           \
@@ -390,8 +397,8 @@ enum {
     /* EDS3 (pulled in by shader_object) */             \
     /* maintenance5 (1.4 core) */                       \
     RLVK_PFN_FUNC(CmdBindIndexBuffer2)                       \
-    /* push descriptors (1.4 core) */                   \
-    RLVK_PFN_FUNC(CmdPushDescriptorSet)                      \
+    /* push descriptors (VK_KHR_push_descriptor) */    \
+    RLVK_PFN_FUNC(CmdPushDescriptorSetKHR)                      \
     /* general hot path */                              \
     RLVK_PFN_FUNC(BeginCommandBuffer)                        \
     RLVK_PFN_FUNC(EndCommandBuffer)                          \
@@ -405,7 +412,7 @@ enum {
     RLVK_PFN_FUNC(QueuePresentKHR)                           \
 
 // Function pointers live inside a struct so their names don't collide with the actual
-// Vulkan API symbols declared in vulkan.h. Call as `vk.CmdPushDescriptorSet(...)`.
+// Vulkan API symbols declared in vulkan.h. Call as `vk.CmdPushDescriptorSetKHR(...)`.
 static struct {
 #define RLVK_PFN_FUNC(_func) PFN_vk##_func _func;
     RLVK_PFN_FUNCS
@@ -799,7 +806,7 @@ static int          rlvkGetPixelDataSize     (int width, int height, int format)
 static VkFormat     rlvkGetVkTextureFormat(int rlFormat);          // Get Vulkan format for a raylib pixel format
 
 static bool         rlvkInitInstance      (void);                  // Initialize Vulkan instance
-static bool         rlvkPickPhysicalDevice(void);                  // Pick a Vulkan 1.4 capable physical device
+static bool         rlvkPickPhysicalDevice(void);                  // Pick a Vulkan 1.3 capable physical device
 static bool         rlvkInitLogicalDevice (void);                  // Initialize logical device, features and extensions
 static bool         rlvkInitDefaultShader (void);                  // Initialize pipeline layout and embedded default shader
 static void         rlvkBeginFrame        (void);                  // Begin frame: acquire image, open rendering scope
@@ -1503,7 +1510,7 @@ static void rlvkBindShaderUbos(VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader
         if (stage) shader->fsPushedGen = shader->fsWriteGen;
         else       shader->vsPushedGen = shader->vsWriteGen;
     }
-    vk.CmdPushDescriptorSet(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, writeCount, writes);
+    vk.CmdPushDescriptorSetKHR(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, writeCount, writes);
     shader->uboPushedEpoch = RLVK.State.cbEpoch;
     RLVK.lastUboShader = shader;
 }
@@ -2500,7 +2507,7 @@ void rlglInit(int width, int height)
     RLVK.defaultBatch = rlLoadRenderBatch(RLVK_FRAME_INDEX_COUNT, RL_DEFAULT_BATCH_BUFFER_ELEMENTS);
     RLVK.currentBatch = &RLVK.defaultBatch;
 
-    TRACELOG(RL_LOG_INFO, "RLVK: Vulkan 1.4 backend initialized (%dx%d)", width, height);
+    TRACELOG(RL_LOG_INFO, "RLVK: Vulkan 1.3 backend initialized (%dx%d)", width, height);
 }
 
 // Vertex Buffer Object deinitialization (memory free)
@@ -2798,7 +2805,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         vkCmdBindVertexBuffers(cmdBuffer, 0, 4,
             (VkBuffer[]){ arena->buffer, arena->buffer, wantNormals? arena->buffer : RLVK.bufferSlots[RLVK.dummyAttribSlot].buffer, arena->buffer },
             (VkDeviceSize[]){ posOff, uvOff, wantNormals? nrmOff : 12, colOff });
-        vk.CmdBindIndexBuffer2(cmdBuffer, arena->buffer, idxOff, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
+        vkCmdBindIndexBuffer(cmdBuffer, arena->buffer, idxOff, VK_INDEX_TYPE_UINT32);
         rlvkBindDummyAttribBuffers(cmdBuffer, RLVK_VLAYOUT_BATCH, shader);
 
         // Draw batch vertex buffers (considering VR stereo if required) - mirrors rlgl's eye
@@ -3326,7 +3333,7 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
 
     if (indexed && a->indexSlot && a->indexSlot < RLVK_MAX_BUFFER_SLOTS)
     {
-        vk.CmdBindIndexBuffer2(cmdBuffer, RLVK.bufferSlots[a->indexSlot].buffer, 0, VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT16);
+        vkCmdBindIndexBuffer(cmdBuffer, RLVK.bufferSlots[a->indexSlot].buffer, 0, VK_INDEX_TYPE_UINT16);
         vk.CmdDrawIndexed(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0, 0);
     }
     else vk.CmdDraw(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0);
@@ -3428,7 +3435,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
 
     // Host-side layout transition, then host->image copy (no command buffer, no staging)
-    vk.TransitionImageLayout(RLVK.device, 1,
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfo){
             VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
             .image            = t->image,
@@ -3439,7 +3446,7 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
 
     if (uploadData != NULL)
     {
-        vk.CopyMemoryToImage(RLVK.device,
+        vk.CopyMemoryToImageEXT(RLVK.device,
             &(VkCopyMemoryToImageInfo){
                 VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
                 .dstImage       = t->image,
@@ -3589,7 +3596,7 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
     t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
 
-    vk.TransitionImageLayout(RLVK.device, 1,
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfo){
             VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
             .image            = t->image,
@@ -3602,7 +3609,7 @@ unsigned int rlLoadTextureCubemap(const void *data, int size, int format, int mi
         // rlgl layout: 6 faces stored consecutively (+X, -X, +Y, -Y, +Z, -Z)
         for (uint32_t face = 0; face < 6; face++)
         {
-            vk.CopyMemoryToImage(RLVK.device,
+            vk.CopyMemoryToImageEXT(RLVK.device,
                 &(VkCopyMemoryToImageInfo){
                     VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
                     .dstImage       = t->image,
@@ -3741,7 +3748,7 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
 
     // No frame being recorded (init-time upload): direct host image copy after a full wait
     rlvkWaitInFlightFrames();
-    vk.CopyMemoryToImage(RLVK.device,
+    vk.CopyMemoryToImageEXT(RLVK.device,
         &(VkCopyMemoryToImageInfo){
             VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
             .dstImage       = t->image,
@@ -3884,7 +3891,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
     t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
-    vk.TransitionImageLayout(RLVK.device, 1,
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
         &(VkHostImageLayoutTransitionInfo){
             VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
             .image            = t->image,
@@ -3898,7 +3905,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     int srcWidth = w, srcHeight = h;
     for (int level = 0; level < mipCount; level++)
     {
-        vk.CopyMemoryToImage(RLVK.device,
+        vk.CopyMemoryToImageEXT(RLVK.device,
             &(VkCopyMemoryToImageInfo){
                 VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO,
                 .dstImage       = t->image,
@@ -4688,14 +4695,14 @@ static bool rlvkInitInstance(void)
             .pApplicationInfo = &(VkApplicationInfo){
                 VK_STRUCTURE_TYPE_APPLICATION_INFO,
                 .pApplicationName = "raylib",
-                .apiVersion       = VK_API_VERSION_1_4,
+                .apiVersion       = VK_API_VERSION_1_3,
             },
             .enabledExtensionCount   = RLVK_COUNTOF(instanceExtensions),
             .ppEnabledExtensionNames = instanceExtensions,
         }, RLVK_ALLOC, &RLVK.instance) == VK_SUCCESS;
 }
 
-// Pick the physical device: first discrete GPU supporting Vulkan 1.4
+// Pick the physical device: first discrete GPU supporting Vulkan 1.3
 static bool rlvkPickPhysicalDevice(void)
 {
     uint32_t count = 0;
@@ -4734,7 +4741,7 @@ static bool rlvkPickPhysicalDevice(void)
         {
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(devs[i], &props);
-            if (props.apiVersion < VK_API_VERSION_1_4) continue;
+            if (props.apiVersion < VK_API_VERSION_1_3) continue;
 
             int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100 : 50;
             if (score > bestScore) { bestScore = score; best = devs[i]; }
@@ -4785,6 +4792,10 @@ static bool rlvkInitLogicalDevice(void)
         [RLVK_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
         [RLVK_DEV_EXT_SAMPLE_LOCATIONS  ] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
         [RLVK_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+        [RLVK_DEV_EXT_PUSH_DESCRIPTOR   ] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+        [RLVK_DEV_EXT_HOST_IMAGE_COPY   ] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
+        [RLVK_DEV_EXT_LINE_RASTERIZATION] = VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME,
+        [RLVK_DEV_EXT_VERTEX_ATTRIBUTE_DIVISOR] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
     };
     uint32_t deviceExtensionCount = RLVK_DEV_EXT_COUNT;
 
@@ -4835,21 +4846,20 @@ static bool rlvkInitLogicalDevice(void)
         RL_FREE(props);
 
         VkPhysicalDeviceDepthClipControlFeaturesEXT qDcc = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT };
-        VkPhysicalDeviceVulkan14Features q14 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &qDcc };
-        VkPhysicalDeviceVulkan13Features q13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &q14 };
+        VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT qDiv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, &qDcc };
+        VkPhysicalDeviceLineRasterizationFeaturesEXT qLine = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT, &qDiv };
+        VkPhysicalDeviceHostImageCopyFeaturesEXT qHic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT, &qLine };
+        VkPhysicalDeviceVulkan13Features q13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &qHic };
         VkPhysicalDeviceFeatures2 q2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &q13 };
         vkGetPhysicalDeviceFeatures2(RLVK.physicalDevice, &q2);
         #define RLVK_REQUIRE_FEATURE(_struct, _feat) \
             if (!_struct._feat) { TRACELOG(RL_LOG_FATAL, "RLVK: required device feature not supported: " #_feat); missing = true; }
         RLVK_REQUIRE_FEATURE(q13, dynamicRendering);
         RLVK_REQUIRE_FEATURE(q13, synchronization2);
-        RLVK_REQUIRE_FEATURE(q14, pushDescriptor);
-        RLVK_REQUIRE_FEATURE(q14, maintenance5);
-        RLVK_REQUIRE_FEATURE(q14, maintenance6);
-        RLVK_REQUIRE_FEATURE(q14, hostImageCopy);
-        RLVK_REQUIRE_FEATURE(q14, bresenhamLines);
-        RLVK_REQUIRE_FEATURE(q14, vertexAttributeInstanceRateDivisor);
-        RLVK_REQUIRE_FEATURE(q14, vertexAttributeInstanceRateZeroDivisor);
+        RLVK_REQUIRE_FEATURE(qHic, hostImageCopy);
+        RLVK_REQUIRE_FEATURE(qLine, bresenhamLines);
+        RLVK_REQUIRE_FEATURE(qDiv, vertexAttributeInstanceRateDivisor);
+        RLVK_REQUIRE_FEATURE(qDiv, vertexAttributeInstanceRateZeroDivisor);
         RLVK_REQUIRE_FEATURE(qDcc, depthClipControl);
         RLVK_REQUIRE_FEATURE(q2.features, wideLines);
         RLVK_REQUIRE_FEATURE(q2.features, fillModeNonSolid);
@@ -4914,20 +4924,25 @@ static bool rlvkInitLogicalDevice(void)
         .graphicsPipelineLibrary = VK_TRUE,
     };
     if (RLVK.Caps.graphicsPipelineLibrary) featureChainHead = (void *)&gplFeatures;
-    VkPhysicalDeviceVulkan14Features vulkan14Features = {
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisorFeatures = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         featureChainHead,
-        .pushDescriptor                         = VK_TRUE,
-        .maintenance5                           = VK_TRUE,
-        .maintenance6                           = VK_TRUE,
-        .hostImageCopy                          = VK_TRUE,
-        .bresenhamLines                         = VK_TRUE,   // match GL's 1px line pixel coverage
         .vertexAttributeInstanceRateDivisor     = VK_TRUE,
         .vertexAttributeInstanceRateZeroDivisor = VK_TRUE,   // divisor-0 broadcast for missing mesh attributes
     };
+    VkPhysicalDeviceLineRasterizationFeaturesEXT lineRasterizationFeatures = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
+        &divisorFeatures,
+        .bresenhamLines = VK_TRUE,   // match GL's 1px line pixel coverage
+    };
+    VkPhysicalDeviceHostImageCopyFeaturesEXT hostImageCopyFeatures = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT,
+        &lineRasterizationFeatures,
+        .hostImageCopy = VK_TRUE,
+    };
     VkPhysicalDeviceVulkan13Features vulkan13Features = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        &vulkan14Features,
+        &hostImageCopyFeatures,
         .dynamicRendering = VK_TRUE,
         .synchronization2 = VK_TRUE,
     };
@@ -5011,7 +5026,7 @@ static void rlvkPushTexture(VkCommandBuffer cmdBuffer, uint32_t binding, uint32_
     if ((RLVK.pushedView[binding] == t->view) && (RLVK.pushedSampler[binding] == t->sampler)) return;
     RLVK.pushedView[binding] = t->view;
     RLVK.pushedSampler[binding] = t->sampler;
-    vk.CmdPushDescriptorSet(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
+    vk.CmdPushDescriptorSetKHR(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
         &(VkWriteDescriptorSet){
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstBinding      = binding,
@@ -5716,7 +5731,7 @@ static void rlvkResolveMsaa(VkCommandBuffer cmdBuffer)
     vkCmdSetScissorWithCount(cmdBuffer, 1, &(VkRect2D){ { 0, 0 }, RLVK.swapchainExtent });
     s_viewportValid = false;    // this pass set viewport/scissor outside the dedup signature
 
-    vk.CmdPushDescriptorSet(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
+    vk.CmdPushDescriptorSetKHR(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
         &(VkWriteDescriptorSet){
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstBinding      = 0,
