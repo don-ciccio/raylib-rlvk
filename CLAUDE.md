@@ -100,30 +100,30 @@ Feature-complete against the image-equivalence suite (raylib_tests: 578 bit-exac
 
 ### Hard requirements — Vulkan 1.4 minimum
 
-Required device extensions:
-- `VK_EXT_shader_object` — `VkShaderEXT` objects are still created per shader slot, but since the 2026-07-05 pipeline pivot the draw paths bind cached `VkPipeline`s instead (see Architecture commitments); the extension requirement is slated for demotion to optional once the shader-object code is removed.
-- `VK_EXT_host_image_copy` — direct CPU→VkImage upload, no staging buffer dance.
-- `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively (`vkCmdSetDepthClipNegativeOneToOneEXT`), so shaders (including user shaders) need no clip-z remap.
-- `VK_EXT_sample_locations` — MSAA scopes set GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern) so edge coverage matches the GL backend bit-for-bit under unmirrored rendering.
+Required device extensions (each checked individually before `vkCreateDevice` with a precise missing-X fatal log):
+- `VK_EXT_host_image_copy` (1.4-core feature `hostImageCopy`) — direct CPU→VkImage upload, no staging buffer dance.
+- `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively, so shaders (including user shaders) need no clip-z remap.
+- `VK_EXT_sample_locations` — MSAA pipelines bake GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern) so edge coverage matches the GL backend bit-for-bit under unmirrored rendering. 4x custom-location support is verified via `VkPhysicalDeviceSampleLocationsPropertiesEXT` (`Caps.sampleLocations4x`); without it MSAA falls back to the implementation pattern with a warning (pixel-equivalence degraded, not fatal).
+- `VK_KHR_swapchain`.
 
-Required 1.4-core features (`VkPhysicalDeviceVulkan14Features`): `dynamicRenderingLocalRead`, `pushDescriptor`, `maintenance5`, `maintenance6`.
+Required 1.4-core features (`VkPhysicalDeviceVulkan14Features`): `pushDescriptor`, `maintenance5`, `maintenance6`, `hostImageCopy`, `bresenhamLines`, `vertexAttributeInstanceRateDivisor`, `vertexAttributeInstanceRateZeroDivisor`.
 
 Required 1.3-core features: `dynamicRendering`, `synchronization2`.
 
-Required 1.2-core features: `bufferDeviceAddress`, `descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingVariableDescriptorCount`, `timelineSemaphore`.
+Required 1.0 features: `wideLines`, `fillModeNonSolid`; plus `VK_EXT_depth_clip_control`'s `depthClipControl`.
 
-Required 1.1-core features: `multiview`.
+The 2026-07-05/06 feature diet REMOVED former requirements: `VK_EXT_shader_object` (dead code deleted with the pipeline pivot), `bufferDeviceAddress` and all six descriptor-indexing features (zero consumers after the push-descriptor pivot), `timelineSemaphore` (binary semaphores + fences suffice), `multiview` and `dynamicRenderingLocalRead` (stereo is rlgl's per-eye flush loop). Do not reintroduce them without a consumer.
 
 ### Architecture commitments
 
 - **Cached `VkPipeline` draw path.** (ARCHITECTURE PIVOT 2026-07-05, reverses the original "no pipelines" commitment after draw-cost measurements.) GL-equivalent state is baked into monolithic pipelines keyed by `rlvkPipelineKey` (shader slot, topology, vertex layout, blend, cull/polygon, depth, samples + GL sample locations, attachment formats) and bound once per state combo; only viewport and scissor stay dynamic (`VK_DYNAMIC_STATE_*_WITH_COUNT`), both dedup-gated. The `VkPipelineCache` is persisted to disk (`%TEMP%/raylib_rlvk.pipelinecache`) so warm runs create every pipeline instantly. raylib workloads use a small bounded key set (`RLVK_MAX_PIPELINES` 256). `VK_EXT_graphics_pipeline_library` fast-linking is detected (`Caps.graphicsPipelineLibrary`) but not yet wired (`RLVK_FASTLINK` reserved).
 - **No `VkRenderPass` / `VkFramebuffer` objects.** All rendering uses `vkCmdBeginRendering` / `vkCmdEndRendering`. `rlEnableFramebuffer` is bookkeeping; the rendering scope opens lazily at next draw.
 - **Per-unit push-descriptor textures.** (ARCHITECTURE PIVOT 2026-07-03, replaces the original bindless design.) Set 0 is a push-descriptor layout of combined image samplers, one binding per GL texture unit (binding 0 = `texture0`). Each draw pushes the textures its shader consumes via `vkCmdPushDescriptorSet`, matching rlgl's texture-unit model exactly; draws split per texture like rlgl (which the batch logic always did anyway).
-- **Real vertex input.** (PIVOT.) Batch and mesh vertex data are bound as actual vertex buffers via `vkCmdSetVertexInputEXT` at raylib's canonical attribute locations (0=position, 1=texcoord, 2=normal, 3=color), so stock raylib GLSL vertex shaders (`in vec3 vertexPosition;` …) compile unmodified. Missing mesh attributes are satisfied with the instance-rate divisor-0 broadcast trick (`vertexAttributeInstanceRateZeroDivisor`, 1.4 core).
-- **BDA for non-vertex buffer data.** Bone matrices (`rlSetUniformMatrices`) and SSBOs (`rlBindShaderBuffer`) remain `VkDeviceAddress`-based (`GL_EXT_buffer_reference`).
+- **Real vertex input, baked into pipelines.** Batch and mesh vertex data are bound as actual vertex buffers at raylib's canonical attribute locations (0=position, 1=texcoord, 2=normal, 3=color), so stock raylib GLSL vertex shaders (`in vec3 vertexPosition;` …) compile unmodified; the vertex layout is part of `rlvkPipelineKey` (a 16-bit attribute mask), not dynamic state. Missing mesh attributes are satisfied with the instance-rate divisor-0 broadcast trick (`vertexAttributeInstanceRateZeroDivisor`, 1.4 core).
+- **Static vs dynamic buffer placement.** `rlLoadVertexBuffer(..., dynamic=false)` puts data in DEVICE_LOCAL memory via a staged upload (`rlvkUploadBuffer`: in-frame arena copy recorded outside the rendering scope, or a one-shot fenced submission at load time before the swapchain exists); dynamic buffers stay host-cached, persistently mapped, and pooled with fence-gated reuse. `rlUpdateVertexBuffer` on a static buffer does a staged copy (GL `glBufferSubData` semantics, used by CPU-animated models). Treat the `dynamic` flag as a placement contract, not a hint.
 - **Persistent-mapped vertex buffer.** `rlVertexBuffer.vertices/texcoords/normals/colors/indices` pointers point into a `HOST_VISIBLE | HOST_COHERENT` mapped buffer; each flush copies the used range into a per-frame bump arena that is bound as the vertex/index buffer (fence-gated reuse).
 - **Runtime GLSL via glslang relaxed rules.** (PIVOT.) `rlLoadShaderCode` compiles raylib's GLSL 330 with `GLSLANG_SHADER_VULKAN_RULES_RELAXED + AUTO_MAP_BINDINGS + AUTO_MAP_LOCATIONS`: loose `uniform`s are gathered into an implicit default uniform block backed by a per-shader host-mapped UBO (SPIR-V reflection provides name→offset for `rlGetLocationUniform`/`rlSetUniform*`); `sampler2D`s auto-bind to the push-descriptor set. The stock raylib default shader compiles at init through this same path.
-- **Synchronization2 only.** Every barrier is `VkDependencyInfo` consumed by `vkCmdPipelineBarrier2`. Every submit is `vkQueueSubmit2`. Timeline semaphores throughout.
+- **Synchronization2 only.** Every barrier is `VkDependencyInfo` consumed by `vkCmdPipelineBarrier2`. Every submit is `vkQueueSubmit2`. Frame pacing is binary-semaphore + fence based (per-frame fences gate resource reuse; `rlvkWaitInFlightFrames` replaces `vkDeviceWaitIdle` everywhere except final shutdown).
 - **Stereo = rlgl's per-eye flush loop.** (PIVOT 2026-07-04, replaces multiview.) The batch flush repeats per eye with half-width viewports and per-eye view-offset/projection matrices, exactly like `rlgl.h` — required for pixel-equivalence with the GL backend's output.
 - **Unmirrored rendering + flip at present.** (PIVOT 2026-07-04, replaces the negative-height viewport.) Every scope — swapchain included — rasterizes with a POSITIVE viewport into a per-frame intermediate (or MSAA) image in GL's memory orientation, so rasterizer boundary tie-breaks (fill rule, Bresenham rows), `gl_FragCoord`, winding, and MSAA sample positions match GL natively. The frame is Y-flipped into the swapchain at present/readback: an exact row-swap blit, or the MSAA resolve pass. MSAA resolve is a manual fullscreen pass doing the sRGB-correct average (decode → linear mean → encode) that NVIDIA GL's resolve performs; `VK_RESOLVE_MODE_AVERAGE` averages raw bytes and cannot match. GL's 4x sample positions apply verbatim via `VK_EXT_sample_locations`.
 
@@ -151,14 +151,11 @@ Required 1.1-core features: `multiview`.
 **Compound literals for all Vulkan struct construction.** `sType` is the first positional value (no `.sType =`). `pNext` is the second positional value when non-NULL — when NULL, omit it entirely. All other fields use designated initializers, and ONLY when non-default:
 
 ```c
-RLVK_CHECK(vkCreateSemaphore(RLVK.device,
-    &(VkSemaphoreCreateInfo){
-        VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        &(VkSemaphoreTypeCreateInfo){
-            VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-        },
-    }, RLVK_ALLOC, &RLVK.timelineSemaphore));
+RLVK_CHECK(vkCreateFence(RLVK.device,
+    &(VkFenceCreateInfo){
+        VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+    }, RLVK_ALLOC, &RLVK.frameFences[i]));
 ```
 
 **Anonymous enums with `_COUNT`** for fixed tables (`RLVK_QUEUE_*`, `RLVK_DEV_EXT_*`), array designated initializers with bracket-enum indices for the corresponding tables. pNext chains: max one level of literal nesting; longer chains use sequential stack declarations.
@@ -179,7 +176,9 @@ The Vulkan instance/device are created in `rlglInit`. The platform layer (`platf
 
 ### What's deliberately NOT used
 
-- `VK_EXT_descriptor_buffer` — push descriptors + BDA cover everything needed; descriptor buffer would refactor without simplifying.
+- `VK_EXT_shader_object` — the original draw-path design; the 2026-07-05 pivot reversed it after cached `VkPipeline`s measured faster on real workloads. All `VkShaderEXT` code is deleted.
+- `VK_KHR_buffer_device_address` / timeline semaphores — removed in the feature diet: zero consumers after the push-descriptor pivot; binary semaphores + per-frame fences cover the frame ring.
+- `VK_EXT_descriptor_buffer` — push descriptors cover everything needed; descriptor buffer would refactor without simplifying.
 - **Bindless texture array** — the original design; abandoned in the 2026-07-03 pivot. Draws were already split per texture (rlgl semantics), so bindless bought nothing and forced a `texIndex` dialect into every shader, breaking stock-GLSL compatibility.
 - `VK_EXT_graphics_pipeline_library` — detected and feature-enabled when present (`Caps.graphicsPipelineLibrary`), reserved for `RLVK_FASTLINK` fast-linked pipeline builds; not yet consumed.
 - `vkGetShaderBinaryDataEXT` per-shader binary caching — the originally planned warm-start story; superseded by the 2026-07-05 pipeline pivot's disk-persisted `VkPipelineCache` (never implemented).

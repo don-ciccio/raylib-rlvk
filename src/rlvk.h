@@ -717,6 +717,7 @@ typedef struct rlvkData {
         bool        memoryPriority;     // VK_EXT_memory_priority available (optional)
         bool        pageableMemory;     // VK_EXT_pageable_device_local_memory available (optional)
         bool        graphicsPipelineLibrary;    // VK_EXT_graphics_pipeline_library available (fast-linked pipelines)
+        bool        sampleLocations4x;  // implementation supports custom 4x sample locations (GL MSAA pattern)
         bool        hostImageCopy;
         bool        dynamicRenderingLocalRead;
     } Caps;
@@ -852,6 +853,7 @@ static VkDeviceMemory rlvkAllocMemory       (VkMemoryRequirements memReq, VkMemo
     RLVK_SC_FUNC(shaderc_compile_options_set_vulkan_rules_relaxed)   \
     RLVK_SC_FUNC(shaderc_compile_options_set_optimization_level)     \
     RLVK_SC_FUNC(shaderc_compile_options_set_generate_debug_info)    \
+    RLVK_SC_FUNC(shaderc_compiler_release)                            \
     RLVK_SC_FUNC(shaderc_compile_options_set_binding_base_for_stage) \
     RLVK_SC_FUNC(shaderc_compile_into_spv)                           \
     RLVK_SC_FUNC(shaderc_result_get_compilation_status)              \
@@ -2520,7 +2522,79 @@ void rlglClose(void)
     if (RLVK.pipelineCache != VK_NULL_HANDLE) vkDestroyPipelineCache(RLVK.device, RLVK.pipelineCache, RLVK_ALLOC);
 
     if (rlvkDebugFlag("RLVK_MEM_REPORT", &s_dbgMem)) TRACELOG(RL_LOG_WARNING, "VKMEM local=%lldKB host=%lldKB allocs=%d vboCreate=%d vboReuse=%d", s_memLocalBytes/1024, s_memHostBytes/1024, s_memAllocCount, s_vboCreateCount, s_vboReuseCount);
-    // TODO(vk): release slot tables, frame ring, bindless set, surface, device, instance.
+
+    // Full lifetime cleanup so repeated InitWindow()/CloseWindow() in one process does not
+    // leak: slot tables, frame ring, swapchain targets, layouts, surface, device, instance
+    for (int f = 0; f < RLVK_FRAME_INDEX_COUNT; f++)
+    {
+        for (int d = 0; d < RLVK.deadResourceCount[f]; d++)
+        {
+            rlvkDeadResource *r = &RLVK.deadResources[f][d];
+            if (r->view)    vkDestroyImageView(RLVK.device, r->view, RLVK_ALLOC);
+            if (r->sampler) vkDestroySampler(RLVK.device, r->sampler, RLVK_ALLOC);
+            if (r->image)   vkDestroyImage(RLVK.device, r->image, RLVK_ALLOC);
+            if (r->buffer)  vkDestroyBuffer(RLVK.device, r->buffer, RLVK_ALLOC);
+            if (r->memory)  vkFreeMemory(RLVK.device, r->memory, RLVK_ALLOC);
+        }
+        RLVK.deadResourceCount[f] = 0;
+    }
+    for (int i = 1; i < RLVK_MAX_TEXTURE_SLOTS; i++)
+    {
+        rlvkTextureSlot *t = &RLVK.textureSlots[i];
+        if (!t->inUse) continue;
+        if (t->view)    vkDestroyImageView(RLVK.device, t->view, RLVK_ALLOC);
+        if (t->sampler) vkDestroySampler(RLVK.device, t->sampler, RLVK_ALLOC);
+        if (t->image)   vkDestroyImage(RLVK.device, t->image, RLVK_ALLOC);
+        if (t->memory)  vkFreeMemory(RLVK.device, t->memory, RLVK_ALLOC);
+    }
+    for (int i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
+    {
+        rlvkBufferSlot *b = &RLVK.bufferSlots[i];
+        if (b->buffer) vkDestroyBuffer(RLVK.device, b->buffer, RLVK_ALLOC);
+        if (b->memory) vkFreeMemory(RLVK.device, b->memory, RLVK_ALLOC);
+    }
+    for (int i = 1; i < RLVK_MAX_SHADER_SLOTS; i++)
+    {
+        rlvkShaderSlot *s = &RLVK.shaderSlots[i];
+        if (s->vertMod)  vkDestroyShaderModule(RLVK.device, s->vertMod, RLVK_ALLOC);
+        if (s->fragMod)  vkDestroyShaderModule(RLVK.device, s->fragMod, RLVK_ALLOC);
+        if (s->uniforms) RL_FREE(s->uniforms);
+        if (s->vsStage)  RL_FREE(s->vsStage);
+        if (s->fsStage)  RL_FREE(s->fsStage);
+    }
+    if (RLVK.resolveVertMod) vkDestroyShaderModule(RLVK.device, RLVK.resolveVertMod, RLVK_ALLOC);
+    if (RLVK.resolveFragMod) vkDestroyShaderModule(RLVK.device, RLVK.resolveFragMod, RLVK_ALLOC);
+    if (s_gpuPool) { vkDestroyQueryPool(RLVK.device, s_gpuPool, RLVK_ALLOC); s_gpuPool = VK_NULL_HANDLE; }
+
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
+    {
+        if (RLVK.depthView[i])   vkDestroyImageView(RLVK.device, RLVK.depthView[i], RLVK_ALLOC);
+        if (RLVK.depthImage[i])  vkDestroyImage(RLVK.device, RLVK.depthImage[i], RLVK_ALLOC);
+        if (RLVK.depthMemory[i]) vkFreeMemory(RLVK.device, RLVK.depthMemory[i], RLVK_ALLOC);
+        if (RLVK.interView[i])   vkDestroyImageView(RLVK.device, RLVK.interView[i], RLVK_ALLOC);
+        if (RLVK.interImage[i])  vkDestroyImage(RLVK.device, RLVK.interImage[i], RLVK_ALLOC);
+        if (RLVK.interMemory[i]) vkFreeMemory(RLVK.device, RLVK.interMemory[i], RLVK_ALLOC);
+        if (RLVK.msaaView[i])    vkDestroyImageView(RLVK.device, RLVK.msaaView[i], RLVK_ALLOC);
+        if (RLVK.msaaImage[i])   vkDestroyImage(RLVK.device, RLVK.msaaImage[i], RLVK_ALLOC);
+        if (RLVK.msaaMemory[i])  vkFreeMemory(RLVK.device, RLVK.msaaMemory[i], RLVK_ALLOC);
+        if (RLVK.acquireSemaphores[i]) vkDestroySemaphore(RLVK.device, RLVK.acquireSemaphores[i], RLVK_ALLOC);
+        if (RLVK.frameFences[i])       vkDestroyFence(RLVK.device, RLVK.frameFences[i], RLVK_ALLOC);
+        if (RLVK.cmdPools[i])          vkDestroyCommandPool(RLVK.device, RLVK.cmdPools[i], RLVK_ALLOC);
+    }
+    for (int i = 0; i < RLVK_MAX_SWAPCHAIN_IMAGES; i++)
+    {
+        if (RLVK.swapchainViews[i])   vkDestroyImageView(RLVK.device, RLVK.swapchainViews[i], RLVK_ALLOC);
+        if (RLVK.renderSemaphores[i]) vkDestroySemaphore(RLVK.device, RLVK.renderSemaphores[i], RLVK_ALLOC);
+    }
+    if (RLVK.swapchain)      vkDestroySwapchainKHR(RLVK.device, RLVK.swapchain, RLVK_ALLOC);
+    if (RLVK.bindlessLayout) vkDestroyDescriptorSetLayout(RLVK.device, RLVK.bindlessLayout, RLVK_ALLOC);
+    if (RLVK.pipelineLayout) vkDestroyPipelineLayout(RLVK.device, RLVK.pipelineLayout, RLVK_ALLOC);
+    if (RLVK.device)         vkDestroyDevice(RLVK.device, RLVK_ALLOC);
+    if (RLVK.surface)        vkDestroySurfaceKHR(RLVK.instance, RLVK.surface, RLVK_ALLOC);
+    if (RLVK.instance)       vkDestroyInstance(RLVK.instance, RLVK_ALLOC);
+    if (RLVK.shadercCompiler) p_shaderc_compiler_release(RLVK.shadercCompiler);
+    memset(&RLVK, 0, sizeof(RLVK));
+    s_pipelineFastValid = false;
     isGpuReady = false;
 }
 
@@ -4079,7 +4153,13 @@ bool rlFramebufferComplete(unsigned int fb)
 void rlUnloadFramebuffer(unsigned int fb)
 {
     if (fb == 0 || fb >= RLVK_MAX_FRAMEBUFFER_SLOTS) return;
-    memset(&RLVK.fbSlots[fb], 0, sizeof(rlvkFramebufferSlot));
+    // The depth/stencil attachment is deleted with the framebuffer, exactly like the GL
+    // backend (which queries GL_DEPTH_ATTACHMENT and deletes it): UnloadRenderTexture()
+    // relies on this - color attachments stay caller-owned
+    rlvkFramebufferSlot *slot = &RLVK.fbSlots[fb];
+    if (slot->hasDepth && slot->depthTexture) rlUnloadTexture(slot->depthTexture);
+    if (slot->hasStencil && slot->stencilTexture && (slot->stencilTexture != slot->depthTexture)) rlUnloadTexture(slot->stencilTexture);
+    memset(slot, 0, sizeof(rlvkFramebufferSlot));
 }
 
 // Copy framebuffer pixel data to internal buffer
@@ -4528,17 +4608,8 @@ static bool rlvkInitInstance(void)
         // flag misuse here.
         "BestPractices-specialuse-extension",
 
-        // FALSE FLAG (GPU-Assisted Validation bug, SDK 1.4.313.1): with VkShaderEXT shader
-        // objects + push descriptors, GPU-AV reports the FRAGMENT stage's push-descriptor
-        // UNIFORM_BUFFER as "0 bytes were bound" while the VERTEX stage's UBO, pushed by the
-        // same code in the same command sequence, is tracked correctly. Instrumented proof:
-        // vkCmdPushDescriptorSet(binding=17, offset=6144, range=64) is recorded BEFORE the
-        // flagged draw (RLVK_DEBUG_UBO trace), and 581 examples render bit-identically to the
-        // GL backend, so the descriptor is factually bound and in range.
-        "VUID-vkCmdDrawIndexed-None-08612",
-        "VUID-vkCmdDraw-None-08612",
-
-        // FALSE FLAG (SDK 1.4.313.1): the layer mis-sizes ZERO-DIVISOR instance-rate vertex
+        // FALSE FLAG (SDK 1.4.313.1, re-verified 2026-07-06 against the cached-VkPipeline path
+        // with forced GPU-AV via VK_LAYER_SETTINGS_PATH): the layer mis-sizes ZERO-DIVISOR vertex
         // bindings (the vertexAttributeInstanceRateZeroDivisor broadcast used for mesh
         // attributes the vertex data lacks). A divisor-0 stride-0 attribute fetches exactly
         // formatSize bytes at the binding offset; the layer flagged a 4-byte R8G8B8A8 fetch
@@ -4722,6 +4793,58 @@ static bool rlvkInitLogicalDevice(void)
         RLVK.Caps.memoryPriority = hasPriority;
         RLVK.Caps.pageableMemory = (hasPriority && hasPageable);
         RLVK.Caps.graphicsPipelineLibrary = (hasGpl && hasPipelineLibrary);
+    }
+
+    // REQUIRED support precheck: vkCreateDevice fails wholesale on any unsupported request
+    // (spec: all requested extensions and features must be supported), which yields a useless
+    // generic error. Check each requirement and name exactly what is missing.
+    {
+        uint32_t propCount = 0;
+        vkEnumerateDeviceExtensionProperties(RLVK.physicalDevice, NULL, &propCount, NULL);
+        VkExtensionProperties *props = (VkExtensionProperties *)RL_MALLOC(propCount*sizeof(VkExtensionProperties));
+        vkEnumerateDeviceExtensionProperties(RLVK.physicalDevice, NULL, &propCount, props);
+        bool missing = false;
+        for (uint32_t e = 0; e < RLVK_DEV_EXT_COUNT; e++)
+        {
+            bool found = false;
+            for (uint32_t i = 0; i < propCount; i++)
+                if (strcmp(props[i].extensionName, deviceExtensions[e]) == 0) { found = true; break; }
+            if (!found) { TRACELOG(RL_LOG_FATAL, "RLVK: required device extension not supported: %s", deviceExtensions[e]); missing = true; }
+        }
+        RL_FREE(props);
+
+        VkPhysicalDeviceDepthClipControlFeaturesEXT qDcc = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT };
+        VkPhysicalDeviceVulkan14Features q14 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, &qDcc };
+        VkPhysicalDeviceVulkan13Features q13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &q14 };
+        VkPhysicalDeviceFeatures2 q2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &q13 };
+        vkGetPhysicalDeviceFeatures2(RLVK.physicalDevice, &q2);
+        #define RLVK_REQUIRE_FEATURE(_struct, _feat) \
+            if (!_struct._feat) { TRACELOG(RL_LOG_FATAL, "RLVK: required device feature not supported: " #_feat); missing = true; }
+        RLVK_REQUIRE_FEATURE(q13, dynamicRendering);
+        RLVK_REQUIRE_FEATURE(q13, synchronization2);
+        RLVK_REQUIRE_FEATURE(q14, pushDescriptor);
+        RLVK_REQUIRE_FEATURE(q14, maintenance5);
+        RLVK_REQUIRE_FEATURE(q14, maintenance6);
+        RLVK_REQUIRE_FEATURE(q14, hostImageCopy);
+        RLVK_REQUIRE_FEATURE(q14, bresenhamLines);
+        RLVK_REQUIRE_FEATURE(q14, vertexAttributeInstanceRateDivisor);
+        RLVK_REQUIRE_FEATURE(q14, vertexAttributeInstanceRateZeroDivisor);
+        RLVK_REQUIRE_FEATURE(qDcc, depthClipControl);
+        RLVK_REQUIRE_FEATURE(q2.features, wideLines);
+        RLVK_REQUIRE_FEATURE(q2.features, fillModeNonSolid);
+        #undef RLVK_REQUIRE_FEATURE
+        if (missing) return false;
+
+        // MSAA scopes bake GL's 4x sample positions into pipelines: the spec requires the
+        // implementation to advertise custom locations for that sample count and grid
+        VkPhysicalDeviceSampleLocationsPropertiesEXT slProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
+        VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &slProps };
+        vkGetPhysicalDeviceProperties2(RLVK.physicalDevice, &props2);
+        RLVK.Caps.sampleLocations4x = (slProps.sampleLocationSampleCounts & VK_SAMPLE_COUNT_4_BIT) &&
+                                      (slProps.maxSampleLocationGridSize.width >= 1) &&
+                                      (slProps.maxSampleLocationGridSize.height >= 1);
+        if (!RLVK.Caps.sampleLocations4x)
+            TRACELOG(RL_LOG_WARNING, "RLVK: 4x custom sample locations unsupported - MSAA uses the implementation pattern (GL pixel-equivalence degraded)");
     }
 
     float queuePriority = 1.0f;
@@ -5349,7 +5472,7 @@ static VkPipeline rlvkBuildPipeline(const rlvkPipelineKey *key)
             .pMultisampleState   = &(VkPipelineMultisampleStateCreateInfo){
                 VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                 // GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern)
-                (key->samples > 1)? &(VkPipelineSampleLocationsStateCreateInfoEXT){
+                ((key->samples > 1) && RLVK.Caps.sampleLocations4x)? &(VkPipelineSampleLocationsStateCreateInfoEXT){
                     VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT,
                     .sampleLocationsEnable = VK_TRUE,
                     .sampleLocationsInfo = {

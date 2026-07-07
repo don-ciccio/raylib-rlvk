@@ -1,7 +1,14 @@
 # rlvk — Vulkan 1.4 backend for raylib: plan, decisions, process, status
 
 This is the working plan and running log for `src/rlvk.h`, the Vulkan 1.4 backend that implements
-the exact same `rlgl.h` API as the OpenGL backend. Read this first to resume the work.
+the exact same `rlgl.h` API as the OpenGL backend.
+
+> **HISTORICAL RECORD.** Entries below describe the design as it stood when written and are NOT
+> updated retroactively. Where this file conflicts with `CLAUDE.md`, `CLAUDE.md` is the current
+> truth. The largest divergences: shader objects (`VkShaderEXT`) were REPLACED by cached
+> `VkPipeline`s (2026-07-05 pivot; measured faster), and buffer-device-address, timeline
+> semaphores, multiview, and the descriptor-indexing features were REMOVED in the feature diet
+> (zero consumers). Do not reintroduce architecture from this file without checking `CLAUDE.md`.
 
 ## Goal
 

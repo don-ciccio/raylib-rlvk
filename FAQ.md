@@ -125,7 +125,7 @@ raylib can load data from multiple standard file formats:
  
 ### Does raylib support the Vulkan API?
 
-No, raylib is built on top of OpenGL API, and there are currently no plans to support any other graphics APIs. In any case, raylib uses rlgl as an abstraction layer to support different OpenGL versions. If really required, a Vulkan backend equivalent could be added but creating that abstraction layer would imply a considerable amount of work.
+Upstream raylib is built on top of the OpenGL API and has no plans to support other graphics APIs. This fork additionally carries an experimental Vulkan 1.4 backend (`src/rlvk.h`) that implements the same `rlgl.h` abstraction layer contract as the OpenGL drivers and is validated for pixel-equivalence against the GL backend; see `CLAUDE.md` for its status and requirements.
 
 ### What could I expect to see in raylib in the future?
 
