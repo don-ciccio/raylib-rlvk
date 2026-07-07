@@ -437,6 +437,7 @@ typedef struct rlvkDeadResource {
     VkImageView         view;
     VkSampler           sampler;
     VkDeviceMemory      memory;                 // Backing device memory
+    VkPipeline          pipeline;               // Cached pipeline evicted by shader unload
 } rlvkDeadResource;
 
 typedef struct rlvkTextureSlot {
@@ -802,7 +803,7 @@ static bool         rlvkPickPhysicalDevice(void);                  // Pick a Vul
 static bool         rlvkInitLogicalDevice (void);                  // Initialize logical device, features and extensions
 static bool         rlvkInitDefaultShader (void);                  // Initialize pipeline layout and embedded default shader
 static void         rlvkBeginFrame        (void);                  // Begin frame: acquire image, open rendering scope
-static void         rlvkDeferDestroy      (VkBuffer buffer, VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory); // Queue GPU objects for fence-gated destruction
+static void         rlvkDeferDestroy      (VkBuffer buffer, VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory, VkPipeline pipeline); // Queue GPU objects for fence-gated destruction
 static void         rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer); // Re-open the swapchain scope preserving content
 static void         rlvkFlushFrame        (void);                  // Submit current recording, wait, resume (GL-ordered readbacks)
 static void         rlvkWaitInFlightFrames(void);                  // Fence-wait all submitted frames (no vkDeviceWaitIdle)
@@ -1882,7 +1883,7 @@ void rlTextureParameters(unsigned int id, int param, int value)
     // Recreate the sampler; it is pushed fresh each draw (push descriptors), so nothing else
     // to update. The old sampler may still be referenced by in-flight or still-recording
     // command buffers: destruction is deferred until this frame slot's fence
-    rlvkDeferDestroy(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, t->sampler, VK_NULL_HANDLE);
+    rlvkDeferDestroy(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, t->sampler, VK_NULL_HANDLE, VK_NULL_HANDLE);
     RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -2535,6 +2536,7 @@ void rlglClose(void)
             if (r->image)   vkDestroyImage(RLVK.device, r->image, RLVK_ALLOC);
             if (r->buffer)  vkDestroyBuffer(RLVK.device, r->buffer, RLVK_ALLOC);
             if (r->memory)  vkFreeMemory(RLVK.device, r->memory, RLVK_ALLOC);
+            if (r->pipeline) vkDestroyPipeline(RLVK.device, r->pipeline, RLVK_ALLOC);
         }
         RLVK.deadResourceCount[f] = 0;
     }
@@ -3074,7 +3076,7 @@ static uint32_t rlvkCreateVBO(const void *data, int size, bool isIndex, bool dyn
     if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
     rlvkBufferSlot *b = &RLVK.bufferSlots[slot];
     // The slot may hold pooled resources that missed the reuse checks: evict them safely
-    if (b->buffer != VK_NULL_HANDLE) rlvkDeferDestroy(b->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, b->memory);
+    if (b->buffer != VK_NULL_HANDLE) rlvkDeferDestroy(b->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, b->memory, VK_NULL_HANDLE);
     s_vboCreateCount++;
     b->sizeBytes = (uint32_t)size;
     b->isIndex   = isIndex;
@@ -3816,7 +3818,7 @@ void rlUnloadTexture(unsigned int id)
     if (!t->inUse) return;
 
     // A recorded (or executing) command buffer may still reference the texture: defer
-    rlvkDeferDestroy(VK_NULL_HANDLE, t->image, t->view, t->sampler, t->memory);
+    rlvkDeferDestroy(VK_NULL_HANDLE, t->image, t->view, t->sampler, t->memory, VK_NULL_HANDLE);
     t->image = VK_NULL_HANDLE;
     t->view = VK_NULL_HANDLE;
     t->sampler = VK_NULL_HANDLE;
@@ -3862,7 +3864,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
 
     // Recreate the image with the full chain. The old image may be referenced by the frame
     // being recorded (mipmap generation right after drawing with the texture): defer
-    rlvkDeferDestroy(VK_NULL_HANDLE, t->image, t->view, VK_NULL_HANDLE, t->memory);
+    rlvkDeferDestroy(VK_NULL_HANDLE, t->image, t->view, VK_NULL_HANDLE, t->memory, VK_NULL_HANDLE);
     RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -3943,7 +3945,7 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
     // Sampler maxLod must cover the new chain (filters unchanged until SetTextureFilter)
     t->mipCount = mipCount;
     t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    rlvkDeferDestroy(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, t->sampler, VK_NULL_HANDLE);
+    rlvkDeferDestroy(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, t->sampler, VK_NULL_HANDLE, VK_NULL_HANDLE);
     RLVK_CHECK(vkCreateSampler(RLVK.device,
         &(VkSamplerCreateInfo){
             VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -4321,7 +4323,26 @@ void rlUnloadShader(unsigned int id)
     rlvkShaderSlot *s = &RLVK.shaderSlots[id];
     if (!s->inUse) return;
 
-    s->inUse = false;
+    // Evict every cached pipeline built for this slot: the slot number recycles, and a stale
+    // pipeline would draw the NEXT shader loaded into it with THIS shader's modules. The
+    // pipelines may be referenced by in-flight command buffers, so they go through the
+    // dead-resource ring (fence-gated); the modules can be destroyed immediately (the spec
+    // allows it once pipeline creation is done) and the reflection tables are heap-only.
+    for (int i = RLVK.pipelineCount - 1; i >= 0; i--)
+    {
+        if (RLVK.pipelines[i].key.shaderSlot != id) continue;
+        if (RLVK.pipelines[i].pipeline == RLVK.boundPipeline) RLVK.boundPipeline = VK_NULL_HANDLE;
+        rlvkDeferDestroy(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, RLVK.pipelines[i].pipeline);
+        RLVK.pipelines[i] = RLVK.pipelines[RLVK.pipelineCount - 1];
+        RLVK.pipelineCount--;
+    }
+    s_pipelineFastValid = false;
+    if (s->vertMod) vkDestroyShaderModule(RLVK.device, s->vertMod, RLVK_ALLOC);
+    if (s->fragMod) vkDestroyShaderModule(RLVK.device, s->fragMod, RLVK_ALLOC);
+    if (s->uniforms) RL_FREE(s->uniforms);
+    if (s->vsStage) RL_FREE(s->vsStage);
+    if (s->fsStage) RL_FREE(s->fsStage);
+    memset(s, 0, sizeof(rlvkShaderSlot));
 }
 // Unload shader program
 void rlUnloadShaderProgram(unsigned int id) { rlUnloadShader(id); }
@@ -6190,7 +6211,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
 // The objects are destroyed when their frame slot's fence is next waited on. Destroying
 // immediately (even after vkDeviceWaitIdle) invalidates a still-RECORDING command buffer:
 // rlGenTextureMipmaps recreating a texture mid-frame broke the whole frame that way.
-static void rlvkDeferDestroy(VkBuffer buffer, VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory)
+static void rlvkDeferDestroy(VkBuffer buffer, VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory, VkPipeline pipeline)
 {
     // Nothing recorded yet: no command buffer can reference these, destroy immediately
     if ((RLVK.frameCounter == 0) && !RLVK.frameActive)
@@ -6210,7 +6231,7 @@ static void rlvkDeferDestroy(VkBuffer buffer, VkImage image, VkImageView view, V
         TRACELOG(RL_LOG_WARNING, "RLVK: deferred-destruction queue full, leaking objects - raise RLVK_MAX_DEAD_RESOURCES");
         return;
     }
-    RLVK.deadResources[frameIndex][RLVK.deadResourceCount[frameIndex]++] = (rlvkDeadResource){ buffer, image, view, sampler, memory };
+    RLVK.deadResources[frameIndex][RLVK.deadResourceCount[frameIndex]++] = (rlvkDeadResource){ buffer, image, view, sampler, memory, pipeline };
 }
 
 // Begin a frame: acquire a swapchain image and open the rendering scope
@@ -6230,6 +6251,7 @@ static void rlvkBeginFrame(void)
         if (r->image) vkDestroyImage(RLVK.device, r->image, RLVK_ALLOC);
         if (r->sampler) vkDestroySampler(RLVK.device, r->sampler, RLVK_ALLOC);
         if (r->memory) vkFreeMemory(RLVK.device, r->memory, RLVK_ALLOC);
+        if (r->pipeline) vkDestroyPipeline(RLVK.device, r->pipeline, RLVK_ALLOC);
     }
     RLVK.deadResourceCount[frameIndex] = 0;
 
@@ -6288,7 +6310,7 @@ static void rlvkBeginFrame(void)
     {
         rlvkBatchBackingBuffer *grown = &RLVK.arena[frameIndex];
         int elems = (int)(RLVK.arenaWanted[frameIndex]*5/4/168) + 64;   // 25% headroom over measured demand
-        rlvkDeferDestroy(grown->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, grown->memory);
+        rlvkDeferDestroy(grown->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, grown->memory, VK_NULL_HANDLE);
         if (rlvkCreateBatchBacking(elems, grown))
             TRACELOG(RL_LOG_INFO, "RLVK: flush arena grown to %u bytes", grown->sizeBytes);
     }
