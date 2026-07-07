@@ -96,7 +96,7 @@ NEVER define `RLGL_IMPLEMENTATION` and `RLVK_IMPLEMENTATION` in the same build �
 
 ### Status
 
-Feature-complete against the image-equivalence suite (raylib_tests: 578 bit-exact + 47 tolerated + 21 skipped vs the GL baseline, zero Vulkan validation findings under full layer settings). Remaining known gap: compute dispatch / SSBO binding (`shaders_rlgl_compute` excluded).
+Feature-complete against the image-equivalence suite (raylib_tests: 539 bit-exact + 86 tolerated + 21 skipped vs the GL baseline as of the 2026-07-07 standard-MSAA policy, zero Vulkan validation findings under full layer settings). Aliased rendering stays bit-exact; MSAA scenes carry measured AA-edge allowances by design. Remaining known gap: compute dispatch / SSBO binding (`shaders_rlgl_compute` excluded).
 
 ### Hard requirements — Vulkan 1.3 minimum (retargeted 2026-07-07 from the original 1.4 floor)
 
@@ -106,7 +106,6 @@ Required device extensions (each checked individually before `vkCreateDevice` wi
 - `VK_EXT_line_rasterization` (feature `bresenhamLines`) — match GL's 1px line pixel coverage.
 - `VK_EXT_vertex_attribute_divisor` (features `vertexAttributeInstanceRateDivisor` + `ZeroDivisor`) — divisor-0 broadcast for missing mesh attributes.
 - `VK_EXT_depth_clip_control` — GL-style [-1,1] clip-z accepted natively, so shaders (including user shaders) need no clip-z remap.
-- `VK_EXT_sample_locations` — MSAA pipelines bake GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern) so edge coverage matches the GL backend bit-for-bit under unmirrored rendering. 4x custom-location support is verified via `VkPhysicalDeviceSampleLocationsPropertiesEXT` (`Caps.sampleLocations4x`); without it MSAA falls back to the implementation pattern with a warning (pixel-equivalence degraded, not fatal).
 - `VK_KHR_swapchain`.
 
 Required 1.3-core features: `dynamicRendering`, `synchronization2`. (SPIR-V 1.6 from shaderc's `vulkan_1_3` target is the hard floor: going below 1.3 would need KHR dynamic-rendering/sync2 extensions AND a SPIR-V retarget.)
@@ -115,7 +114,7 @@ Required 1.0 features: `wideLines`, `fillModeNonSolid`; plus `VK_EXT_depth_clip_
 
 The 2026-07-05/06 feature diet REMOVED former requirements: `VK_EXT_shader_object` (dead code deleted with the pipeline pivot), `bufferDeviceAddress` and all six descriptor-indexing features (zero consumers after the push-descriptor pivot), `timelineSemaphore` (binary semaphores + fences suffice), `multiview` and `dynamicRenderingLocalRead` (stereo is rlgl's per-eye flush loop). The 2026-07-07 retarget to 1.3 additionally dropped `maintenance5` (only consumer was a cosmetic `vkCmdBindIndexBuffer2`) and `maintenance6` (zero consumers). Do not reintroduce any of them without a consumer.
 
-NOTE: the compile-time backend selector stays `GRAPHICS_API_VULKAN_14` (a build-system identifier wired through scripts and docs); the runtime device minimum is 1.3.
+NOTE: the compile-time backend selector stays `GRAPHICS_API_VULKAN_14` (a build-system identifier wired through scripts and docs); the runtime device minimum is 1.3. `VK_EXT_sample_locations` was REMOVED as a requirement with the 2026-07-07 standard-MSAA policy (see Architecture commitments).
 
 ### Architecture commitments
 
@@ -128,7 +127,8 @@ NOTE: the compile-time backend selector stays `GRAPHICS_API_VULKAN_14` (a build-
 - **Runtime GLSL via glslang relaxed rules.** (PIVOT.) `rlLoadShaderCode` compiles raylib's GLSL 330 with `GLSLANG_SHADER_VULKAN_RULES_RELAXED + AUTO_MAP_BINDINGS + AUTO_MAP_LOCATIONS`: loose `uniform`s are gathered into an implicit default uniform block backed by a per-shader host-mapped UBO (SPIR-V reflection provides name→offset for `rlGetLocationUniform`/`rlSetUniform*`); `sampler2D`s auto-bind to the push-descriptor set. The stock raylib default shader compiles at init through this same path.
 - **Synchronization2 only.** Every barrier is `VkDependencyInfo` consumed by `vkCmdPipelineBarrier2`. Every submit is `vkQueueSubmit2`. Frame pacing is binary-semaphore + fence based (per-frame fences gate resource reuse; `rlvkWaitInFlightFrames` replaces `vkDeviceWaitIdle` everywhere except final shutdown).
 - **Stereo = rlgl's per-eye flush loop.** (PIVOT 2026-07-04, replaces multiview.) The batch flush repeats per eye with half-width viewports and per-eye view-offset/projection matrices, exactly like `rlgl.h` — required for pixel-equivalence with the GL backend's output.
-- **Unmirrored rendering + flip at present.** (PIVOT 2026-07-04, replaces the negative-height viewport.) Every scope — swapchain included — rasterizes with a POSITIVE viewport into a per-frame intermediate (or MSAA) image in GL's memory orientation, so rasterizer boundary tie-breaks (fill rule, Bresenham rows), `gl_FragCoord`, winding, and MSAA sample positions match GL natively. The frame is Y-flipped into the swapchain at present/readback: an exact row-swap blit, or the MSAA resolve pass. MSAA resolve is a manual fullscreen pass doing the sRGB-correct average (decode → linear mean → encode) that NVIDIA GL's resolve performs; `VK_RESOLVE_MODE_AVERAGE` averages raw bytes and cannot match. GL's 4x sample positions apply verbatim via `VK_EXT_sample_locations`.
+- **Unmirrored rendering + flip at present.** (PIVOT 2026-07-04, replaces the negative-height viewport.) Every scope — swapchain included — rasterizes with a POSITIVE viewport into a per-frame intermediate (or MSAA) image in GL's memory orientation, so rasterizer boundary tie-breaks (fill rule, Bresenham rows), `gl_FragCoord`, and winding match GL natively. The frame is Y-flipped into the swapchain at present/readback with an exact row-swap blit.
+- **Standard Vulkan MSAA.** (POLICY 2026-07-07, user decision — reverses the earlier GL-exact MSAA.) MSAA uses the implementation's sample pattern and the fixed-function `VK_RESOLVE_MODE_AVERAGE` resolve into the 1x intermediate at every scope close; the flip blit then presents it like the non-MSAA path. GL-exact MSAA (VK_EXT_sample_locations pattern baking + a manual sRGB-correct resolve pass) was implemented and worked, but was removed as not worth the machinery: AA edge differences vs the GL baseline are ACCEPTED and absorbed by measured per-scene allowances in the image-equivalence configs. Do not reintroduce the exact-match machinery without an explicit user request.
 
 ### API compliance with `rlgl.h`
 

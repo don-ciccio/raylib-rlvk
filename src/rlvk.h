@@ -23,11 +23,12 @@
 *         bound once per state combo, disk-persisted through VkPipelineCache for instant
 *         warm starts; no VkRenderPass or VkFramebuffer objects, all rendering through
 *         vkCmdBeginRendering
-*       - Pixel-for-pixel equivalence with the OpenGL backend: unmirrored rasterization
-*         (GL memory orientation, Y-flip at present), GL sample positions for MSAA
-*         (VK_EXT_sample_locations), sRGB-correct manual MSAA resolve, GL-style [-1,1]
-*         clip-z accepted natively (VK_EXT_depth_clip_control), GL 1px line coverage
-*         (VK_EXT_line_rasterization bresenhamLines)
+*       - Pixel-for-pixel equivalence with the OpenGL backend for aliased rendering:
+*         unmirrored rasterization (GL memory orientation, Y-flip at present), GL-style
+*         [-1,1] clip-z accepted natively (VK_EXT_depth_clip_control), GL 1px line coverage
+*         (VK_EXT_line_rasterization bresenhamLines). MSAA uses standard Vulkan (the
+*         implementation's sample pattern + fixed-function resolve), so AA edge coverage
+*         may differ slightly from GL - accepted, covered by test tolerances
 *       - Persistent-mapped batch vertex buffer with a fence-gated per-frame bump arena
 *       - Synchronization2 only: every barrier is vkCmdPipelineBarrier2, every submit
 *         is vkQueueSubmit2; binary semaphores plus per-frame fences pace the frame ring
@@ -102,16 +103,19 @@
 *         VK_EXT_host_image_copy, a direct CPU-to-image write with no staging round-trip.
 *       - Pixel equivalence is architectural, not patched in shaders: rasterize unmirrored
 *         into an intermediate image in GL's memory orientation (fill rule, Bresenham rows,
-*         gl_FragCoord, winding and the GL 4x MSAA pattern all match natively), Y-flip once
-*         at present, resolve MSAA through a manual sRGB-correct pass.
+*         gl_FragCoord and winding all match natively), Y-flip once at present. MSAA stays
+*         standard Vulkan (implementation sample pattern, fixed-function AVERAGE resolve):
+*         exact-matching GL's pattern and resolve is possible but was judged not worth the
+*         machinery; AA edges carry a small accepted tolerance in the equivalence tests.
 *       - Binary semaphores + per-frame fences pace the frame ring; fences gate every
 *         transient resource (arenas, buffer pools, dead-resource ring), so nothing ever
 *         waits on the whole device mid-run.
 *
-*       Measured against the GL backend on the benchmark suite this wins 17 of 19 scenes
-*       (1.5x-7.5x); the two fragment-ALU-saturated scenes sit at driver-codegen parity.
-*       Most of the margin is CPU hygiene the design enables: no per-draw state re-issue,
-*       no descriptor churn, no environment scans, write-combined-aware placement.
+*       Measured against the GL backend on the benchmark suite this is faster on 17 of 19
+*       scenes (1.5x-7.5x) and statistically tied on the other two (fragment-ALU-saturated,
+*       deltas under 0.3%, within run noise) - it loses none. Most of the margin is CPU
+*       hygiene the design enables: no per-draw state re-issue, no descriptor churn, no
+*       environment scans, write-combined-aware placement.
 *
 *   DEPENDENCIES:
 *       - Vulkan loader (vulkan-1.dll / libvulkan.so) and recent 1.3-era headers; the
@@ -119,7 +123,7 @@
 *         fillModeNonSolid) plus these extensions, checked individually at init:
 *         VK_KHR_push_descriptor, VK_EXT_host_image_copy, VK_EXT_line_rasterization,
 *         VK_EXT_vertex_attribute_divisor (all four 1.4-core-promoted),
-*         VK_EXT_depth_clip_control, VK_EXT_sample_locations, VK_KHR_swapchain
+*         VK_EXT_depth_clip_control, VK_KHR_swapchain
 *       - shaderc_shared.dll (loaded at runtime) for GLSL->SPIR-V; when absent, only the
 *         embedded default shader is available (rlvk_shaders.h)
 *
@@ -425,7 +429,6 @@ enum {
 // names upgrade to their KHR spellings at device creation when the driver ships them.
 enum {
     RLVK_DEV_EXT_DEPTH_CLIP_CONTROL,
-    RLVK_DEV_EXT_SAMPLE_LOCATIONS,
     RLVK_DEV_EXT_SWAPCHAIN,
     RLVK_DEV_EXT_PUSH_DESCRIPTOR,
     RLVK_DEV_EXT_HOST_IMAGE_COPY,
@@ -436,7 +439,7 @@ enum {
 
 // Pipeline-key vertex layouts: the batch's fixed four streams, a mesh draw carrying a
 // presence mask of its optional attributes (position always present, missing ones ride the
-// divisor-0 dummy broadcast), or no vertex input at all (fullscreen resolve triangle)
+// divisor-0 dummy broadcast), or no vertex input at all
 #define RLVK_VLAYOUT_BATCH              0x00
 #define RLVK_VLAYOUT_QUAD               0x01    // rlLoadDrawQuad: one interleaved pos3+uv2 binding
 #define RLVK_VLAYOUT_MESH               0x80    // Mesh path marker; low bits = presence mask
@@ -595,7 +598,7 @@ typedef struct rlvkPipelineKey {
     unsigned short      vertexLayout;           // RLVK_VLAYOUT_* + mesh attribute presence mask
     unsigned char       cullMode;               // VK_CULL_MODE_*
     unsigned char       polygonMode;            // Fill / line / point
-    unsigned char       samples;                // Rasterization samples (GL sample locations when > 1)
+    unsigned char       samples;                // Rasterization samples
     unsigned char       colorCount;             // Color attachments in the scope
     unsigned char       depthTest, depthWrite;  // Depth state
 } rlvkPipelineKey;
@@ -743,14 +746,13 @@ typedef struct rlvkData {
     VkImage                 depthImage [RLVK_FRAME_INDEX_COUNT];   // one depth buffer per frame-in-flight
     VkImageView             depthView  [RLVK_FRAME_INDEX_COUNT];
     VkDeviceMemory          depthMemory[RLVK_FRAME_INDEX_COUNT];
-    VkImage                 msaaImage  [RLVK_FRAME_INDEX_COUNT];   // 4x color target (resolved to swapchain)
+    VkImage                 msaaImage  [RLVK_FRAME_INDEX_COUNT];   // 4x color target (resolved into interImage)
     VkImageView             msaaView   [RLVK_FRAME_INDEX_COUNT];
     VkDeviceMemory          msaaMemory [RLVK_FRAME_INDEX_COUNT];
     VkImage                 interImage [RLVK_FRAME_INDEX_COUNT];   // 1x UNMIRRORED color target (flip-blitted to swapchain)
     VkImageView             interView  [RLVK_FRAME_INDEX_COUNT];
     VkDeviceMemory          interMemory[RLVK_FRAME_INDEX_COUNT];
     rlvkDeadResource    deadResources[RLVK_FRAME_INDEX_COUNT][RLVK_MAX_DEAD_RESOURCES];   // deferred destruction, fence-gated
-    VkShaderModule          resolveVertMod, resolveFragMod; // resolve shader modules (pipeline path)
     rlvkPipelineEntry       pipelines[RLVK_MAX_PIPELINES];  // cached pipelines by baked-state key
     VkPipelineCache         pipelineCache;      // driver pipeline cache, persisted to disk across runs
     VkPipeline              boundPipeline;      // currently bound pipeline (skip redundant binds)
@@ -779,7 +781,6 @@ typedef struct rlvkData {
         bool        memoryPriority;     // VK_EXT_memory_priority available (optional)
         bool        pageableMemory;     // VK_EXT_pageable_device_local_memory available (optional)
         bool        graphicsPipelineLibrary;    // VK_EXT_graphics_pipeline_library available (fast-linked pipelines)
-        bool        sampleLocations4x;  // implementation supports custom 4x sample locations (GL MSAA pattern)
     } Caps;
 
     // 4B scalars
@@ -868,8 +869,7 @@ static void         rlvkInitPipelineCache (void);                  // Create the
 static void         rlvkSavePipelineCache (void);                  // Persist the driver pipeline cache to disk
 static bool         rlvkBindPipeline      (VkCommandBuffer cmdBuffer, unsigned char topology, unsigned short vertexLayout, u32 shaderSlot); // Bind the cached pipeline for the current state
 static void         rlvkBindDummyAttribBuffers(VkCommandBuffer cmdBuffer, unsigned short vertexLayout, rlvkShaderSlot *shader); // Bind dummy buffers at the layout's broadcast bindings
-static void         rlvkResolveMsaa       (VkCommandBuffer cmdBuffer);   // sRGB-correct manual MSAA resolve into the swapchain
-static void         rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer); // Resolve (MSAA) or flip-blit into the swapchain image
+static void         rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer); // Flip-blit the frame into the swapchain image
 static void         rlvkPushTexture       (VkCommandBuffer cmdBuffer, u32 binding, u32 textureSlot); // Push a texture descriptor at a GL texture unit binding
 static u32          rlvkCreateVBO         (const void *data, int size, bool isIndex, bool dynamic); // Create a buffer slot (static: device-local, dynamic: host-mapped)
 static void         rlvkUploadBuffer      (VkBuffer dst, u32 dstOffset, const void *data, u32 size); // Copy into a device-local buffer (in-frame or one-shot)
@@ -2131,6 +2131,10 @@ static void rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer)
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView   = (RLVK.msaaSamples > 1)? RLVK.msaaView[frameIndex] : RLVK.interView[frameIndex],
             .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            // Fixed-function resolve into the 1x intermediate at every scope close (MSAA only)
+            .resolveMode        = (RLVK.msaaSamples > 1)? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
+            .resolveImageView   = (RLVK.msaaSamples > 1)? RLVK.interView[frameIndex] : VK_NULL_HANDLE,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         },
@@ -2589,8 +2593,6 @@ void rlglClose(void)
         if (s->vsStage)  RL_FREE(s->vsStage);
         if (s->fsStage)  RL_FREE(s->fsStage);
     }
-    if (RLVK.resolveVertMod) vkDestroyShaderModule(RLVK.device, RLVK.resolveVertMod, RLVK_ALLOC);
-    if (RLVK.resolveFragMod) vkDestroyShaderModule(RLVK.device, RLVK.resolveFragMod, RLVK_ALLOC);
     if (s_gpuPool) { vkDestroyQueryPool(RLVK.device, s_gpuPool, RLVK_ALLOC); s_gpuPool = VK_NULL_HANDLE; }
 
     for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
@@ -4023,7 +4025,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
 {
     (void)width; (void)height;
     if (!isGpuReady || !RLVK.swapchain) return NULL;
-    // (MSAA: the resolve into the swapchain image happens at CmdEndRendering below)
+    // (MSAA: the fixed-function resolve into the intermediate happens at CmdEndRendering below)
     // A frame with no draws never opened the render scope: open it now (clears to the current
     // clear color) so reading back an empty frame returns the cleared backbuffer, like glReadPixels
     if (!RLVK.frameActive) rlvkBeginFrame();
@@ -4048,7 +4050,7 @@ unsigned char *rlReadScreenPixels(int width, int height)
     vkMapMemory(RLVK.device, rbMem, 0, sizeBytes, 0, &rbMapped);
 
     vk.CmdEndRendering(cmdBuffer);
-    rlvkFinishSwapchainImage(cmdBuffer);   // resolve (MSAA, sRGB-correct) or flip-blit into the swapchain
+    rlvkFinishSwapchainImage(cmdBuffer);   // flip-blit the frame into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
     vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
@@ -4767,7 +4769,6 @@ static bool rlvkInitLogicalDevice(void)
 {
     const char *deviceExtensions[RLVK_DEV_EXT_COUNT + 4] = {
         [RLVK_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
-        [RLVK_DEV_EXT_SAMPLE_LOCATIONS  ] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
         [RLVK_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         [RLVK_DEV_EXT_PUSH_DESCRIPTOR   ] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         [RLVK_DEV_EXT_HOST_IMAGE_COPY   ] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
@@ -4851,17 +4852,6 @@ static bool rlvkInitLogicalDevice(void)
         RLVK_REQUIRE_FEATURE(q2.features, fillModeNonSolid);
         #undef RLVK_REQUIRE_FEATURE
         if (missing) return false;
-
-        // MSAA scopes bake GL's 4x sample positions into pipelines: the spec requires the
-        // implementation to advertise custom locations for that sample count and grid
-        VkPhysicalDeviceSampleLocationsPropertiesEXT slProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
-        VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &slProps };
-        vkGetPhysicalDeviceProperties2(RLVK.physicalDevice, &props2);
-        RLVK.Caps.sampleLocations4x = (slProps.sampleLocationSampleCounts & VK_SAMPLE_COUNT_4_BIT) &&
-                                      (slProps.maxSampleLocationGridSize.width >= 1) &&
-                                      (slProps.maxSampleLocationGridSize.height >= 1);
-        if (!RLVK.Caps.sampleLocations4x)
-            TRACELOG(RL_LOG_WARNING, "RLVK: 4x custom sample locations unsupported - MSAA uses the implementation pattern (GL pixel-equivalence degraded)");
     }
 
     f32 queuePriority = 1.0f;
@@ -5397,10 +5387,8 @@ static void rlvkBindDummyAttribBuffers(VkCommandBuffer cmdBuffer, unsigned short
 // Build a monolithic pipeline for a state key (through the disk-backed driver cache)
 static VkPipeline rlvkBuildPipeline(const rlvkPipelineKey *key)
 {
-    // Shader stages: the slot's modules, or the resolve pass modules for the sentinel slot
-    VkShaderModule vertMod, fragMod;
-    if (key->shaderSlot == 0xFFFFFFFFu) { vertMod = RLVK.resolveVertMod; fragMod = RLVK.resolveFragMod; }
-    else { vertMod = RLVK.shaderSlots[key->shaderSlot].vertMod; fragMod = RLVK.shaderSlots[key->shaderSlot].fragMod; }
+    VkShaderModule vertMod = RLVK.shaderSlots[key->shaderSlot].vertMod;
+    VkShaderModule fragMod = RLVK.shaderSlots[key->shaderSlot].fragMod;
     if (vertMod == VK_NULL_HANDLE || fragMod == VK_NULL_HANDLE) return VK_NULL_HANDLE;
 
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -5483,20 +5471,6 @@ static VkPipeline rlvkBuildPipeline(const rlvkPipelineKey *key)
             },
             .pMultisampleState   = &(VkPipelineMultisampleStateCreateInfo){
                 VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                // GL's reported 4x sample positions (the Y-mirror of Vulkan's standard pattern)
-                ((key->samples > 1) && RLVK.Caps.sampleLocations4x)? &(VkPipelineSampleLocationsStateCreateInfoEXT){
-                    VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT,
-                    .sampleLocationsEnable = VK_TRUE,
-                    .sampleLocationsInfo = {
-                        VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT,
-                        .sampleLocationsPerPixel = VK_SAMPLE_COUNT_4_BIT,
-                        .sampleLocationGridSize  = { 1, 1 },
-                        .sampleLocationsCount    = 4,
-                        .pSampleLocations        = (VkSampleLocationEXT[]){
-                            { 0.375f, 0.875f }, { 0.875f, 0.625f }, { 0.125f, 0.375f }, { 0.625f, 0.125f },
-                        },
-                    },
-                } : NULL,
                 .rasterizationSamples = (key->samples > 1)? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
             },
             .pDepthStencilState  = &(VkPipelineDepthStencilStateCreateInfo){
@@ -5643,88 +5617,9 @@ static bool rlvkBindPipeline(VkCommandBuffer cmdBuffer, unsigned char topology, 
     return true;
 }
 
-// Manual MSAA resolve: fullscreen pass averaging the 4 samples in LINEAR space (decode -> mean
-// -> encode), matching NVIDIA GL's resolve where fixed-function AVERAGE (raw byte mean) cannot.
-// Called with no rendering scope open, leaves none; the swapchain image receives the resolve
-// and stays COLOR_ATTACHMENT_OPTIMAL for present/readback.
-static void rlvkResolveMsaa(VkCommandBuffer cmdBuffer)
-{
-    u32 frameIndex         = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
-    u32 imageIndex = RLVK.currentImageIndex;
-
-    // msaa color: COLOR_ATTACHMENT -> SHADER_READ_ONLY (texelFetch source)
-    vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
-        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
-            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .srcAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstStageMask     = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-            .dstAccessMask    = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-            .oldLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image            = RLVK.msaaImage[frameIndex],
-            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-        },
-    });
-
-    vk.CmdBeginRendering(cmdBuffer, &(VkRenderingInfo){
-        VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
-        .layerCount           = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments    = &(VkRenderingAttachmentInfo){
-            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = RLVK.swapchainViews[imageIndex],
-            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_DONT_CARE,   // fully overwritten
-            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
-        },
-    });
-
-    // Fixed-state fullscreen pass: 1x swapchain target, no vertex input, no blend/depth/cull.
-    // The key is built directly (the tracked scope/state describe the MSAA scope, not this one).
-    rlvkPipelineKey key = { 0 };
-    key.colorFormats[0] = RLVK.swapchainFormat;
-    key.shaderSlot   = 0xFFFFFFFFu;             // sentinel: the resolve pass modules
-    key.blendMode    = -1;                      // blending off
-    key.topology     = 1;
-    key.vertexLayout = RLVK_VLAYOUT_NONE;
-    key.cullMode     = (unsigned char)VK_CULL_MODE_NONE;
-    key.polygonMode  = (unsigned char)VK_POLYGON_MODE_FILL;
-    key.samples      = 1;
-    key.colorCount   = 1;
-    VkPipeline pipeline = rlvkGetPipeline(&key);
-    if (pipeline != RLVK.boundPipeline)
-    {
-        vkCmdBindPipeline(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        RLVK.boundPipeline = pipeline;
-    }
-    vkCmdSetViewportWithCount(cmdBuffer, 1, &(VkViewport){ 0.0f, 0.0f, (f32)RLVK.swapchainExtent.width, (f32)RLVK.swapchainExtent.height, 0.0f, 1.0f });
-    vkCmdSetScissorWithCount(cmdBuffer, 1, &(VkRect2D){ { 0, 0 }, RLVK.swapchainExtent });
-    s_viewportValid = false;    // this pass set viewport/scissor outside the dedup signature
-
-    vk.CmdPushDescriptorSetKHR(cmdBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, RLVK.pipelineLayout, 0, 1,
-        &(VkWriteDescriptorSet){
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstBinding      = 0,
-            .descriptorCount = 1,
-            .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo      = &(VkDescriptorImageInfo){
-                .sampler     = RLVK.textureSlots[RLVK.defaultTextureSlot].sampler,   // texelFetch ignores it
-                .imageView   = RLVK.msaaView[frameIndex],
-                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            },
-        });
-
-    vk.CmdDraw(cmdBuffer, 3, 1, 0, 0);
-    vk.CmdEndRendering(cmdBuffer);
-}
-
-// Non-MSAA path: Y-flip the unmirrored intermediate into the swapchain image with an exact
-// row-swap blit (NEAREST, same size). Leaves the swapchain in COLOR_ATTACHMENT_OPTIMAL so the
-// present/readback barriers are identical to the MSAA-resolve path.
+// Y-flip the unmirrored intermediate into the swapchain image with an exact row-swap blit
+// (NEAREST, same size); under MSAA the intermediate holds the fixed-function resolve output.
+// Leaves the swapchain in COLOR_ATTACHMENT_OPTIMAL for present/readback.
 static void rlvkFlipToSwapchain(VkCommandBuffer cmdBuffer)
 {
     u32 frameIndex         = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
@@ -5786,7 +5681,8 @@ static void rlvkFlipToSwapchain(VkCommandBuffer cmdBuffer)
 }
 
 // After the last scope of the frame closes: get the frame's content into the swapchain image
-// (sRGB-correct resolve for MSAA, exact flip blit otherwise), COLOR_ATTACHMENT layout on exit.
+// (exact flip blit; under MSAA the intermediate was already resolved at scope close),
+// COLOR_ATTACHMENT layout on exit.
 static void rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer)
 {
     // GPU trace: scene-end stamp before the present chain, present-end stamp after it
@@ -5794,8 +5690,7 @@ static void rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer)
     bool gpuTrace = rlvkDebugFlag("RLVK_GPU_TRACE", &s_dbgGpu) && (s_gpuPool != VK_NULL_HANDLE);
     if (gpuTrace) vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_gpuPool, gpuFrame*3 + 1);
 
-    if (RLVK.msaaSamples > 1) rlvkResolveMsaa(cmdBuffer);
-    else                      rlvkFlipToSwapchain(cmdBuffer);
+    rlvkFlipToSwapchain(cmdBuffer);
 
     if (gpuTrace) vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_gpuPool, gpuFrame*3 + 2);
 }
@@ -6134,8 +6029,8 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
             }, RLVK_ALLOC, &RLVK.interView[i]));
     }
 
-    // 4x MSAA color targets (per frame-in-flight), resolved into the swapchain image at
-    // CmdEndRendering - matches the GL default framebuffer with FLAG_MSAA_4X_HINT
+    // 4x MSAA color targets (per frame-in-flight), fixed-function-resolved into the 1x
+    // intermediate at CmdEndRendering (FLAG_MSAA_4X_HINT; standard Vulkan sample pattern)
     if (RLVK.msaaSamples > 1)
     {
         for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
@@ -6149,8 +6044,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                     .mipLevels     = 1, .arrayLayers = 1,
                     .samples       = VK_SAMPLE_COUNT_4_BIT,
                     .tiling        = VK_IMAGE_TILING_OPTIMAL,
-                    // SAMPLED: the manual resolve pass reads the samples with texelFetch
-                    .usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    .usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                     .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                 }, RLVK_ALLOC, &RLVK.msaaImage[i]));
             VkMemoryRequirements memReq;
@@ -6167,20 +6061,6 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
                 }, RLVK_ALLOC, &RLVK.msaaView[i]));
         }
 
-        // Manual resolve shaders (fullscreen VS + sRGB-resolve FS): NVIDIA GL resolves in
-        // linear space (measured 137/188/225 at 1/4, 1/2, 3/4 coverage vs raw 64/128/191)
-        if (!RLVK.resolveVertMod)
-        {
-            // Shader modules only (the resolve pipeline binds modules, not VkShaderEXT objects)
-            vkCreateShaderModule(RLVK.device, &(VkShaderModuleCreateInfo){
-                VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                .codeSize = sizeof(rlvkResolveVertSpv), .pCode = rlvkResolveVertSpv,
-            }, RLVK_ALLOC, &RLVK.resolveVertMod);
-            vkCreateShaderModule(RLVK.device, &(VkShaderModuleCreateInfo){
-                VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                .codeSize = sizeof(rlvkResolveFragSpv), .pCode = rlvkResolveFragSpv,
-            }, RLVK_ALLOC, &RLVK.resolveFragMod);
-        }
     }
 
     TRACELOG(RL_LOG_INFO, "RLVK: swapchain created (%ux%u, %u images)", extent.width, extent.height, RLVK.swapchainImageCount);
@@ -6312,21 +6192,35 @@ static void rlvkBeginFrame(void)
         },
     });
 
-    // The frame's render target (msaa color or the 1x unmirrored intermediate) starts UNDEFINED
+    // The frame's render targets start UNDEFINED: the 1x unmirrored intermediate (also the
+    // resolve destination under MSAA) and, when MSAA is on, the multisampled color target
     {
+        VkImageMemoryBarrier2 targetBarriers[2];
+        u32 targetCount = 0;
+        targetBarriers[targetCount++] = (VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image            = RLVK.interImage[frameIndex],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        if (RLVK.msaaSamples > 1) targetBarriers[targetCount++] = (VkImageMemoryBarrier2){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .image            = RLVK.msaaImage[frameIndex],
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
         vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
             VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &(VkImageMemoryBarrier2){
-                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                .srcStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT,
-                .dstStageMask     = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                .dstAccessMask    = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
-                .newLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                .image            = (RLVK.msaaSamples > 1) ? RLVK.msaaImage[frameIndex] : RLVK.interImage[frameIndex],
-                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
-            },
+            .imageMemoryBarrierCount = targetCount,
+            .pImageMemoryBarriers = targetBarriers,
         });
     }
 
@@ -6367,6 +6261,10 @@ static void rlvkBeginFrame(void)
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView          = msaa ? RLVK.msaaView[frameIndex] : RLVK.interView[frameIndex],
             .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            // Fixed-function resolve into the 1x intermediate at every scope close (MSAA only)
+            .resolveMode        = msaa ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
+            .resolveImageView   = msaa ? RLVK.interView[frameIndex] : VK_NULL_HANDLE,
+            .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
             .clearValue  = { .color = { .float32 = {
@@ -6416,7 +6314,7 @@ void rlvkPresent(void)
     VkCommandBuffer cmdBuffer  = RLVK.cmdBuffers[frameIndex];
 
     vk.CmdEndRendering(cmdBuffer);
-    rlvkFinishSwapchainImage(cmdBuffer);   // resolve (MSAA, sRGB-correct) or flip-blit into the swapchain
+    rlvkFinishSwapchainImage(cmdBuffer);   // flip-blit the frame into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
     vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
