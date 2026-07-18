@@ -359,6 +359,12 @@ __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *
     #define RLVK_MAX_BUFFER_SLOTS        16384
 #endif
 // Deferred-destruction queue depth per frame-in-flight (objects released mid-recording)
+#ifndef RLVK_DYN_FREE_RING
+    // Freed DYNAMIC buffers queue here for pooled reuse: rlvkCreateVBO probes the
+    // ring instead of scanning the whole slot table (per-draw instance VBOs made
+    // that scan O(slots) x draws every frame).
+    #define RLVK_DYN_FREE_RING           4096
+#endif
 #ifndef RLVK_MAX_DEAD_RESOURCES
     // Sized for instancing-heavy scenes: raylib's DrawMeshInstanced creates and
     // discards an instance VBO EVERY CALL, so a foliage-style workload (main +
@@ -659,6 +665,8 @@ typedef struct rlvkData {
     // 8B-aligned tier - slot tables holding 8B handles, descending by total size
     rlvkTextureSlot         textureSlots[RLVK_MAX_TEXTURE_SLOTS];
     rlvkBufferSlot          bufferSlots [RLVK_MAX_BUFFER_SLOTS];
+    u32                     dynFreeRing [RLVK_DYN_FREE_RING];   // freed dynamic slots (FIFO, see rlvkCreateVBO)
+    u32                     dynFreeHead, dynFreeCount;
     rlvkShaderSlot          shaderSlots [RLVK_MAX_SHADER_SLOTS];
     rlvkVertexArray         vertexArrays[RLVK_MAX_VAO_SLOTS];
 
@@ -3191,17 +3199,40 @@ static void rlvkUploadBuffer(VkBuffer dst, u32 dstOffset, const void *data, u32 
 static u32 rlvkCreateVBO(const void *data, int size, bool isIndex, bool dynamic)
 {
     // Reuse a pooled DYNAMIC buffer first: per-frame streams become a memcpy instead of a
-    // create/map/destroy cycle; safe once the frame ring has wrapped past the freeing fence
-    if (dynamic) for (u32 i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
+    // create/map/destroy cycle; safe once the frame ring has wrapped past the freeing fence.
+    // Candidates come off the free RING (FIFO by free time) instead of a full slot-table
+    // scan — per-draw instance VBOs otherwise made this O(slots) x draws every frame.
+    if (dynamic)
     {
-        rlvkBufferSlot *p = &RLVK.bufferSlots[i];
-        if (p->inUse || (p->buffer == VK_NULL_HANDLE) || (p->mapped == NULL)) continue;
-        if ((p->isIndex != isIndex) || (p->sizeBytes < (u32)size) || (p->sizeBytes > 4u*(u32)size)) continue;
-        if (p->freedFrame + RLVK_FRAME_INDEX_COUNT > RLVK.frameCounter) continue;
-        p->inUse = true;
-        s_vboReuseCount++;
-        if (data) memcpy(p->mapped, data, (size_t)size);
-        return i;
+        u32 probes = RLVK.dynFreeCount;
+        while (probes--)
+        {
+            u32 i = RLVK.dynFreeRing[RLVK.dynFreeHead];
+            RLVK.dynFreeHead = (RLVK.dynFreeHead + 1) % RLVK_DYN_FREE_RING;
+            RLVK.dynFreeCount--;
+            rlvkBufferSlot *p = &RLVK.bufferSlots[i];
+            if (p->inUse || (p->buffer == VK_NULL_HANDLE) || (p->mapped == NULL)) continue; // evicted/stale entry: drop
+            if (p->freedFrame + RLVK_FRAME_INDEX_COUNT > RLVK.frameCounter)
+            {
+                // Too young to touch; FIFO order means the rest are younger still —
+                // put it back at the FRONT (preserves age order) and stop probing.
+                RLVK.dynFreeHead = (RLVK.dynFreeHead + RLVK_DYN_FREE_RING - 1) % RLVK_DYN_FREE_RING;
+                RLVK.dynFreeRing[RLVK.dynFreeHead] = i;
+                RLVK.dynFreeCount++;
+                break;
+            }
+            if ((p->isIndex != isIndex) || (p->sizeBytes < (u32)size) || (p->sizeBytes > 4u*(u32)size))
+            {
+                // Wrong size class for THIS request; rotate to the back for another one.
+                RLVK.dynFreeRing[(RLVK.dynFreeHead + RLVK.dynFreeCount) % RLVK_DYN_FREE_RING] = i;
+                RLVK.dynFreeCount++;
+                continue;
+            }
+            p->inUse = true;
+            s_vboReuseCount++;
+            if (data) memcpy(p->mapped, data, (size_t)size);
+            return i;
+        }
     }
 
     u32 slot = rlvkAllocBufferSlot();
@@ -3292,8 +3323,20 @@ void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
 // NOTE: dataSize and offset must be provided in bytes
 void rlUpdateVertexBufferElements(unsigned int id, const void *d, int s, int o) { rlUpdateVertexBuffer(id, d, s, o); }
 void rlUnloadVertexArray (unsigned int id) { if (id && id < RLVK_MAX_VAO_SLOTS) RLVK.vertexArrays[id].inUse = false; }
-// Unload vertex buffer (VBO)
-void rlUnloadVertexBuffer(unsigned int id) { if (id && id < RLVK_MAX_BUFFER_SLOTS) { RLVK.bufferSlots[id].inUse = false; RLVK.bufferSlots[id].freedFrame = (u32)RLVK.frameCounter; } }
+// Unload vertex buffer (VBO). Dynamic (mapped) buffers queue on the free ring for pooled
+// reuse; if the ring is full the slot still frees normally (allocBufferSlot evicts it later).
+void rlUnloadVertexBuffer(unsigned int id)
+{
+    if (!id || id >= RLVK_MAX_BUFFER_SLOTS) return;
+    rlvkBufferSlot *b = &RLVK.bufferSlots[id];
+    b->inUse = false;
+    b->freedFrame = (u32)RLVK.frameCounter;
+    if (b->mapped && (RLVK.dynFreeCount < RLVK_DYN_FREE_RING))
+    {
+        RLVK.dynFreeRing[(RLVK.dynFreeHead + RLVK.dynFreeCount) % RLVK_DYN_FREE_RING] = id;
+        RLVK.dynFreeCount++;
+    }
+}
 // Set vertex attribute
 void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, int stride, int offset)
 {
@@ -6287,9 +6330,13 @@ static u32 rlvkAllocFramebufferSlot(void)
 static u32 rlvkAllocBufferSlot(void)
 {
     // Prefer virgin slots so freed-but-pooled buffers survive until their fence-gated reuse
-    // age (recycling a pooled slot immediately would evict the buffer the pool exists to keep)
-    for (u32 i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
-        if (!RLVK.bufferSlots[i].inUse && (RLVK.bufferSlots[i].buffer == VK_NULL_HANDLE)) { RLVK.bufferSlots[i].inUse = true; return i; }
+    // age (recycling a pooled slot immediately would evict the buffer the pool exists to keep).
+    // A rolling hint keeps this O(1) amortized: virgin slots are consumed monotonically, so
+    // scanning from the last success instead of 1 avoids re-walking thousands of live slots
+    // on every allocation (a streamed world holds ~5-6k live buffers).
+    static u32 s_virginHint = 1;
+    for (u32 i = s_virginHint; i < RLVK_MAX_BUFFER_SLOTS; i++)
+        if (!RLVK.bufferSlots[i].inUse && (RLVK.bufferSlots[i].buffer == VK_NULL_HANDLE)) { RLVK.bufferSlots[i].inUse = true; s_virginHint = i + 1; return i; }
     for (u32 i = 1; i < RLVK_MAX_BUFFER_SLOTS; i++)
         if (!RLVK.bufferSlots[i].inUse) { RLVK.bufferSlots[i].inUse = true; return i; }
     return RLVK_INVALID_SLOT;
