@@ -739,6 +739,7 @@ typedef struct rlvkData {
         u32             colorCount;     // color attachments in the open scope (swapchain = 1)
         u32             samples;        // rasterization samples of the open scope (MSAA on swapchain only)
         bool            flipY;
+        bool            drawn;          // any draw recorded since the scope opened (first-clear optimization)
     } scope;
     int                     deadResourceCount[RLVK_FRAME_INDEX_COUNT];
     int                     pipelineCount;      // entries used in pipelines[]
@@ -2159,6 +2160,7 @@ void rlEnableFramebuffer(unsigned int id)
     for (u32 c = 0; c < colorCount; c++) RLVK.scope.colorFormats[c] = colors[c]->format;
     RLVK.scope.samples = 1;      // GL: MSAA applies to the default framebuffer only, not FBOs
     RLVK.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
+    RLVK.scope.drawn  = false;
 }
 
 // Back to the swapchain scope; the render texture becomes sampleable again
@@ -2263,6 +2265,7 @@ static void rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer)
     RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
     RLVK.scope.samples = (u32)RLVK.msaaSamples;
     RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
+    RLVK.scope.drawn  = false;
     if (rlvkDebugFlag("RLVK_DEBUG_FBO", &s_dbgFbo)) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (ull)RLVK.frameCounter, RLVK.currentImageIndex);
 }
 
@@ -2521,6 +2524,47 @@ void rlClearScreenBuffers(void)
         hasColor = (f->colorCount > 0) && RLVK.textureSlots[f->colorTextures[0]].image;
         hasDepth = f->hasDepth && RLVK.textureSlots[f->depthTexture].image;
     }
+    // First clear in a pristine FBO scope: restart the pass with loadOp=CLEAR instead of
+    // rasterizing a clear on top of LOAD-ed contents. On tile-based GPUs the LOAD is a full
+    // previous-contents fetch into tile memory per pass - pure waste when the app clears
+    // immediately (scene RT, post buffers), and the tile clear is free. Dynamic state and
+    // bound pipelines survive vkCmdEndRendering, so nothing else needs re-recording.
+    if (!RLVK.scope.drawn && RLVK.scope.fbSlot != 0)
+    {
+        rlvkFramebufferSlot *f = &RLVK.fbSlots[RLVK.scope.fbSlot];
+        VkClearValue clearColor = { .color = { .float32 = {
+            RLVK.State.clearR/255.0f, RLVK.State.clearG/255.0f,
+            RLVK.State.clearB/255.0f, RLVK.State.clearA/255.0f } } };
+        vk.CmdEndRendering(cmdBuffer);
+        VkRenderingAttachmentInfo colorInfos[8];
+        u32 colorCount = hasColor ? RLVK.scope.colorCount : 0;
+        for (u32 c = 0; c < colorCount && c < 8; c++)
+            colorInfos[c] = (VkRenderingAttachmentInfo){
+                VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView   = RLVK.textureSlots[f->colorTextures[c]].view,
+                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+                .clearValue  = clearColor,
+            };
+        vk.CmdBeginRendering(cmdBuffer, &(VkRenderingInfo){
+            VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea           = { { 0, 0 }, { RLVK.scope.width, RLVK.scope.height } },
+            .layerCount           = 1,
+            .colorAttachmentCount = colorCount,
+            .pColorAttachments    = colorCount ? colorInfos : NULL,
+            .pDepthAttachment     = hasDepth ? &(VkRenderingAttachmentInfo){
+                VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                .imageView   = RLVK.textureSlots[f->depthTexture].view,
+                .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+                .clearValue  = { .depthStencil = { 1.0f, 0 } },
+            } : NULL,
+        });
+        return;
+    }
+
     VkClearAttachment clears[9];
     u32 clearCount = 0;
     if (hasColor) for (u32 c = 0; c < RLVK.scope.colorCount && c < 8; c++)
@@ -3010,6 +3054,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
                     vk.CmdDraw(cmdBuffer, drawCall->vertexCount, 1, vertexOffset, 0);
                 else // RL_QUADS -> 2 triangles per quad via the index buffer
                     vk.CmdDrawIndexed(cmdBuffer, drawCall->vertexCount/4*6, 1, vertexOffset/4*6, 0, 0);
+                RLVK.scope.drawn = true;
             }
             vertexOffset += drawCall->vertexCount + drawCall->vertexAlignment;
         }
@@ -3555,6 +3600,7 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
         vk.CmdDrawIndexed(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0, 0);
     }
     else vk.CmdDraw(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0);
+    RLVK.scope.drawn = true;
 }
 // Draw vertex array
 void rlDrawVertexArray(int offset, int count)                        { rlvkDrawMesh(offset, count, false, 1); }
@@ -5062,6 +5108,7 @@ void rlLoadDrawQuad(void)
         rlvkBindShaderSamplers(cmdBuffer, shader, true);
     }
     vk.CmdDraw(cmdBuffer, 4, 1, 0, 0);
+    RLVK.scope.drawn = true;
 }
 
 //----------------------------------------------------------------------------------
@@ -6848,6 +6895,7 @@ static void rlvkBeginFrame(void)
     RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
     RLVK.scope.samples = (u32)RLVK.msaaSamples;
     RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
+    RLVK.scope.drawn  = false;
 
 
     // GPU trace: frame-start stamp (query slots were harvested above, safe to reuse)
