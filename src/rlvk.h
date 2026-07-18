@@ -352,11 +352,20 @@ __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *
     #define RLVK_MAX_FRAMEBUFFER_SLOTS   64
 #endif
 #ifndef RLVK_MAX_BUFFER_SLOTS
-    #define RLVK_MAX_BUFFER_SLOTS        4096
+    // Sized for streamed open worlds: a chunked scene with per-chunk terrain
+    // meshes + foliage LOD sets easily crosses 800 VAOs x ~5 vertex streams,
+    // blowing a 4096 table at LOAD time. GL has no equivalent limit; slot
+    // exhaustion fails silently and every later mesh/instance buffer vanishes.
+    #define RLVK_MAX_BUFFER_SLOTS        16384
 #endif
 // Deferred-destruction queue depth per frame-in-flight (objects released mid-recording)
 #ifndef RLVK_MAX_DEAD_RESOURCES
-    #define RLVK_MAX_DEAD_RESOURCES      256
+    // Sized for instancing-heavy scenes: raylib's DrawMeshInstanced creates and
+    // discards an instance VBO EVERY CALL, so a foliage-style workload (main +
+    // shadow cascades, ~100+ instanced draws/frame) defers hundreds of
+    // buffer+memory pairs per frame. Overflow leaks slots until
+    // rlLoadVertexBuffer fails and instanced draws silently vanish.
+    #define RLVK_MAX_DEAD_RESOURCES      4096
 #endif
 #ifndef RLVK_MAX_SWAPCHAIN_IMAGES
     #define RLVK_MAX_SWAPCHAIN_IMAGES    8
@@ -376,7 +385,8 @@ __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *
     #define RLVK_ARENA_SLOTS             2
 #endif
 #ifndef RLVK_MAX_VAO_SLOTS
-    #define RLVK_MAX_VAO_SLOTS           2048
+    // See RLVK_MAX_BUFFER_SLOTS: streamed worlds sit near 1000 live VAOs
+    #define RLVK_MAX_VAO_SLOTS           4096
 #endif
 // GL texture units exposed as push-descriptor bindings in set 0 (binding N = texture unit N)
 #ifndef RLVK_MAX_TEXTURE_UNITS
@@ -1050,7 +1060,11 @@ static bool rlvkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, u3
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_VS);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_fragment_shader, shaderc_uniform_kind_buffer, RLVK_UBO_BINDING_FS);
     // Vertex-stage samplers start at binding 8 so they never collide with FS samplers (0..7):
-    // both stages auto-bind from 0 otherwise (vertex texture fetch, e.g. displacement maps)
+    // both stages auto-bind from 0 otherwise (vertex texture fetch, e.g. displacement maps).
+    // kind_image is the one GLSL `sampler2D` actually maps to (COMBINED image samplers) —
+    // without it a VS sampler2D landed on binding 0 and the FS diffuse push fought the VTF
+    // texture for the same binding (grass rendered with its trample map).
+    p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_image, 8);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_texture, 8);
     p_shaderc_compile_options_set_binding_base_for_stage(opts, shaderc_vertex_shader,   shaderc_uniform_kind_sampler, 8);
 
@@ -1367,6 +1381,42 @@ static void rlvkCanonicalizeInputLocations(u32 *spv, size_t wordCount)
         i += len;
     }
     RL_FREE(idName); RL_FREE(isInput);
+}
+
+// Offset every vertex-stage sampler binding by +8 so VTF samplers never collide with the
+// fragment stage's (0..7). The shaderc binding-base option is set for kind texture/sampler/
+// image, but under relaxed Vulkan rules glslang still auto-binds COMBINED image samplers
+// (GLSL sampler2D) from 0 - a VS sampler2D landed on binding 0 and fought the FS diffuse
+// push for the descriptor (grass rendered with its own trample map). UniformConstant
+// variables in GLSL-compiled modules are exactly the samplers/images, so offset them all.
+static void rlvkOffsetVertexSamplerBindings(u32 *spv, size_t wordCount)
+{
+    enum { SpvOpVariable = 59, SpvOpDecorate = 71,
+           SpvDecorationBinding = 33, SpvStorageUniformConstant = 0 };
+    if (wordCount < 5 || spv[0] != 0x07230203) return;
+    u32 bound = spv[3];
+    unsigned char *isSampler = (unsigned char *)RL_CALLOC(bound, 1);
+
+    size_t i = 5;
+    while (i < wordCount)
+    {
+        u32 w = spv[i]; u32 op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        const u32 *a = spv + i + 1;
+        if (op == SpvOpVariable && a[2] == SpvStorageUniformConstant && a[1] < bound) isSampler[a[1]] = 1;
+        i += len;
+    }
+    i = 5;
+    while (i < wordCount)
+    {
+        u32 w = spv[i]; u32 op = w & 0xFFFF, len = w >> 16;
+        if (len == 0 || i + len > wordCount) break;
+        u32 *a = spv + i + 1;
+        if (op == SpvOpDecorate && a[1] == SpvDecorationBinding && a[0] < bound && isSampler[a[0]] && a[2] < 8)
+            a[2] += 8;
+        i += len;
+    }
+    RL_FREE(isSampler);
 }
 
 // GL links varyings BY NAME, SPIR-V stages match BY LOCATION: rewrite each FS input's Location
@@ -3146,7 +3196,11 @@ static u32 rlvkCreateVBO(const void *data, int size, bool isIndex, bool dynamic)
     }
 
     u32 slot = rlvkAllocBufferSlot();
-    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
+    if (slot == RLVK_INVALID_SLOT)
+    {
+        TRACELOG(RL_LOG_WARNING, "RLVK: buffer slot table FULL (%d) - creation failed (size %d, dynamic %d)", RLVK_MAX_BUFFER_SLOTS, size, (int)dynamic);
+        return RLVK_INVALID_SLOT;
+    }
     rlvkBufferSlot *b = &RLVK.bufferSlots[slot];
     // The slot may hold pooled resources that missed the reuse checks: evict them safely
     if (b->buffer != VK_NULL_HANDLE) rlvkDeferDestroy(b->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, b->memory, VK_NULL_HANDLE);
@@ -3257,7 +3311,11 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
         case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (u32)offset;
                  if (rlvkDebugFlag("RLVK_DEBUG_VAO", &s_dbgVao)) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneWts vbo=%u", vao, vbo);
                  break;
-        case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; } break;   // mat4 columns 9..12
+        case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; }
+                 { static int s_dbgInst2 = -1;   // RLVK_DEBUG_INST: pairs with the draw-side log
+                   if (rlvkDebugFlag("RLVK_DEBUG_INST", &s_dbgInst2))
+                     TRACELOG(RL_LOG_WARNING, "VKDBG setattr9 vao=%u vbo=%u off=%d sz=%u", vao, vbo, offset, RLVK.bufferSlots[vbo].sizeBytes); }
+                 break;   // mat4 columns 9..12
         default: break;
     }
 }
@@ -3390,8 +3448,23 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
 
     // mat4 instanceTransform stream at binding 4 (offset can vary per draw: not dedup-gated)
     if (wantInst)
+    {
         vkCmdBindVertexBuffers(cmdBuffer, 4, 1,
             (VkBuffer[]){ RLVK.bufferSlots[a->instSlot].buffer }, (VkDeviceSize[]){ a->instOffset });
+        // RLVK_DEBUG_INST=1: log every instanced draw's buffer slot + first
+        // matrix (host-visible). A draw whose slot is unmapped/static or whose
+        // translation is garbage means the instance VBO creation failed and a
+        // stale attribute registration is being read (see slot-table warning).
+        static int s_dbgInst = -1;
+        if (rlvkDebugFlag("RLVK_DEBUG_INST", &s_dbgInst))
+        {
+            const f32 *m = (const f32 *)RLVK.bufferSlots[a->instSlot].mapped;
+            TRACELOG(RL_LOG_WARNING, "VKDBG inst draw: slot=%u sz=%u n=%d t0=(%.1f %.1f %.1f) c0=(%.2f %.2f %.2f %.2f)",
+                     a->instSlot, RLVK.bufferSlots[a->instSlot].sizeBytes, instances,
+                     m ? m[12] : -999.0f, m ? m[13] : -999.0f, m ? m[14] : -999.0f,
+                     m ? m[0] : -999.0f, m ? m[1] : -999.0f, m ? m[2] : -999.0f, m ? m[3] : -999.0f);
+        }
+    }
 
     // Dummy broadcasts for any remaining shader-declared attributes this layout leaves unfed
     if (!sameBinding) rlvkBindDummyAttribBuffers(cmdBuffer, vertexLayout, shader);
@@ -4556,6 +4629,7 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), reflect the
     // VS, then rewrite the FS's input locations to match the VS outputs BY NAME (GL link rules)
     rlvkCanonicalizeInputLocations(vsSpv, vsWords);
+    rlvkOffsetVertexSamplerBindings(vsSpv, vsWords);   // VTF samplers to 8+ (see the pass)
     rlvkSpvReflection vsRef, fsRef;
     rlvkReflectSpv(vsSpv, vsWords, &vsRef);
     rlvkMatchStageInterface(&fsSpv, &fsWords, &vsRef);
@@ -6443,7 +6517,33 @@ static void rlvkDeferDestroy(VkBuffer buffer, VkImage image, VkImageView view, V
     u32 frameIndex = (u32)((RLVK.frameActive? RLVK.frameCounter : (RLVK.frameCounter + RLVK_FRAME_INDEX_COUNT - 1))%RLVK_FRAME_INDEX_COUNT);
     if (RLVK.deadResourceCount[frameIndex] >= RLVK_MAX_DEAD_RESOURCES)
     {
-        TRACELOG(RL_LOG_WARNING, "RLVK: deferred-destruction queue full, leaking objects - raise RLVK_MAX_DEAD_RESOURCES");
+        // Queue full: bulk churn (load-time render-target bakes, per-draw instance
+        // VBOs...). LEAKING here would be worse than a stall - leaked objects hold
+        // their SLOT table entries forever, and once the buffer slots run out,
+        // loads fail silently (instanced draws vanish). Finish all in-flight work
+        // instead; then every queued object AND the incoming one can die now.
+        rlvkFlushFrame();
+        rlvkWaitInFlightFrames();
+        for (u32 f = 0; f < RLVK_FRAME_INDEX_COUNT; f++)
+        {
+            for (int d = 0; d < RLVK.deadResourceCount[f]; d++)
+            {
+                rlvkDeadResource *r = &RLVK.deadResources[f][d];
+                if (r->buffer) vkDestroyBuffer(RLVK.device, r->buffer, RLVK_ALLOC);
+                if (r->view) vkDestroyImageView(RLVK.device, r->view, RLVK_ALLOC);
+                if (r->image) vkDestroyImage(RLVK.device, r->image, RLVK_ALLOC);
+                if (r->sampler) vkDestroySampler(RLVK.device, r->sampler, RLVK_ALLOC);
+                if (r->memory) vkFreeMemory(RLVK.device, r->memory, RLVK_ALLOC);
+                if (r->pipeline) vkDestroyPipeline(RLVK.device, r->pipeline, RLVK_ALLOC);
+            }
+            RLVK.deadResourceCount[f] = 0;
+        }
+        if (buffer) vkDestroyBuffer(RLVK.device, buffer, RLVK_ALLOC);
+        if (view) vkDestroyImageView(RLVK.device, view, RLVK_ALLOC);
+        if (image) vkDestroyImage(RLVK.device, image, RLVK_ALLOC);
+        if (sampler) vkDestroySampler(RLVK.device, sampler, RLVK_ALLOC);
+        if (memory) vkFreeMemory(RLVK.device, memory, RLVK_ALLOC);
+        if (pipeline) vkDestroyPipeline(RLVK.device, pipeline, RLVK_ALLOC);
         return;
     }
     RLVK.deadResources[frameIndex][RLVK.deadResourceCount[frameIndex]++] = (rlvkDeadResource){ buffer, image, view, sampler, memory, pipeline };
