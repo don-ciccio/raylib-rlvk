@@ -1099,10 +1099,14 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
     u32         *constVal    = (u32 *)RL_CALLOC(bound, sizeof(u32));   // OpConstant value (word 3)
     for (u32 k = 0; k < bound; k++) { idBinding[k] = -1; idLoc[k] = -1; }
 
-    struct { u32 structId, member; const char *name; } mnames[256]; int mnameCount = 0;
-    struct { u32 structId, member, offset; }            moffs [256]; int moffCount  = 0;
+    // Member capacity must cover RLVK_MAX_SHADER_UNIFORMS-sized default blocks:
+    // a 32-member struct cap silently truncated large uniform blocks (offsets
+    // past the cut read as garbage — e.g. a ~80-uniform terrain shader lost
+    // everything after member 31, block size included).
+    struct { u32 structId, member; const char *name; } mnames[512]; int mnameCount = 0;
+    struct { u32 structId, member, offset; }            moffs [512]; int moffCount  = 0;
     struct { u32 id, ptrTypeId, storage; }              vars  [128]; int varCount   = 0;
-    struct { u32 id; u32 members[32]; u32 count; } structs[32]; int structCount = 0;
+    struct { u32 id; u32 members[RLVK_MAX_SHADER_UNIFORMS]; u32 count; } structs[32]; int structCount = 0;
 
     size_t i = 5;
     while (i < wordCount)
@@ -1118,7 +1122,7 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
                 if (structCount < 32)
                 {
                     structs[structCount].id = a[0];
-                    structs[structCount].count = (len - 2 < 32) ? (len - 2) : 32;
+                    structs[structCount].count = (len - 2 < RLVK_MAX_SHADER_UNIFORMS) ? (len - 2) : RLVK_MAX_SHADER_UNIFORMS;
                     for (u32 m = 0; m < structs[structCount].count; m++) structs[structCount].members[m] = a[1 + m];
                     structCount++;
                 }
@@ -1217,6 +1221,16 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
                 }
             }
             out->blockSize = maxOff + 64;   // conservative tail padding (largest member is a mat4)
+            // RLVK_DUMP_REFLECT=1: print every reflected block member+offset.
+            // Debug tool for uniform corruption — a member missing from this
+            // dump is a member whose writes go nowhere and whose reads are
+            // garbage (that is how the 32-member struct cap was found).
+            if (getenv("RLVK_DUMP_REFLECT"))
+            {
+                TRACELOG(RL_LOG_WARNING, "REFLECT: block size %u, %d members", out->blockSize, out->memberCount);
+                for (int dm = 0; dm < out->memberCount; dm++)
+                    TRACELOG(RL_LOG_WARNING, "REFLECT:   %-28s off %u", out->members[dm].name, out->members[dm].offset);
+            }
         }
         else if (vars[v].storage == SpvStorageUniformConstant && idBinding[vars[v].id] >= 0)
         {
@@ -3267,7 +3281,11 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     bool wantUV2   = (a->uv2Slot != 0)     && (shader->attribLocs[RLVK_ATTRIB_TEXCOORD2] >= 0);
     bool wantTan   = (a->tangentSlot != 0) && (shader->attribLocs[RLVK_ATTRIB_TANGENT] >= 0);
     bool wantBones = (shader->attribLocs[RLVK_ATTRIB_BONEIDS] >= 0) && (shader->attribLocs[RLVK_ATTRIB_BONEWEIGHTS] >= 0);
-    bool wantInst  = (instances > 1) && a->instSlot && (shader->attribLocs[RLVK_ATTRIB_INSTANCE_TX] >= 0);
+    // No instance-count test here: if the shader consumes instanceTransform the
+    // pipeline MUST provide locations 9..12 (Metal rejects the pipeline otherwise,
+    // e.g. DrawMeshInstanced with 1 instance), and GL semantics agree — a VAO's
+    // instance-rate attributes stay active regardless of the draw's instance count.
+    bool wantInst  = a->instSlot && (shader->attribLocs[RLVK_ATTRIB_INSTANCE_TX] >= 0);
     bool realBones = (a->boneIdSlot != 0) && (a->boneWtSlot != 0);
 
     unsigned short vertexLayout = RLVK_VLAYOUT_MESH;
