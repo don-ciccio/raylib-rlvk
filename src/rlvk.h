@@ -2986,7 +2986,16 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
                 RLVK.State.currentShaderSlot, RLVK.scope.fbSlot, (int)RLVK.State.depthTest, RLVK.State.vertexCounter);
             if (drawCall->vertexCount > 0)
             {
-                rlvkPushTexture(cmdBuffer, 0, drawCall->textureId);
+                // The batch texture lands on binding 0 (rlgl unit-0 semantics) — UNLESS the
+                // active shader's binding-0 sampler was given an explicit texture via
+                // rlSetUniformSampler. In GL those coexist (the explicit sampler points at
+                // another unit); with binding-indexed descriptors the explicit one must win,
+                // or a post shader whose only sampler auto-bound to 0 (e.g. a depth input)
+                // samples the blit source instead of what the app set.
+                rlvkShaderSlot *bsh = &RLVK.shaderSlots[RLVK.State.currentShaderSlot];
+                u32 tex0 = (bsh->usesUbo && bsh->bindingTexture[0]) ? bsh->bindingTexture[0]
+                                                                    : drawCall->textureId;
+                rlvkPushTexture(cmdBuffer, 0, tex0);
                 rlvkBindPipeline(cmdBuffer, (drawCall->mode == RL_LINES)? 0 : 1,
                     RLVK_VLAYOUT_BATCH, RLVK.State.currentShaderSlot);
                 if ((drawCall->mode == RL_LINES) || (drawCall->mode == RL_TRIANGLES))
@@ -4855,8 +4864,12 @@ void rlSetUniformSampler(int loc, unsigned int textureId)
 
     // Some callers pass a texture UNIT index (rlSetUniformSampler(loc, 1) after binding at unit 1
     // - GL resolves this by binding-model coincidence): a small value naming a unit that has a
-    // texture bound aliases that unit LIVE. Anything else is a texture id, bound directly.
-    if (textureId >= 1 && textureId <= 4 && RLVK.State.activeTextureSlots[textureId] != 0)
+    // texture bound aliases that unit LIVE. But a real TEXTURE with a small id must win the
+    // ambiguity - early-created textures legitimately get ids 1..4 (a post pipeline's scene
+    // depth texture landed on id 4 and was misrouted to "whatever unit 4 holds", feeding a
+    // volumetric fog shader an arbitrary texture). Only alias when the id is NOT a live texture.
+    bool isLiveTexture = (textureId < RLVK_MAX_TEXTURE_SLOTS) && RLVK.textureSlots[textureId].image;
+    if (!isLiveTexture && textureId >= 1 && textureId <= 4 && RLVK.State.activeTextureSlots[textureId] != 0)
     {
         shader->bindingUnit[b] = (int)textureId;
         shader->bindingTexture[b] = 0;
@@ -5567,6 +5580,19 @@ static void rlvkSavePipelineCache(void)
 }
 
 // Get the blend attachment state for a pipeline key (same factor mapping as the GL backend)
+// Per-format color-attachment blend capability, queried once and cached (few formats ever
+// serve as color attachments). Universal on desktop for the 8-bit and 16F formats.
+static bool rlvkFormatSupportsBlend(VkFormat fmt)
+{
+    static VkFormat cachedFmt[16]; static bool cachedOk[16]; static int cachedCount = 0;
+    for (int i = 0; i < cachedCount; i++) if (cachedFmt[i] == fmt) return cachedOk[i];
+    VkFormatProperties p;
+    vkGetPhysicalDeviceFormatProperties(RLVK.physicalDevice, fmt, &p);
+    bool ok = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    if (cachedCount < 16) { cachedFmt[cachedCount] = fmt; cachedOk[cachedCount] = ok; cachedCount++; }
+    return ok;
+}
+
 static VkPipelineColorBlendAttachmentState rlvkGetBlendAttachmentState(const rlvkPipelineKey *key, bool blendEnabled)
 {
     VkPipelineColorBlendAttachmentState state = {
@@ -5848,11 +5874,12 @@ static VkPipeline rlvkBuildPipeline(const rlvkPipelineKey *key)
     VkPipelineColorBlendAttachmentState blendAttachments[8];
     for (u32 a = 0; a < key->colorCount && a < 8; a++)
     {
-        // Float attachments never blend (GL treats their undefined alpha as 1.0)
-        VkFormat fmt = key->colorFormats[a];
-        bool isFloat = (fmt == VK_FORMAT_R16G16B16A16_SFLOAT) || (fmt == VK_FORMAT_R32G32B32A32_SFLOAT) ||
-                       (fmt == VK_FORMAT_R16_SFLOAT) || (fmt == VK_FORMAT_R32_SFLOAT);
-        blendAttachments[a] = rlvkGetBlendAttachmentState(key, blendEnabled && !isFloat);
+        // GL blends float FBOs like any other target (RGBA16F HDR + alpha compositing is
+        // standard practice) - the old blanket float-disable silently turned BLEND_ALPHA
+        // into REPLACE on HDR render textures (an alpha-composited fog pass overwrote the
+        // whole scene). Gate on the device's actual per-format blend capability instead.
+        blendAttachments[a] = rlvkGetBlendAttachmentState(key,
+            blendEnabled && rlvkFormatSupportsBlend(key->colorFormats[a]));
     }
     if (rlvkDebugFlag("RLVK_DEBUG_PIPE", &s_dbgPipe)) TRACELOG(RL_LOG_WARNING,
         "VKDBG pipeline build: shader=%u layout=0x%X topo=%d samples=%d colors=%d blend=%d attrs=%u binds=%u",
