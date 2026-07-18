@@ -241,6 +241,10 @@
 #endif
 
 #include "rlgl.h"
+#if defined(__APPLE__)
+    // VK_KHR_portability_subset types (MoltenVK) live behind the beta guard
+    #define VK_ENABLE_BETA_EXTENSIONS
+#endif
 #include <vulkan/vulkan.h>
 
 #if defined(__cplusplus)
@@ -307,6 +311,8 @@ typedef double   f64;
 // (windows.h collides with raylib names: Rectangle, CloseWindow, ShowCursor, ...)
 __declspec(dllimport) void *__stdcall LoadLibraryA(const char *lpLibFileName);
 __declspec(dllimport) void *__stdcall GetProcAddress(void *hModule, const char *lpProcName);
+#else
+#include <dlfcn.h>               // dlopen/dlsym: the shaderc runtime load on Linux/macOS
 #endif
 
 //----------------------------------------------------------------------------------
@@ -781,6 +787,11 @@ typedef struct rlvkData {
         bool        memoryPriority;     // VK_EXT_memory_priority available (optional)
         bool        pageableMemory;     // VK_EXT_pageable_device_local_memory available (optional)
         bool        graphicsPipelineLibrary;    // VK_EXT_graphics_pipeline_library available (fast-linked pipelines)
+        // MoltenVK/portability (macOS): Metal has no Bresenham or wide lines.
+        // Optional-with-fallback there (default line rasterization, 1px) —
+        // hard requirements on native drivers would be pointless losses.
+        bool        bresenhamLines;     // GL-exact 1px line coverage available
+        bool        wideLines;          // lineWidth > 1 available
     } Caps;
 
     // 4B scalars
@@ -931,7 +942,21 @@ static bool rlvkLoadShaderc(void)
     RLVK.shadercCompiler = p_shaderc_compiler_initialize();
     return RLVK.shadercCompiler != NULL;
 #else
-    return false;   // TODO(vk): dlopen("libshaderc_shared.so") on Linux/macOS
+    // Linux/macOS: same runtime-load contract via dlopen. Try the bare
+    // soname first (ld search path), then Homebrew's prefix on macOS.
+#if defined(__APPLE__)
+    void *lib = dlopen("libshaderc_shared.dylib", RTLD_NOW);
+    if (!lib) lib = dlopen("/opt/homebrew/lib/libshaderc_shared.dylib", RTLD_NOW);
+    if (!lib) lib = dlopen("/usr/local/lib/libshaderc_shared.dylib", RTLD_NOW);
+#else
+    void *lib = dlopen("libshaderc_shared.so", RTLD_NOW);
+#endif
+    if (!lib) return false;
+#define RLVK_SC_FUNC(_func) p_##_func = (__typeof__(_func) *)dlsym(lib, #_func); if (!p_##_func) return false;
+    RLVK_SHADERC_FUNCS
+#undef RLVK_SC_FUNC
+    RLVK.shadercCompiler = p_shaderc_compiler_initialize();
+    return RLVK.shadercCompiler != NULL;
 #endif
 }
 
@@ -4606,6 +4631,9 @@ static bool rlvkInitInstance(void)
         "VK_KHR_win32_surface",
 #elif defined(__APPLE__)
         "VK_EXT_metal_surface",
+        // MoltenVK is a portability (non-conformant) implementation: the
+        // loader HIDES it from enumeration unless the app opts in.
+        "VK_KHR_portability_enumeration",
 #else
         "VK_KHR_xcb_surface",
 #endif
@@ -4682,6 +4710,9 @@ static bool rlvkInitInstance(void)
                 .pApplicationName = "raylib",
                 .apiVersion       = VK_API_VERSION_1_3,
             },
+#if defined(__APPLE__)
+            .flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
+#endif
             .enabledExtensionCount   = RLVK_COUNTOF(instanceExtensions),
             .ppEnabledExtensionNames = instanceExtensions,
         }, RLVK_ALLOC, &RLVK.instance) == VK_SUCCESS;
@@ -4767,7 +4798,7 @@ static bool rlvkPickPhysicalDevice(void)
 // Initialize the logical device with the required features and extensions
 static bool rlvkInitLogicalDevice(void)
 {
-    const char *deviceExtensions[RLVK_DEV_EXT_COUNT + 4] = {
+    const char *deviceExtensions[RLVK_DEV_EXT_COUNT + 5] = {
         [RLVK_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
         [RLVK_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         [RLVK_DEV_EXT_PUSH_DESCRIPTOR   ] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -4776,6 +4807,7 @@ static bool rlvkInitLogicalDevice(void)
         [RLVK_DEV_EXT_VERTEX_ATTRIBUTE_DIVISOR] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
     };
     u32 deviceExtensionCount = RLVK_DEV_EXT_COUNT;
+    bool hasPortSubset = false; // portability implementation (MoltenVK)
 
     // OPTIONAL: memory-priority extensions (NVIDIA best practice: hint eviction priority on
     // every allocation). Enabled when supported; rlvkAllocMemory chains the priority then.
@@ -4785,7 +4817,7 @@ static bool rlvkInitLogicalDevice(void)
         VkExtensionProperties *props = (VkExtensionProperties *)RL_MALLOC(propCount*sizeof(VkExtensionProperties));
         vkEnumerateDeviceExtensionProperties(RLVK.physicalDevice, NULL, &propCount, props);
         bool hasPriority = false, hasPageable = false, hasGpl = false, hasPipelineLibrary = false;
-        bool hasLineRasterKHR = false, hasDivisorKHR = false;
+        bool hasLineRasterKHR = false, hasDivisorKHR = false, hasPortabilitySubset = false;
         for (u32 i = 0; i < propCount; i++)
         {
             if (strcmp(props[i].extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) == 0) hasPriority = true;
@@ -4794,8 +4826,13 @@ static bool rlvkInitLogicalDevice(void)
             if (strcmp(props[i].extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0) hasPipelineLibrary = true;
             if (strcmp(props[i].extensionName, VK_KHR_LINE_RASTERIZATION_EXTENSION_NAME) == 0) hasLineRasterKHR = true;
             if (strcmp(props[i].extensionName, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME) == 0) hasDivisorKHR = true;
+            // Portability implementations (MoltenVK): if the device advertises
+            // the subset extension, the spec REQUIRES the app to enable it.
+            if (strcmp(props[i].extensionName, "VK_KHR_portability_subset") == 0) hasPortabilitySubset = true;
         }
         RL_FREE(props);
+        if (hasPortabilitySubset) deviceExtensions[deviceExtensionCount++] = "VK_KHR_portability_subset";
+        hasPortSubset = hasPortabilitySubset;
 
         // Prefer the KHR spellings of the two EXT-then-KHR-promoted requirements when the driver
         // ships them (identical features, aliased structs); the EXT names remain the fallback
@@ -4844,13 +4881,18 @@ static bool rlvkInitLogicalDevice(void)
         RLVK_REQUIRE_FEATURE(q13, dynamicRendering);
         RLVK_REQUIRE_FEATURE(q13, synchronization2);
         RLVK_REQUIRE_FEATURE(qHic, hostImageCopy);
-        RLVK_REQUIRE_FEATURE(qLine, bresenhamLines);
         RLVK_REQUIRE_FEATURE(qDiv, vertexAttributeInstanceRateDivisor);
         RLVK_REQUIRE_FEATURE(qDiv, vertexAttributeInstanceRateZeroDivisor);
         RLVK_REQUIRE_FEATURE(qDcc, depthClipControl);
-        RLVK_REQUIRE_FEATURE(q2.features, wideLines);
         RLVK_REQUIRE_FEATURE(q2.features, fillModeNonSolid);
         #undef RLVK_REQUIRE_FEATURE
+        // OPTIONAL with fallback (absent on MoltenVK/Metal): Bresenham lines
+        // fall back to default line rasterization (a minor 1px-coverage
+        // divergence from GL), wide lines to lineWidth 1.
+        RLVK.Caps.bresenhamLines = qLine.bresenhamLines;
+        RLVK.Caps.wideLines = q2.features.wideLines;
+        if (!qLine.bresenhamLines) TRACELOG(RL_LOG_WARNING, "RLVK: bresenhamLines unsupported - default line rasterization (portability)");
+        if (!q2.features.wideLines) TRACELOG(RL_LOG_WARNING, "RLVK: wideLines unsupported - line width clamped to 1 (portability)");
         if (missing) return false;
     }
 
@@ -4908,7 +4950,8 @@ static bool rlvkInitLogicalDevice(void)
     VkPhysicalDeviceLineRasterizationFeaturesEXT lineRasterizationFeatures = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT,
         &divisorFeatures,
-        .bresenhamLines = VK_TRUE,   // match GL's 1px line pixel coverage
+        // GL's 1px line coverage where the driver has it (absent on MoltenVK)
+        .bresenhamLines = RLVK.Caps.bresenhamLines ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceHostImageCopyFeaturesEXT hostImageCopyFeatures = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT,
@@ -4921,11 +4964,33 @@ static bool rlvkInitLogicalDevice(void)
         .dynamicRendering = VK_TRUE,
         .synchronization2 = VK_TRUE,
     };
+    // Portability subset (MoltenVK): the spec requires portability features
+    // to be EXPLICITLY enabled before use — e.g. imageViewFormatSwizzle,
+    // which the backend needs for grayscale/format-emulation image views
+    // (the default font atlas dies without it: first-frame DEVICE_LOST,
+    // found via validation on macOS). Query-then-request-everything: enable
+    // exactly the set the implementation supports.
+#if defined(VK_KHR_portability_subset)
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR };
+    if (hasPortSubset)
+    {
+        VkPhysicalDeviceFeatures2 pq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &portabilityFeatures };
+        vkGetPhysicalDeviceFeatures2(RLVK.physicalDevice, &pq);
+        portabilityFeatures.pNext = &vulkan13Features; // splice into the chain head
+    }
+#else
+    (void)hasPortSubset;
+#endif
     VkPhysicalDeviceFeatures2 features2 = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+#if defined(VK_KHR_portability_subset)
+        hasPortSubset ? (void *)&portabilityFeatures : (void *)&vulkan13Features,
+#else
         &vulkan13Features,
+#endif
         .features = {
-            .wideLines        = VK_TRUE,
+            .wideLines        = RLVK.Caps.wideLines ? VK_TRUE : VK_FALSE,
             .fillModeNonSolid = VK_TRUE,
         },
     };
@@ -5462,7 +5527,7 @@ static VkPipeline rlvkBuildPipeline(const rlvkPipelineKey *key)
                 // Bresenham matches GL's aliased 1px lines; MSAA uses rectangular (GL smooth) lines
                 &(VkPipelineRasterizationLineStateCreateInfo){
                     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO,
-                    .lineRasterizationMode = (key->samples > 1)? VK_LINE_RASTERIZATION_MODE_DEFAULT : VK_LINE_RASTERIZATION_MODE_BRESENHAM,
+                    .lineRasterizationMode = ((key->samples > 1) || !RLVK.Caps.bresenhamLines)? VK_LINE_RASTERIZATION_MODE_DEFAULT : VK_LINE_RASTERIZATION_MODE_BRESENHAM,
                 },
                 .polygonMode = (VkPolygonMode)key->polygonMode,
                 .cullMode    = (VkCullModeFlags)key->cullMode,
