@@ -6772,6 +6772,46 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
     TRACELOG(RL_LOG_INFO, "RLVK: swapchain created (%ux%u, %u images)", extent.width, extent.height, RLVK.swapchainImageCount);
 }
 
+// Rebuild the swapchain and every swapchain-sized resource after a window resize.
+// Without this the swapchain kept its creation size forever; MoltenVK doesn't return
+// OUT_OF_DATE on macOS window resizes, it silently SCALES the mismatched drawable —
+// a maximized editor rendered a stretched 3200x1800 frame into a 2940x1912 window,
+// with the mouse-to-pixel mapping skewed to match. Resize is rare: a full device
+// drain and a from-scratch rebuild via rlvkAttachSurface is the simple correct tool.
+static void rlvkRecreateSwapchain(void)
+{
+    if (!isGpuReady || !RLVK.swapchain || RLVK.frameActive) return;
+    vkDeviceWaitIdle(RLVK.device);
+
+    for (u32 i = 0; i < RLVK.swapchainImageCount; i++)
+    {
+        vkDestroyImageView(RLVK.device, RLVK.swapchainViews[i], RLVK_ALLOC);
+        vkDestroySemaphore(RLVK.device, RLVK.renderSemaphores[i], RLVK_ALLOC);
+    }
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
+    {
+        vkDestroySemaphore(RLVK.device, RLVK.acquireSemaphores[i], RLVK_ALLOC);
+        vkDestroyFence(RLVK.device, RLVK.frameFences[i], RLVK_ALLOC);
+        vkDestroyImageView(RLVK.device, RLVK.depthView[i], RLVK_ALLOC);
+        vkDestroyImage(RLVK.device, RLVK.depthImage[i], RLVK_ALLOC);
+        vkFreeMemory(RLVK.device, RLVK.depthMemory[i], RLVK_ALLOC);
+        vkDestroyImageView(RLVK.device, RLVK.interView[i], RLVK_ALLOC);
+        vkDestroyImage(RLVK.device, RLVK.interImage[i], RLVK_ALLOC);
+        vkFreeMemory(RLVK.device, RLVK.interMemory[i], RLVK_ALLOC);
+        if (RLVK.msaaSamples > 1)
+        {
+            vkDestroyImageView(RLVK.device, RLVK.msaaView[i], RLVK_ALLOC);
+            vkDestroyImage(RLVK.device, RLVK.msaaImage[i], RLVK_ALLOC);
+            vkFreeMemory(RLVK.device, RLVK.msaaMemory[i], RLVK_ALLOC);
+        }
+    }
+    vkDestroySwapchainKHR(RLVK.device, RLVK.swapchain, RLVK_ALLOC);
+    RLVK.swapchain = VK_NULL_HANDLE;
+    RLVK.acquireWaited = false;
+
+    rlvkAttachSurface(RLVK.surface);   // fresh caps -> new extent, full target rebuild
+}
+
 // Begin a frame: acquire a swapchain image, open the command buffer, transition the image to
 // COLOR_ATTACHMENT_OPTIMAL, and begin the dynamic-rendering scope with loadOp=CLEAR (the render
 // batch flush records draws into this scope; rlvkPresent closes and presents it).
@@ -6832,6 +6872,16 @@ static void rlvkBeginFrame(void)
 {
     if (RLVK.frameActive || !isGpuReady || !RLVK.swapchain) return;
 
+    // Window resize tracking: MoltenVK never returns OUT_OF_DATE on macOS resizes (it
+    // scales the mismatched drawable instead), so poll the surface extent directly.
+    {
+        VkSurfaceCapabilitiesKHR caps;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(RLVK.physicalDevice, RLVK.surface, &caps) == VK_SUCCESS &&
+            caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width != 0 && caps.currentExtent.height != 0 &&
+            (caps.currentExtent.width != RLVK.swapchainExtent.width || caps.currentExtent.height != RLVK.swapchainExtent.height))
+            rlvkRecreateSwapchain();
+    }
+
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[frameIndex], VK_TRUE, UINT64_MAX);
 
@@ -6851,7 +6901,15 @@ static void rlvkBeginFrame(void)
     u32 imageIndex = 0;
     VkResult acq = vk.AcquireNextImageKHR(RLVK.device, RLVK.swapchain, UINT64_MAX,
                        RLVK.acquireSemaphores[frameIndex], VK_NULL_HANDLE, &imageIndex);
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;    // TODO(vk): recreate swapchain on resize
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR)
+    {
+        // Stale swapchain (platforms that DO report it): rebuild and retry the acquire once
+        rlvkRecreateSwapchain();
+        if (!RLVK.swapchain) return;
+        acq = vk.AcquireNextImageKHR(RLVK.device, RLVK.swapchain, UINT64_MAX,
+                  RLVK.acquireSemaphores[frameIndex], VK_NULL_HANDLE, &imageIndex);
+        if (acq == VK_ERROR_OUT_OF_DATE_KHR) return;
+    }
     RLVK.currentImageIndex = imageIndex;
     RLVK.acquireWaited = false;
 
