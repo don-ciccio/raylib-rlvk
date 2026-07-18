@@ -4050,6 +4050,12 @@ unsigned char *rlReadScreenPixels(int width, int height)
 {
     (void)width; (void)height;
     if (!isGpuReady || !RLVK.swapchain) return NULL;
+    // Flush pending batched draws first: a mid-frame readback (TakeScreenshot
+    // before EndDrawing) otherwise reads the cleared backbuffer while the
+    // frame's geometry still sits in the CPU batch — measured blank on
+    // MoltenVK. GL gets away without this because its backbuffer retains the
+    // previous frame after swap; here the readback IS the frame end.
+    rlDrawRenderBatchActive();
     // (MSAA: the fixed-function resolve into the intermediate happens at CmdEndRendering below)
     // A frame with no draws never opened the render scope: open it now (clears to the current
     // clear color) so reading back an empty frame returns the cleared backbuffer, like glReadPixels
@@ -4144,6 +4150,15 @@ unsigned char *rlReadScreenPixels(int width, int height)
 
     RLVK.frameActive   = false;
     RLVK.frameConsumed = true;
+    // This slot is fully retired HERE (submitted, presented, fence-waited),
+    // so advance the frame counter now. Deferring the advance to the next
+    // rlvkPresent (as before) breaks when the app begins a NEW frame between
+    // this readback and that present — TakeScreenshot after EndDrawing, the
+    // common raylib pattern: the new frame acquires on the SAME slot, then
+    // the consumed-branch abandoned it mid-recording (command buffer left
+    // recording, acquired image never presented, semaphore dangling) and
+    // every later frame died. Measured on MoltenVK; the fix is portable.
+    RLVK.frameCounter++;
     if (rlvkDebugFlag("RLVK_DEBUG_FBO", &s_dbgFbo)) TRACELOG(RL_LOG_WARNING, "VKDBG frameREADBACK fc=%llu", (ull)RLVK.frameCounter);
     return out;
 }
@@ -6369,7 +6384,11 @@ void rlvkPresent(void)
 {
     if (rlvkDebugFlag("RLVK_DEBUG_FBO", &s_dbgFbo)) TRACELOG(RL_LOG_WARNING, "VKDBG present FA=%d consumed=%d fc=%llu", (int)RLVK.frameActive, (int)RLVK.frameConsumed, (ull)RLVK.frameCounter);
     if (!isGpuReady || !RLVK.swapchain) return;
-    if (RLVK.frameConsumed) { RLVK.frameConsumed = false; RLVK.frameCounter++; return; }  // rlReadScreenPixels already presented
+    // rlReadScreenPixels already presented (and advanced the frame counter).
+    // Skip ONLY when nothing new was recorded since: a screenshot taken
+    // between frames leaves the FOLLOWING frame active here — fall through
+    // and present it normally (its slot indices match the advanced counter).
+    if (RLVK.frameConsumed) { RLVK.frameConsumed = false; if (!RLVK.frameActive) return; }
     if (rlvkDebugFlag("RLVK_MEM_REPORT", &s_dbgMem) && ((RLVK.frameCounter & 2047) == 2047)) TRACELOG(RL_LOG_WARNING, "VKMEM local=%lldKB host=%lldKB allocs=%d vboCreate=%d vboReuse=%d", s_memLocalBytes/1024, s_memHostBytes/1024, s_memAllocCount, s_vboCreateCount, s_vboReuseCount);
     if (!RLVK.frameActive) rlvkBeginFrame();
     if (!RLVK.frameActive) return;                  // acquire failed (e.g. out-of-date)
