@@ -3316,8 +3316,36 @@ void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
 {
     if (!id || id >= RLVK_MAX_BUFFER_SLOTS || !d) return;
     rlvkBufferSlot *b = &RLVK.bufferSlots[id];
-    if (b->mapped) memcpy((char *)b->mapped + o, d, (size_t)s);            // dynamic: direct host write
-    else if (b->buffer) rlvkUploadBuffer(b->buffer, (u32)o, d, (u32)s);  // static: staged copy (glBufferSubData semantics)
+    if (b->mapped) { memcpy((char *)b->mapped + o, d, (size_t)s); return; }   // dynamic: direct host write
+
+    if (b->buffer && (o == 0) && ((u32)s >= b->sizeBytes))
+    {
+        // FULL update of a static buffer: promote it to a persistently-mapped host
+        // buffer in the same slot (the GL driver's buffer-orphaning idiom). Repeated
+        // full updates are CPU skinning (UpdateModelAnimationVertexBuffers), which
+        // runs OUTSIDE the frame - the staged path there is a fenced GPU round trip
+        // that dominated whole frames (~80% of main-thread time on a skinned
+        // character). The old buffer defers to the fence-gated queue; the slot id is
+        // unchanged, so VAO references keep working. Unified memory makes the
+        // host-visible copy free to read for the GPU; later updates hit the mapped
+        // fast path above.
+        rlvkDeferDestroy(b->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, b->memory, VK_NULL_HANDLE);
+        VkBufferUsageFlags usage =
+            (b->isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                        : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        RLVK_CHECK(vkCreateBuffer(RLVK.device,
+            &(VkBufferCreateInfo){ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = (VkDeviceSize)b->sizeBytes, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
+            RLVK_ALLOC, &b->buffer));
+        VkMemoryRequirements memReq; vkGetBufferMemoryRequirements(RLVK.device, b->buffer, &memReq);
+        b->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        vkBindBufferMemory(RLVK.device, b->buffer, b->memory, 0);
+        vkMapMemory(RLVK.device, b->memory, 0, (VkDeviceSize)b->sizeBytes, 0, &b->mapped);
+        memcpy(b->mapped, d, (size_t)((u32)s < b->sizeBytes ? (u32)s : b->sizeBytes));
+        return;
+    }
+
+    if (b->buffer) rlvkUploadBuffer(b->buffer, (u32)o, d, (u32)s);  // partial static update: staged copy (glBufferSubData semantics)
 }
 // Update vertex buffer elements with new data
 // NOTE: dataSize and offset must be provided in bytes
@@ -6400,7 +6428,13 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
 
     // FIFO is always supported and is vsync-locked (caps the frame rate to the display refresh).
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    // RLVK_NO_VSYNC=1: uncapped presentation at runtime (benchmarking without a rebuild);
+    // PERFORMANCE_CAPTURE builds keep their compile-time selection.
 #if defined(PERFORMANCE_CAPTURE)
+    if (true)
+#else
+    if (getenv("RLVK_NO_VSYNC"))
+#endif
     // Benchmarking wants uncapped presentation: prefer IMMEDIATE (no sync), then MAILBOX.
     {
         u32 pmCount = 0;
@@ -6417,7 +6451,6 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
         if (hasImmediate) presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (hasMailbox) presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
     }
-#endif
 
     RLVK_CHECK(vkCreateSwapchainKHR(RLVK.device,
         &(VkSwapchainCreateInfoKHR){
