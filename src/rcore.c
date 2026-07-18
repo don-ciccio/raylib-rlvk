@@ -1909,6 +1909,14 @@ void TakeScreenshot(const char *fileName)
     Vector2 scale = { 1.0f, 1.0f };
     if (FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_HIGHDPI)) scale = GetWindowScaleDPI();
 
+#if defined(GRAPHICS_API_VULKAN_14)
+    // rlvk's rlReadScreenPixels always returns exactly the swapchain extent, and
+    // CORE.Window.render is already framebuffer-sized on this platform path (HighDPI
+    // scales it at init) — re-applying the DPI scale here would size the Image 2x
+    // past the returned allocation and crash in ExportImage.
+    scale = (Vector2){ 1.0f, 1.0f };
+#endif
+
     unsigned char *imgData = rlReadScreenPixels((int)((float)CORE.Window.render.width*scale.x), (int)((float)CORE.Window.render.height*scale.y));
     Image image = { imgData, (int)((float)CORE.Window.render.width*scale.x), (int)((float)CORE.Window.render.height*scale.y), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
 

@@ -567,6 +567,7 @@ typedef struct rlvkUniform {
     char                name[64];
     int                 vsOffset, fsOffset;     // byte offset in that stage's default block (-1 = absent)
     int                 samplerBinding;         // >= 0: sampler uniform at this set-0 binding
+    bool                samplerArrayed;         // sampler2DArray: needs a 2D_ARRAY view (07752)
 } rlvkUniform;
 
 typedef struct rlvkShaderSlot {
@@ -605,9 +606,11 @@ typedef struct rlvkBufferSlot {
     void               *mapped;                 // Persistent host mapping
     u32                 sizeBytes;              // Buffer size in bytes
     u32                 freedFrame;             // Frame counter at unload (pooled-reuse fence gate)
+    u32                 fullUpdateFrame;        // Frame of the last FULL static update (orphan gate)
     int                 usageHint;              // rlgl usage hint (static/dynamic/stream)
     bool                isIndex;                // Created as an index buffer
     bool                inUse;                 // Slot occupied
+    bool                fullUpdateSeen;         // A full static update has happened before
 } rlvkBufferSlot;
 
 // Push-constant block, byte-for-byte matching the default shader's push_constant layout
@@ -821,6 +824,7 @@ typedef struct rlvkData {
         // hard requirements on native drivers would be pointless losses.
         bool        bresenhamLines;     // GL-exact 1px line coverage available
         bool        wideLines;          // lineWidth > 1 available
+        bool        demoteToHelper;     // shaderDemoteToHelperInvocation (glslang emits it for discard)
     } Caps;
 
     // 4B scalars
@@ -828,6 +832,7 @@ typedef struct rlvkData {
     u32                     transferFamily;
     u32                     frameIndex;
     u32                     defaultTextureSlot;
+    u32                     defaultArrayTextureSlot;    // lazy 1x1x1 white; fallback for sampler2DArray
     u32                     defaultShaderSlot;
     u32                     dummyAttribSlot;    // divisor-0 broadcast buffer: [0]=vec2(0,0) uv, [8]=white color
 } rlvkData;
@@ -1100,7 +1105,7 @@ static bool rlvkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, u3
 // samplers (name/binding), and vertex-stage inputs (name/location).
 typedef struct rlvkSpvReflection {
     struct { char name[64]; u32 offset; } members[RLVK_MAX_SHADER_UNIFORMS];
-    struct { char name[64]; int binding; }     samplers[RLVK_MAX_TEXTURE_UNITS];
+    struct { char name[64]; int binding; int arrayed; } samplers[RLVK_MAX_TEXTURE_UNITS];
     struct { char name[64]; int location; }    inputs[16];
     struct { char name[64]; int location; }    outputs[16];
     u32 blockBinding, blockSize;
@@ -1113,6 +1118,7 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
 {
     enum {
         SpvOpName = 5, SpvOpMemberName = 6, SpvOpTypeStruct = 30, SpvOpTypeArray = 28,
+        SpvOpTypeImage = 25, SpvOpTypeSampledImage = 27,
         SpvOpConstant = 43, SpvOpTypePointer = 32, SpvOpVariable = 59,
         SpvOpDecorate = 71, SpvOpMemberDecorate = 72,
         SpvDecorationArrayStride = 6, SpvDecorationLocation = 30, SpvDecorationBinding = 33, SpvDecorationOffset = 35,
@@ -1130,6 +1136,8 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
     u32         *arrLenId    = (u32 *)RL_CALLOC(bound, sizeof(u32));   // OpTypeArray: length const id
     u32         *arrStride   = (u32 *)RL_CALLOC(bound, sizeof(u32));   // ArrayStride decoration
     u32         *constVal    = (u32 *)RL_CALLOC(bound, sizeof(u32));   // OpConstant value (word 3)
+    u8          *imgArrayed  = (u8 *)RL_CALLOC(bound, sizeof(u8));     // OpTypeImage: Arrayed operand
+    u32         *sampledImg  = (u32 *)RL_CALLOC(bound, sizeof(u32));   // OpTypeSampledImage: image type id
     for (u32 k = 0; k < bound; k++) { idBinding[k] = -1; idLoc[k] = -1; }
 
     // Member capacity must cover RLVK_MAX_SHADER_UNIFORMS-sized default blocks:
@@ -1161,6 +1169,8 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
                 }
                 break;
             case SpvOpTypeArray:  if (a[0] < bound) { arrElem[a[0]] = a[1]; arrLenId[a[0]] = a[2]; } break;
+            case SpvOpTypeImage:  if (a[0] < bound && len >= 7) imgArrayed[a[0]] = (u8)a[4]; break;
+            case SpvOpTypeSampledImage: if (a[0] < bound) sampledImg[a[0]] = a[1]; break;
             case SpvOpConstant:   if (a[1] < bound) constVal[a[1]] = a[2]; break;
             case SpvOpTypePointer: if (a[0] < bound) ptrType[a[0]] = a[2]; break;
             case SpvOpVariable:   if (varCount < 128) { vars[varCount].id = a[1]; vars[varCount].ptrTypeId = a[0]; vars[varCount].storage = a[2]; varCount++; } break;
@@ -1269,8 +1279,14 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
         {
             if (name && out->samplerCount < RLVK_MAX_TEXTURE_UNITS)
             {
+                // sampler2DArray detection: pointer -> OpTypeSampledImage -> OpTypeImage(Arrayed).
+                // A 2D view pushed into an arrayed sampler is a spec violation (07752) that
+                // poisons the whole draw's argument table on MoltenVK — the binder must know.
+                u32 tid = (vars[v].ptrTypeId < bound) ? ptrType[vars[v].ptrTypeId] : 0;
+                u32 imgT = (tid && tid < bound && sampledImg[tid]) ? sampledImg[tid] : tid;
                 strncpy(out->samplers[out->samplerCount].name, name, 63);
                 out->samplers[out->samplerCount].binding = idBinding[vars[v].id];
+                out->samplers[out->samplerCount].arrayed = (imgT && imgT < bound) ? (int)imgArrayed[imgT] : 0;
                 out->samplerCount++;
             }
         }
@@ -1299,6 +1315,7 @@ static void rlvkReflectSpv(const u32 *spv, size_t wordCount, rlvkSpvReflection *
 
     RL_FREE(idName); RL_FREE(idBinding); RL_FREE(idLoc); RL_FREE(ptrType);
     RL_FREE(arrElem); RL_FREE(arrLenId); RL_FREE(arrStride); RL_FREE(constVal);
+    RL_FREE(imgArrayed); RL_FREE(sampledImg);
 }
 
 // GL blend enums -> Vulkan (rlSetBlendFactors* pass GL enums per the rlgl API contract)
@@ -1607,7 +1624,8 @@ static void rlvkBindShaderUbos(VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader
 
     // Snapshot and push a stage's block ONLY when its uniforms changed since the last push in
     // this command buffer (pushes persist until overwritten); both stages ride one push call
-    bool cbFresh = (shader->uboPushedEpoch != RLVK.State.cbEpoch) || (RLVK.lastUboShader != shader);
+    bool cbFresh = (shader->uboPushedEpoch != RLVK.State.cbEpoch) || (RLVK.lastUboShader != shader)
+                 || getenv("RLVK_FORCE_UBO_PUSH");
     bool wantVs = shader->vsBlockSize && shader->vsStage && (cbFresh || (shader->vsPushedGen != shader->vsWriteGen));
     bool wantFs = shader->fsBlockSize && shader->fsStage && (cbFresh || (shader->fsPushedGen != shader->fsWriteGen));
     if (!wantVs && !wantFs) return;
@@ -1627,6 +1645,17 @@ static void rlvkBindShaderUbos(VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader
         {
             // Cannot drain here (this draw's binds would be lost): request growth, skip the push
             RLVK.arenaWanted[frameIndex] += size + 256;   // demand grows even when the push is skipped
+            // A skipped push = this draw renders with the PREVIOUS uniform snapshot —
+            // silent visual corruption. Normal only while the arena warms up at load,
+            // so warn per-frame-bucket rather than globally (a global cap once hid
+            // steady-state skips behind the load-time ones).
+            static u64 lastWarnFrame = (u64)-1; static int warns = 0;
+            if (RLVK.frameCounter != lastWarnFrame && warns++ < 32)
+            {
+                lastWarnFrame = RLVK.frameCounter;
+                TRACELOG(RL_LOG_WARNING, "RLVK: UBO push skipped, arena full (%u B, frame %llu) - stale uniforms this draw",
+                    arena->sizeBytes, (unsigned long long)RLVK.frameCounter);
+            }
             return;
         }
         memcpy((char *)arena->mapped + off, src, size);
@@ -1649,6 +1678,22 @@ static void rlvkBindShaderUbos(VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader
     RLVK.lastUboShader = shader;
 }
 
+// Lazy default 2D_ARRAY texture (1x1, 1 layer, white): the type-correct fallback when a
+// sampler2DArray uniform has no array texture bound (see the 07752 note in the binder).
+static u32 rlvkDefaultArrayTexture(void)
+{
+    if (RLVK.defaultArrayTextureSlot == 0)
+    {
+        RLVK.defaultArrayTextureSlot = rlvkLoadTextureArray(1, 1, 1);
+        if (RLVK.defaultArrayTextureSlot != 0)
+        {
+            static const unsigned char white[4] = { 255, 255, 255, 255 };
+            rlvkUpdateTextureArrayLayer(RLVK.defaultArrayTextureSlot, 0, white);
+        }
+    }
+    return RLVK.defaultArrayTextureSlot;
+}
+
 // Push the shader's sampler bindings: rlSetUniformSampler's explicit texture wins, else the GL
 // texture unit's. Batch flush pushes binding 0 itself (includeBinding0=false); mesh path resolves
 // binding 0 here (a samplerCube at binding 0 gets the cubemap unit, not the diffuse map)
@@ -1667,6 +1712,13 @@ static void rlvkBindShaderSamplers(VkCommandBuffer cmdBuffer, rlvkShaderSlot *sh
             if (tex == 0 && b == 0) tex = RLVK.State.currentTextureSlot;   // mesh diffuse fallback
         }
         if (tex == 0 || tex >= RLVK_MAX_TEXTURE_SLOTS || !RLVK.textureSlots[tex].view) tex = RLVK.defaultTextureSlot;
+        // View/sampler dimensionality must match the shader's declaration (07752): a 2D view
+        // pushed into a sampler2DArray is undefined on Metal and poisons the ENTIRE draw's
+        // argument table (measured: the FS uniform block read zeros — sun shadows vanished on
+        // every non-terrain draw). Substitute a matching default instead.
+        bool wantArray = shader->uniforms[i].samplerArrayed;
+        bool isArray = (RLVK.textureSlots[tex].layers > 0);
+        if (wantArray != isArray) tex = wantArray ? rlvkDefaultArrayTexture() : RLVK.defaultTextureSlot;
         if (rlvkDebugFlag("RLVK_DEBUG_SAMPLERS", &s_dbgSamplers)) TRACELOG(RL_LOG_WARNING, "VKDBG sampler %s b=%d bindTex=%u unit=%d unitTex=%u -> %u",
             shader->uniforms[i].name, b, shader->bindingTexture[b], shader->bindingUnit[b],
             (shader->bindingUnit[b] >= 0 && shader->bindingUnit[b] < RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS) ? RLVK.State.activeTextureSlots[shader->bindingUnit[b]] : 9999, tex);
@@ -3292,6 +3344,8 @@ static u32 rlvkCreateVBO(const void *data, int size, bool isIndex, bool dynamic)
     s_vboCreateCount++;
     b->sizeBytes = (u32)size;
     b->isIndex   = isIndex;
+    b->fullUpdateSeen  = false;   // fresh buffer: the orphan gate's stream detection restarts
+    b->fullUpdateFrame = 0;
     VkBufferUsageFlags usage =
         (isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
                  : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
@@ -3363,7 +3417,20 @@ void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
     rlvkBufferSlot *b = &RLVK.bufferSlots[id];
     if (b->mapped) { memcpy((char *)b->mapped + o, d, (size_t)s); return; }   // dynamic: direct host write
 
-    if (b->buffer && (o == 0) && ((u32)s >= b->sizeBytes))
+    // Promote to a mapped buffer ONLY for a per-frame update STREAM: full updates in
+    // CONSECUTIVE frames (the CPU-skinning signature - it rewrites every frame, and
+    // re-writes keep a promoted buffer rendering correctly). Occasional full updates
+    // (terrain chunk rebakes as async splat/biome data streams in) must stay on the
+    // staged path: a promoted-then-never-rewritten buffer rasterizes as EMPTY in the
+    // direct-to-swapchain scene path on MoltenVK (post-path FBO draws are fine;
+    // mechanism undiagnosed - see the Metal-capture TODO in
+    // docs/vulkan-backend-plan.md; RLVK_NO_ORPHAN=1 disables promotion entirely).
+    bool fullUpdate = (o == 0) && ((u32)s >= b->sizeBytes);
+    bool updateStream = fullUpdate && b->fullUpdateSeen
+                     && ((u32)RLVK.frameCounter - b->fullUpdateFrame == 1);
+    if (fullUpdate) { b->fullUpdateSeen = true; b->fullUpdateFrame = (u32)RLVK.frameCounter; }
+
+    if (b->buffer && updateStream && !getenv("RLVK_NO_ORPHAN"))
     {
         // FULL update of a static buffer: promote it to a persistently-mapped host
         // buffer in the same slot (the GL driver's buffer-orphaning idiom). Repeated
@@ -4813,7 +4880,11 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
                 strncpy(shader->uniforms[found].name, ref->samplers[sm].name, 63);
                 shader->uniforms[found].vsOffset = -1; shader->uniforms[found].fsOffset = -1; shader->uniforms[found].samplerBinding = -1;
             }
-            if (found >= 0) shader->uniforms[found].samplerBinding = ref->samplers[sm].binding;
+            if (found >= 0)
+            {
+                shader->uniforms[found].samplerBinding = ref->samplers[sm].binding;
+                shader->uniforms[found].samplerArrayed = (ref->samplers[sm].arrayed != 0);
+            }
         }
     }
 
@@ -5385,6 +5456,10 @@ static bool rlvkInitLogicalDevice(void)
         // divergence from GL), wide lines to lineWidth 1.
         RLVK.Caps.bresenhamLines = qLine.bresenhamLines;
         RLVK.Caps.wideLines = q2.features.wideLines;
+        // glslang under Vulkan rules compiles `discard` to OpDemoteToHelperInvocation;
+        // creating those modules without the feature is a validation error (08740)
+        RLVK.Caps.demoteToHelper = q13.shaderDemoteToHelperInvocation;
+        if (!q13.shaderDemoteToHelperInvocation) TRACELOG(RL_LOG_WARNING, "RLVK: shaderDemoteToHelperInvocation unsupported - discard shaders rely on driver tolerance");
         if (!qLine.bresenhamLines) TRACELOG(RL_LOG_WARNING, "RLVK: bresenhamLines unsupported - default line rasterization (portability)");
         if (!q2.features.wideLines) TRACELOG(RL_LOG_WARNING, "RLVK: wideLines unsupported - line width clamped to 1 (portability)");
         if (missing) return false;
@@ -5457,6 +5532,7 @@ static bool rlvkInitLogicalDevice(void)
         &hostImageCopyFeatures,
         .dynamicRendering = VK_TRUE,
         .synchronization2 = VK_TRUE,
+        .shaderDemoteToHelperInvocation = RLVK.Caps.demoteToHelper ? VK_TRUE : VK_FALSE,
     };
     // Portability subset (MoltenVK): the spec requires portability features
     // to be EXPLICITLY enabled before use — e.g. imageViewFormatSwizzle,
