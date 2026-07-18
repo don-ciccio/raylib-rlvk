@@ -259,6 +259,15 @@ RLVKAPI void rlvkAttachSurface(VkSurfaceKHR surface); // Attach the platform-cre
 RLVKAPI void rlvkSetMsaaSamples(int samples);       // Set MSAA sample count, call BEFORE rlvkAttachSurface (FLAG_MSAA_4X_HINT)
 RLVKAPI void rlvkPresent(void);                     // Present the current frame, called from SwapScreenBuffer()
 
+//------------------------------------------------------------------------------------
+// Functions Declaration - 2D texture arrays (no rlgl equivalent; sampler2DArray
+// uniforms bind these like any texture via rlActiveTextureSlot + rlEnableTexture,
+// the 2D_ARRAY image view carries the difference)
+//------------------------------------------------------------------------------------
+RLVKAPI unsigned int rlvkLoadTextureArray(int width, int height, int layers); // RGBA8, 1 mip, undefined content
+RLVKAPI void rlvkUpdateTextureArrayLayer(unsigned int id, int layer, const void *data); // full-layer tightly-packed RGBA8 upload
+RLVKAPI void rlvkGenTextureArrayMipmaps(unsigned int id); // CPU box-filter chain for every layer; sampler goes trilinear
+
 #if defined(__cplusplus)
 }
 #endif
@@ -528,6 +537,7 @@ typedef struct rlvkTextureSlot {
     VkFormat            format;
     int                 width, height;
     int                 mipCount;
+    int                 layers;                 // array layers (0/1 = plain 2D texture)
     int                 rlFormat;
     VkImageLayout       currentLayout;         // Tracked image layout (barriers use it as oldLayout)
     VkFilter            minFilter, magFilter;  // Sampler filters (rlTextureParameters)
@@ -2076,9 +2086,12 @@ void rlEnableFramebuffer(unsigned int id)
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView   = depth->view,
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            // LOAD, not CLEAR: GL framebuffer contents (depth included) persist across
+            // binds - a shadow ATLAS is bound once per cascade tile and a clear-on-bind
+            // erases every tile but the last. rlClearScreenBuffers/ClearBackground
+            // performs the explicit clear (vkCmdClearAttachments), same as color.
+            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue  = { .depthStencil = { 1.0f, 0 } },
         } : NULL,
     });
     RLVK.scope.fbSlot = id;
@@ -3879,6 +3892,7 @@ void rlUnloadTexture(unsigned int id)
     t->view = VK_NULL_HANDLE;
     t->sampler = VK_NULL_HANDLE;
     t->memory = VK_NULL_HANDLE;
+    t->layers = 0;   // slots are reused without zeroing; a stale layer count would mislabel the next texture
     t->inUse = false;
 }
 
@@ -4016,6 +4030,248 @@ void rlGenTextureMipmaps(unsigned int id, int w, int h, int format, int *mipmaps
 
     if (mipmaps) *mipmaps = mipCount;
     TRACELOG(RL_LOG_INFO, "RLVK: [ID %u] mipmaps generated (%d levels)", id, mipCount);
+}
+
+//----------------------------------------------------------------------------------
+// 2D texture arrays (rlvk extension - rlgl has no array API). RGBA8-only: the one
+// consumer is layered terrain splatting, whose layers are RT-blitted to a common
+// size/format first. Bound like any texture (rlActiveTextureSlot + rlEnableTexture);
+// the 2D_ARRAY view is what routes it to a sampler2DArray uniform.
+//----------------------------------------------------------------------------------
+
+// Load an RGBA8 2D array texture: 1 mip level, content undefined until
+// rlvkUpdateTextureArrayLayer. Returns a regular texture slot id (rlUnloadTexture frees it).
+unsigned int rlvkLoadTextureArray(int width, int height, int layers)
+{
+    if (!isGpuReady || width <= 0 || height <= 0 || layers <= 0) return RLVK_INVALID_SLOT;
+
+    u32 slot = rlvkAllocTextureSlot();
+    if (slot == RLVK_INVALID_SLOT) return RLVK_INVALID_SLOT;
+
+    rlvkTextureSlot *t = &RLVK.textureSlots[slot];
+    t->width    = width;
+    t->height   = height;
+    t->mipCount = 1;
+    t->layers   = layers;
+    t->rlFormat = RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    t->format   = VK_FORMAT_R8G8B8A8_UNORM;
+
+    RLVK_CHECK(vkCreateImage(RLVK.device,
+        &(VkImageCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType     = VK_IMAGE_TYPE_2D,
+            .format        = t->format,
+            .extent        = { (u32)width, (u32)height, 1 },
+            .mipLevels     = 1,
+            .arrayLayers   = (u32)layers,
+            .samples       = VK_SAMPLE_COUNT_1_BIT,
+            .tiling        = VK_IMAGE_TILING_OPTIMAL,
+            .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        }, RLVK_ALLOC, &t->image));
+
+    VkMemoryRequirements memReq;
+    vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
+    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
+
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
+        &(VkHostImageLayoutTransitionInfoEXT){
+            VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+            .image            = t->image,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, (u32)layers },
+        });
+    t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    RLVK_CHECK(vkCreateImageView(RLVK.device,
+        &(VkImageViewCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image            = t->image,
+            .viewType         = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            .format           = t->format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, (u32)layers },
+        }, RLVK_ALLOC, &t->view));
+
+    // Terrain-layer defaults (LINEAR + REPEAT); rlvkGenTextureArrayMipmaps upgrades to trilinear
+    t->minFilter = VK_FILTER_LINEAR;
+    t->magFilter = VK_FILTER_LINEAR;
+    t->mipMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    t->wrapS     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    t->wrapT     = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
+        &(VkSamplerCreateInfo){
+            VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = t->magFilter,
+            .minFilter    = t->minFilter,
+            .mipmapMode   = t->mipMode,
+            .addressModeU = t->wrapS,
+            .addressModeV = t->wrapT,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .maxLod       = 1.0f,
+        }, RLVK_ALLOC, &t->sampler));
+
+    TRACELOG(RL_LOG_INFO, "RLVK: [ID %u] texture array loaded (%dx%d, %d layers)", slot, width, height, layers);
+    return slot;
+}
+
+// Upload one full layer of tightly-packed RGBA8 pixels (host image copy, no staging).
+void rlvkUpdateTextureArrayLayer(unsigned int id, int layer, const void *data)
+{
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS || data == NULL) return;
+    rlvkTextureSlot *t = &RLVK.textureSlots[id];
+    if (!t->image || t->layers <= 0 || layer < 0 || layer >= t->layers) return;
+
+    vk.CopyMemoryToImageEXT(RLVK.device,
+        &(VkCopyMemoryToImageInfoEXT){
+            VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+            .dstImage       = t->image,
+            .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .regionCount    = 1,
+            .pRegions       = &(VkMemoryToImageCopyEXT){
+                VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                .pHostPointer     = data,
+                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (u32)layer, 1 },
+                .imageExtent      = { (u32)t->width, (u32)t->height, 1 },
+            },
+        });
+}
+
+// Rebuild the array image with a full mip chain: read every layer's level 0 back,
+// box-filter the chain on the CPU (same filter as rlGenTextureMipmaps), re-upload,
+// and switch the sampler to trilinear. Mirrors GL's glGenerateMipmap on a
+// GL_TEXTURE_2D_ARRAY followed by LINEAR_MIPMAP_LINEAR filtering.
+void rlvkGenTextureArrayMipmaps(unsigned int id)
+{
+    if (id == 0 || id >= RLVK_MAX_TEXTURE_SLOTS) return;
+    rlvkTextureSlot *t = &RLVK.textureSlots[id];
+    if (!t->image || t->layers <= 0 || t->format != VK_FORMAT_R8G8B8A8_UNORM) return;
+
+    int w = t->width, h = t->height, layers = t->layers;
+
+    // Drain the GPU before the host readback (the layers were just RT-blitted)
+    rlvkFlushFrame();
+    rlvkWaitInFlightFrames();
+
+    // Read back every layer's level 0
+    size_t layerBytes = (size_t)w*h*4;
+    unsigned char *level0 = (unsigned char *)RL_MALLOC(layerBytes*(size_t)layers);
+    for (int l = 0; l < layers; l++)
+        vk.CopyImageToMemoryEXT(RLVK.device,
+            &(VkCopyImageToMemoryInfoEXT){
+                VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+                .srcImage       = t->image,
+                .srcImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .regionCount    = 1,
+                .pRegions       = &(VkImageToMemoryCopyEXT){
+                    VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+                    .pHostPointer     = level0 + layerBytes*(size_t)l,
+                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (u32)l, 1 },
+                    .imageExtent      = { (u32)w, (u32)h, 1 },
+                },
+            });
+
+    int mipCount = 1;
+    { int mw = w, mh = h; while (mw > 1 || mh > 1) { mw = (mw > 1) ? mw/2 : 1; mh = (mh > 1) ? mh/2 : 1; mipCount++; } }
+
+    rlvkDeferDestroy(VK_NULL_HANDLE, t->image, t->view, VK_NULL_HANDLE, t->memory, VK_NULL_HANDLE);
+    RLVK_CHECK(vkCreateImage(RLVK.device,
+        &(VkImageCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType     = VK_IMAGE_TYPE_2D,
+            .format        = t->format,
+            .extent        = { (u32)w, (u32)h, 1 },
+            .mipLevels     = (u32)mipCount,
+            .arrayLayers   = (u32)layers,
+            .samples       = VK_SAMPLE_COUNT_1_BIT,
+            .tiling        = VK_IMAGE_TILING_OPTIMAL,
+            .usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        }, RLVK_ALLOC, &t->image));
+    VkMemoryRequirements memReq;
+    vkGetImageMemoryRequirements(RLVK.device, t->image, &memReq);
+    t->memory = rlvkAllocMemory(memReq, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    RLVK_CHECK(vkBindImageMemory(RLVK.device, t->image, t->memory, 0));
+    vk.TransitionImageLayoutEXT(RLVK.device, 1,
+        &(VkHostImageLayoutTransitionInfoEXT){
+            VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+            .image            = t->image,
+            .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (u32)mipCount, 0, (u32)layers },
+        });
+
+    for (int l = 0; l < layers; l++)
+    {
+        unsigned char *src = (unsigned char *)RL_MALLOC(layerBytes);
+        memcpy(src, level0 + layerBytes*(size_t)l, layerBytes);
+        int srcWidth = w, srcHeight = h;
+        for (int level = 0; level < mipCount; level++)
+        {
+            vk.CopyMemoryToImageEXT(RLVK.device,
+                &(VkCopyMemoryToImageInfoEXT){
+                    VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                    .dstImage       = t->image,
+                    .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    .regionCount    = 1,
+                    .pRegions       = &(VkMemoryToImageCopyEXT){
+                        VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                        .pHostPointer     = src,
+                        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, (u32)level, (u32)l, 1 },
+                        .imageExtent      = { (u32)srcWidth, (u32)srcHeight, 1 },
+                    },
+                });
+            if (level == mipCount - 1) break;
+            int dstWidth = (srcWidth > 1) ? srcWidth/2 : 1, dstHeight = (srcHeight > 1) ? srcHeight/2 : 1;
+            unsigned char *dst = (unsigned char *)RL_MALLOC((size_t)dstWidth*dstHeight*4);
+            for (int y = 0; y < dstHeight; y++)
+            {
+                int y0 = y*2, y1 = (srcHeight > 1) ? y*2 + 1 : y0;
+                for (int x = 0; x < dstWidth; x++)
+                {
+                    int x0 = x*2, x1 = (srcWidth > 1) ? x*2 + 1 : x0;
+                    for (int c = 0; c < 4; c++)
+                    {
+                        int sum = src[(y0*srcWidth + x0)*4 + c] + src[(y0*srcWidth + x1)*4 + c]
+                                + src[(y1*srcWidth + x0)*4 + c] + src[(y1*srcWidth + x1)*4 + c];
+                        dst[(y*dstWidth + x)*4 + c] = (unsigned char)((sum + 2)/4);
+                    }
+                }
+            }
+            RL_FREE(src);
+            src = dst; srcWidth = dstWidth; srcHeight = dstHeight;
+        }
+        RL_FREE(src);
+    }
+    RL_FREE(level0);
+
+    RLVK_CHECK(vkCreateImageView(RLVK.device,
+        &(VkImageViewCreateInfo){
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image            = t->image,
+            .viewType         = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            .format           = t->format,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, (u32)mipCount, 0, (u32)layers },
+        }, RLVK_ALLOC, &t->view));
+
+    t->mipCount = mipCount;
+    t->mipMode  = VK_SAMPLER_MIPMAP_MODE_LINEAR;   // LINEAR_MIPMAP_LINEAR, the GL path's filter
+    t->currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    rlvkDeferDestroy(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, t->sampler, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    RLVK_CHECK(vkCreateSampler(RLVK.device,
+        &(VkSamplerCreateInfo){
+            VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter    = t->magFilter,
+            .minFilter    = t->minFilter,
+            .mipmapMode   = t->mipMode,
+            .addressModeU = t->wrapS,
+            .addressModeV = t->wrapT,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            .maxLod       = (f32)mipCount,
+        }, RLVK_ALLOC, &t->sampler));
+
+    TRACELOG(RL_LOG_INFO, "RLVK: [ID %u] array mipmaps generated (%d layers, %d levels)", id, layers, mipCount);
 }
 
 // Read texture pixel data
