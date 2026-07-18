@@ -3428,6 +3428,9 @@ void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
     bool fullUpdate = (o == 0) && ((u32)s >= b->sizeBytes);
     bool updateStream = fullUpdate && b->fullUpdateSeen
                      && ((u32)RLVK.frameCounter - b->fullUpdateFrame == 1);
+    // RLVK_ORPHAN_ALL=1: promote on ANY full update (the pre-gate behavior) —
+    // the deliberate REPRO switch for the direct-path empty-buffer mystery.
+    if (fullUpdate && getenv("RLVK_ORPHAN_ALL")) updateStream = true;
     if (fullUpdate) { b->fullUpdateSeen = true; b->fullUpdateFrame = (u32)RLVK.frameCounter; }
 
     if (b->buffer && updateStream && !getenv("RLVK_NO_ORPHAN"))
