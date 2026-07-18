@@ -743,6 +743,8 @@ typedef struct rlvkData {
         u32             samples;        // rasterization samples of the open scope (MSAA on swapchain only)
         bool            flipY;
         bool            drawn;          // any draw recorded since the scope opened (first-clear optimization)
+        bool            suspended;      // swapchain scope pending: no vkCmdBeginRendering recorded yet (lazy resume)
+        bool            pendingClear;   // rlClearScreenBuffers arrived while suspended: open with loadOp=CLEAR
     } scope;
     int                     deadResourceCount[RLVK_FRAME_INDEX_COUNT];
     int                     pipelineCount;      // entries used in pipelines[]
@@ -907,7 +909,9 @@ static bool         rlvkInitLogicalDevice (void);                  // Initialize
 static bool         rlvkInitDefaultShader (void);                  // Initialize pipeline layout and embedded default shader
 static void         rlvkBeginFrame        (void);                  // Begin frame: acquire image, open rendering scope
 static void         rlvkDeferDestroy      (VkBuffer buffer, VkImage image, VkImageView view, VkSampler sampler, VkDeviceMemory memory, VkPipeline pipeline); // Queue GPU objects for fence-gated destruction
-static void         rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer); // Re-open the swapchain scope preserving content
+static void         rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer); // Mark the swapchain scope pending (opened lazily at the next draw)
+static void         rlvkSuspendScope     (VkCommandBuffer cmdBuffer); // End the open rendering scope if any; no-op when already suspended
+static void         rlvkEnsureScope      (VkCommandBuffer cmdBuffer); // Record the pending swapchain vkCmdBeginRendering before a draw
 static void         rlvkFlushFrame        (void);                  // Submit current recording, wait, resume (GL-ordered readbacks)
 static void         rlvkWaitInFlightFrames(void);                  // Fence-wait all submitted frames (no vkDeviceWaitIdle)
 static void         rlvkInitPipelineCache (void);                  // Create the driver pipeline cache, seed from disk
@@ -2126,7 +2130,7 @@ void rlEnableFramebuffer(unsigned int id)
     rlvkTextureSlot *fbDepth = f->hasDepth ? &RLVK.textureSlots[f->depthTexture] : NULL;
     if (!color && !(fbDepth && fbDepth->image)) return;   // nothing attached yet
 
-    vk.CmdEndRendering(cmdBuffer);
+    rlvkSuspendScope(cmdBuffer);   // no-op when the swapchain scope is lazily pending
 
     for (u32 c = 0; c < colorCount; c++)
     {
@@ -2213,6 +2217,8 @@ void rlEnableFramebuffer(unsigned int id)
     RLVK.scope.samples = 1;      // GL: MSAA applies to the default framebuffer only, not FBOs
     RLVK.scope.flipY  = false;   // GL render textures are bottom-up: no Y flip inside FBOs
     RLVK.scope.drawn  = false;
+    RLVK.scope.suspended = false;   // an FBO scope is REALLY open (only the swapchain scope is lazy;
+                                    // scope.pendingClear survives FBO passes - it belongs to the swapchain)
 }
 
 // Back to the swapchain scope; the render texture becomes sampleable again
@@ -2280,12 +2286,46 @@ void rlDisableFramebuffer(void)
     rlvkResumeSwapchainScope(cmdBuffer);
 }
 
-// Re-open the swapchain-target rendering scope preserving content (color LOAD + depth LOAD)
-// after a mid-frame suspension (FBO round-trip, depth blit, in-stream texture update).
-// Renders into the UNMIRRORED per-frame target: msaa image when active, else the intermediate.
+// Mark the swapchain scope PENDING after a mid-frame suspension (FBO round-trip, depth
+// blit, in-stream texture update). The actual vkCmdBeginRendering is deferred to
+// rlvkEnsureScope at the next draw that targets the swapchain: eager resumes cost a full
+// TBDR tile load+store of the backbuffer PER FBO ROUND TRIP even when nothing draws
+// between passes — the post pipeline's ~19 render-texture passes made ~20 empty
+// swapchain encoders per frame (measured in a Metal System Trace).
 static void rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer)
 {
+    (void)cmdBuffer;
+    RLVK.scope.fbSlot = 0;
+    RLVK.scope.width  = RLVK.swapchainExtent.width;
+    RLVK.scope.height = RLVK.swapchainExtent.height;
+    RLVK.scope.colorCount = 1;
+    RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
+    RLVK.scope.samples = (u32)RLVK.msaaSamples;
+    RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
+    RLVK.scope.drawn  = false;
+    RLVK.scope.suspended = true;
+}
+
+// End whatever rendering scope is open. Safe when already suspended (no-op), so the
+// mid-frame copy/blit paths call it unconditionally after closing any FBO scope.
+static void rlvkSuspendScope(VkCommandBuffer cmdBuffer)
+{
+    if (RLVK.scope.suspended) return;
+    vk.CmdEndRendering(cmdBuffer);
+    RLVK.scope.suspended = true;
+}
+
+// Record the deferred swapchain vkCmdBeginRendering (color LOAD + depth LOAD, or CLEAR
+// when rlClearScreenBuffers arrived while suspended). Renders into the UNMIRRORED
+// per-frame target: msaa image when active, else the intermediate.
+static void rlvkEnsureScope(VkCommandBuffer cmdBuffer)
+{
+    if (!RLVK.scope.suspended) return;
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkAttachmentLoadOp colorLoad = RLVK.scope.pendingClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkClearValue clearColor = { .color = { .float32 = {
+        RLVK.State.clearR/255.0f, RLVK.State.clearG/255.0f,
+        RLVK.State.clearB/255.0f, RLVK.State.clearA/255.0f } } };
     vk.CmdBeginRendering(cmdBuffer, &(VkRenderingInfo){
         VK_STRUCTURE_TYPE_RENDERING_INFO,
         .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
@@ -2299,25 +2339,21 @@ static void rlvkResumeSwapchainScope(VkCommandBuffer cmdBuffer)
             .resolveMode        = (RLVK.msaaSamples > 1)? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
             .resolveImageView   = (RLVK.msaaSamples > 1)? RLVK.interView[frameIndex] : VK_NULL_HANDLE,
             .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .loadOp      = colorLoad,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue  = clearColor,
         },
         .pDepthAttachment     = &(VkRenderingAttachmentInfo){
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView   = RLVK.depthView[frameIndex],
             .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .loadOp      = RLVK.scope.pendingClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
             .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue  = { .depthStencil = { 1.0f, 0 } },
         },
     });
-    RLVK.scope.fbSlot = 0;
-    RLVK.scope.width  = RLVK.swapchainExtent.width;
-    RLVK.scope.height = RLVK.swapchainExtent.height;
-    RLVK.scope.colorCount = 1;
-    RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
-    RLVK.scope.samples = (u32)RLVK.msaaSamples;
-    RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
-    RLVK.scope.drawn  = false;
+    RLVK.scope.suspended    = false;
+    RLVK.scope.pendingClear = false;
     if (rlvkDebugFlag("RLVK_DEBUG_FBO", &s_dbgFbo)) TRACELOG(RL_LOG_WARNING, "VKDBG frameOPEN fc=%llu img=%u", (ull)RLVK.frameCounter, RLVK.currentImageIndex);
 }
 
@@ -2344,7 +2380,7 @@ static void rlvkFlushFrame(void)
     // suspend the swapchain scope
     u32 openFb = RLVK.scope.fbSlot;
     if (openFb) rlDisableFramebuffer();
-    vk.CmdEndRendering(cmdBuffer);
+    rlvkSuspendScope(cmdBuffer);
     vk.EndCommandBuffer(cmdBuffer);
 
     vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
@@ -2415,7 +2451,7 @@ void rlBlitFramebuffer(int srcX, int srcY, int srcWidth, int srcHeight, int dstX
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
 
-    vk.CmdEndRendering(cmdBuffer);
+    rlvkSuspendScope(cmdBuffer);
 
     // src depth (whatever state it rests in) -> TRANSFER_SRC; dst frame depth -> TRANSFER_DST
     vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
@@ -2567,6 +2603,9 @@ void rlClearScreenBuffers(void)
     if (!RLVK.frameActive) return;
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
+    // Swapchain scope lazily pending: fold the clear into its eventual open (loadOp=CLEAR
+    // with the CURRENT State.clear* - captured at open, matching the last clear call)
+    if (RLVK.scope.suspended) { RLVK.scope.pendingClear = true; return; }
     // Build the clear list from what the current scope actually has attached: the swapchain
     // scope always has color+depth; an FBO may lack either (depth-only shadowmaps have no color)
     bool hasColor = true, hasDepth = true;
@@ -3037,6 +3076,7 @@ void rlDrawRenderBatch(rlRenderBatch *batch)
         // modelview and per-eye projection, geometry recorded twice.
         Matrix matProjection = RLVK.State.projection;
         Matrix matModelView  = RLVK.State.modelview;
+        rlvkEnsureScope(cmdBuffer);   // open the lazily-pending swapchain scope before recording draws
         int eyeCount = RLVK.State.stereoRender ? 2 : 1;
         for (int eye = 0; eye < eyeCount; eye++)
         {
@@ -3232,7 +3272,7 @@ static void rlvkUploadBuffer(VkBuffer dst, u32 dstOffset, const void *data, u32 
         // (content persists, both scopes resume with LOAD) - same dance as rlUpdateTexture
         u32 openFb = RLVK.scope.fbSlot;
         if (openFb) rlDisableFramebuffer();
-        vk.CmdEndRendering(cmdBuffer);
+        rlvkSuspendScope(cmdBuffer);
 
         vkCmdCopyBuffer(cmdBuffer, arena->buffer, dst, 1,
             &(VkBufferCopy){ .srcOffset = off, .dstOffset = dstOffset, .size = size });
@@ -3533,6 +3573,7 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     if (!RLVK.frameActive) return;
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
+    rlvkEnsureScope(cmdBuffer);   // open the lazily-pending swapchain scope before recording the draw
 
     bool hasUV     = (a->uvSlot != 0);
     bool hasNormal = (a->normalSlot != 0);
@@ -4027,7 +4068,7 @@ void rlUpdateTexture(unsigned int id, int x, int y, int w, int h, int format, co
         u32 openFb = RLVK.scope.fbSlot;
         if (openFb) rlDisableFramebuffer();
 
-        vk.CmdEndRendering(cmdBuffer);
+        rlvkSuspendScope(cmdBuffer);
         vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
             VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
             .imageMemoryBarrierCount = 1,
@@ -4623,7 +4664,10 @@ unsigned char *rlReadScreenPixels(int width, int height)
     vkBindBufferMemory(RLVK.device, rbBuf, rbMem, 0);
     vkMapMemory(RLVK.device, rbMem, 0, sizeBytes, 0, &rbMapped);
 
-    vk.CmdEndRendering(cmdBuffer);
+    // A frame with no swapchain draws never opened its scope: realize the pending
+    // CLEAR now so an empty frame still presents the clear color, not garbage.
+    if (RLVK.scope.suspended && RLVK.scope.pendingClear && RLVK.scope.fbSlot == 0) rlvkEnsureScope(cmdBuffer);
+    rlvkSuspendScope(cmdBuffer);
     rlvkFinishSwapchainImage(cmdBuffer);   // flip-blit the frame into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
@@ -5167,6 +5211,7 @@ void rlLoadDrawQuad(void)
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
 
+    rlvkEnsureScope(cmdBuffer);   // open the lazily-pending swapchain scope before recording the quad
     s_bindingValid = false;   // quad blit rebinds vertex buffers outside the mesh-draw dedup cache
     rlvkShaderSlot *shader = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
 
@@ -6938,43 +6983,12 @@ static void rlvkBeginFrame(void)
         },
     });
 
-    bool msaa = (RLVK.msaaSamples > 1);
-    vk.CmdBeginRendering(cmdBuffer, &(VkRenderingInfo){
-        VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea           = { { 0, 0 }, RLVK.swapchainExtent },
-        .layerCount           = 1,
-        .colorAttachmentCount = 1,
-        .pColorAttachments    = &(VkRenderingAttachmentInfo){
-            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView          = msaa ? RLVK.msaaView[frameIndex] : RLVK.interView[frameIndex],
-            .imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            // Fixed-function resolve into the 1x intermediate at every scope close (MSAA only)
-            .resolveMode        = msaa ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
-            .resolveImageView   = msaa ? RLVK.interView[frameIndex] : VK_NULL_HANDLE,
-            .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue  = { .color = { .float32 = {
-                RLVK.State.clearR/255.0f, RLVK.State.clearG/255.0f,
-                RLVK.State.clearB/255.0f, RLVK.State.clearA/255.0f } } },
-        },
-        .pDepthAttachment     = &(VkRenderingAttachmentInfo){
-            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView   = RLVK.depthView[frameIndex],
-            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp     = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            .clearValue  = { .depthStencil = { 1.0f, 0 } },
-        },
-    });
-    RLVK.scope.fbSlot = 0;
-    RLVK.scope.width  = RLVK.swapchainExtent.width;
-    RLVK.scope.height = RLVK.swapchainExtent.height;
-    RLVK.scope.colorCount = 1;
-    RLVK.scope.colorFormats[0] = RLVK.swapchainFormat;
-    RLVK.scope.samples = (u32)RLVK.msaaSamples;
-    RLVK.scope.flipY  = false;   // UNMIRRORED: swapchain-scope rendering matches GL memory orientation
-    RLVK.scope.drawn  = false;
+    // The frame's swapchain scope opens LAZILY at the first draw that targets it, with
+    // loadOp=CLEAR (identical semantics to the eager clear-open this replaces, since
+    // ClearBackground runs before any draw). Frames that start with FBO passes (shadow
+    // cascades, the whole post pipeline) no longer pay an empty backbuffer encoder first.
+    rlvkResumeSwapchainScope(cmdBuffer);
+    RLVK.scope.pendingClear = true;
 
 
     // GPU trace: frame-start stamp (query slots were harvested above, safe to reuse)
@@ -7005,7 +7019,10 @@ void rlvkPresent(void)
     u32 imageIndex = RLVK.currentImageIndex;
     VkCommandBuffer cmdBuffer  = RLVK.cmdBuffers[frameIndex];
 
-    vk.CmdEndRendering(cmdBuffer);
+    // A frame with no swapchain draws never opened its scope: realize the pending
+    // CLEAR now so an empty frame still presents the clear color, not garbage.
+    if (RLVK.scope.suspended && RLVK.scope.pendingClear && RLVK.scope.fbSlot == 0) rlvkEnsureScope(cmdBuffer);
+    rlvkSuspendScope(cmdBuffer);
     rlvkFinishSwapchainImage(cmdBuffer);   // flip-blit the frame into the swapchain
 
     // COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
