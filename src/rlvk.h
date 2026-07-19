@@ -283,6 +283,13 @@ RLVKAPI void rlvkHintFBODontCare(void); // next texture-mode pass is fully overw
 // persistent mapping so the engine can write transforms in place.
 RLVKAPI void rlvkSetNextInstanceBuffer(unsigned int slot, unsigned int byteOffset);
 RLVKAPI void *rlvkGetBufferMapped(unsigned int slot);
+// GPU-driven culling: bind a buffer slot as a compute SSBO (idx 0..2 ->
+// bindings 12..14; 0 unbinds); route the NEXT indexed draw through
+// vkCmdDrawIndexedIndirect reading one VkDrawIndexedIndirectCommand at
+// byteOffset; and fence compute writes against vertex-attribute/indirect reads.
+RLVKAPI void rlvkBindComputeSSBO(unsigned int idx, unsigned int bufferSlot);
+RLVKAPI void rlvkSetNextDrawIndirect(unsigned int bufferSlot, unsigned int byteOffset);
+RLVKAPI void rlvkComputeBarrierToDraw(void);
 RLVKAPI bool rlvkComputeSupported(void);                          // true once the device is up (Vulkan always has compute)
 
 #if defined(__cplusplus)
@@ -915,6 +922,11 @@ static bool s_fboDontCare = false; // one-shot: next FBO pass opens loadOp=DONT_
 // External instance buffer one-shot (rlvkSetNextInstanceBuffer / DrawMeshInstanced patch).
 static u32 s_extInstSlot = 0, s_extInstOff = 0, s_extInstAttrOff = 0;
 static bool s_extInstPending = false;
+// Compute SSBO bindings (rlvkBindComputeSSBO, set-0 bindings 12..14) + the
+// indirect-draw one-shot (rlvkSetNextDrawIndirect).
+static u32 s_ssboBound[3] = {0, 0, 0};
+static u32 s_drawIndirectSlot = 0, s_drawIndirectOff = 0;
+static bool s_drawIndirectPending = false;
 
 // GPU timestamp trace (RLVK_GPU_TRACE env): three timestamps per frame measure the GPU span
 // of scene rendering vs the present chain (resolve/flip blit + layout transitions), read back
@@ -3442,7 +3454,7 @@ static u32 rlvkCreateVBO(const void *data, int size, bool isIndex, bool dynamic)
     b->fullUpdateFrame = 0;
     VkBufferUsageFlags usage =
         (isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-                 : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+                 : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
 
     // Static buffers live DEVICE_LOCAL (VRAM-bandwidth reads, not per-frame bus streaming);
     // dynamic buffers stay host-cached and persistently mapped for cheap CPU writes
@@ -3541,7 +3553,7 @@ void rlUpdateVertexBuffer(unsigned int id, const void *d, int s, int o)
         rlvkDeferDestroy(b->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, b->memory, VK_NULL_HANDLE);
         VkBufferUsageFlags usage =
             (b->isIndex ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-                        : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+                        : (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT));
         RLVK_CHECK(vkCreateBuffer(RLVK.device,
             &(VkBufferCreateInfo){ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                 .size = (VkDeviceSize)b->sizeBytes, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE },
@@ -3759,10 +3771,20 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     // Dummy broadcasts for any remaining shader-declared attributes this layout leaves unfed
     if (!sameBinding) rlvkBindDummyAttribBuffers(cmdBuffer, vertexLayout, shader);
 
+    // Indirect one-shot (rlvkSetNextDrawIndirect): consume it even on the
+    // non-indexed fallthrough so it can never leak onto an unrelated draw.
+    bool wantIndirect = s_drawIndirectPending && s_drawIndirectSlot &&
+                        s_drawIndirectSlot < RLVK_MAX_BUFFER_SLOTS &&
+                        RLVK.bufferSlots[s_drawIndirectSlot].buffer != VK_NULL_HANDLE;
+    s_drawIndirectPending = false;
     if (indexed && a->indexSlot && a->indexSlot < RLVK_MAX_BUFFER_SLOTS)
     {
         vkCmdBindIndexBuffer(cmdBuffer, RLVK.bufferSlots[a->indexSlot].buffer, 0, VK_INDEX_TYPE_UINT16);
-        vk.CmdDrawIndexed(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0, 0);
+        if (wantIndirect)
+            vkCmdDrawIndexedIndirect(cmdBuffer, RLVK.bufferSlots[s_drawIndirectSlot].buffer,
+                                     (VkDeviceSize)s_drawIndirectOff, 1,
+                                     sizeof(VkDrawIndexedIndirectCommand));
+        else vk.CmdDrawIndexed(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0, 0);
     }
     else vk.CmdDraw(cmdBuffer, count, (instances > 0) ? instances : 1, offset, 0);
     RLVK.scope.drawn = true;
@@ -5041,6 +5063,37 @@ void rlvkSelectCurrentVertexBuffer(unsigned int slot, unsigned int byteOffset)
     RLVK.State.currentVBO = slot;
     s_extInstAttrOff = byteOffset;
 }
+void rlvkBindComputeSSBO(unsigned int idx, unsigned int bufferSlot)
+{
+    if (idx < 3) s_ssboBound[idx] = (bufferSlot < RLVK_MAX_BUFFER_SLOTS) ? bufferSlot : 0;
+}
+void rlvkSetNextDrawIndirect(unsigned int bufferSlot, unsigned int byteOffset)
+{
+    s_drawIndirectSlot = bufferSlot; s_drawIndirectOff = byteOffset;
+    s_drawIndirectPending = true;
+}
+void rlvkComputeBarrierToDraw(void)
+{
+    if (!isGpuReady) return;
+    rlvkBeginFrame();
+    if (!RLVK.frameActive) return;
+    u32 fi = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cmd = RLVK.cmdBuffers[fi];
+    rlvkSuspendScope(cmd); // barriers record outside rendering scopes
+    vk.CmdPipelineBarrier2(cmd, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &(VkMemoryBarrier2){
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+        },
+    });
+}
 void *rlvkGetBufferMapped(unsigned int slot)
 {
     if (!slot || slot >= RLVK_MAX_BUFFER_SLOTS) return NULL;
@@ -5406,6 +5459,20 @@ void rlComputeShaderDispatch(unsigned int gx, unsigned int gy, unsigned int gz)
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             .pImageInfo = &imgInfos[ii] };
         ii++;
+    }
+    // Bound SSBOs (rlvkBindComputeSSBO): bindings 12..14 — the GPU-cull path's
+    // input transforms / compacted output / indirect-args buffers.
+    VkDescriptorBufferInfo ssboInfos[3];
+    for (u32 i = 0; i < 3; i++)
+    {
+        u32 s = s_ssboBound[i];
+        if (!s || s >= RLVK_MAX_BUFFER_SLOTS || RLVK.bufferSlots[s].buffer == VK_NULL_HANDLE) continue;
+        ssboInfos[i] = (VkDescriptorBufferInfo){ RLVK.bufferSlots[s].buffer, 0, VK_WHOLE_SIZE };
+        writes[wc++] = (VkWriteDescriptorSet){
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstBinding = RLVK_COMPUTE_SSBO_BASE + i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &ssboInfos[i] };
     }
     if (shader->fsBlockSize && shader->fsStage)
     {
