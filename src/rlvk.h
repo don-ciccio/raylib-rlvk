@@ -304,7 +304,14 @@ RLVKAPI bool rlvkComputeSupported(void);                          // true once t
 RLVKAPI bool rlvkMetalObjectsAvailable(void);
 RLVKAPI void *rlvkGetMetalDevice(void);                // id<MTLDevice> as void*
 RLVKAPI void *rlvkGetMetalCommandQueue(void);          // id<MTLCommandQueue> of the graphics queue
-RLVKAPI void *rlvkGetMetalTexture(unsigned int texId); // id<MTLTexture> of a texture's VkImage (NULL unless RLVK_METAL_EXPORT)
+RLVKAPI void *rlvkGetMetalTexture(unsigned int texId); // id<MTLTexture> of a texture's VkImage (see export contract above)
+// Metal-sidecar ordering primitive: submit everything recorded so far this
+// frame WITHOUT waiting and resume recording on a second command buffer (same
+// frame, same swapchain image, same arena). Work committed to the exported
+// MTLCommandQueue between this call and the frame's final submit executes
+// between the two halves — Metal runs a queue's command buffers in commit
+// order. ONE split per frame; false = no frame active / already split.
+RLVKAPI bool rlvkSplitFrame(void);
 
 #if defined(__cplusplus)
 }
@@ -941,6 +948,12 @@ static bool s_fboDontCare = false; // one-shot: next FBO pass opens loadOp=DONT_
 static bool s_metalObjectsEnabled = false;
 static PFN_vkExportMetalObjectsEXT s_vkExportMetalObjects = NULL;
 #endif
+// Mid-frame split (rlvkSplitFrame): the tail command buffer per frame slot is
+// allocated lazily from the slot's pool (pool-level reset covers it); the
+// primary handle is restored in rlvkBeginFrame when its slot comes around.
+static VkCommandBuffer s_splitPrimaryCb[RLVK_FRAME_INDEX_COUNT];
+static VkCommandBuffer s_splitTailCb[RLVK_FRAME_INDEX_COUNT];
+static bool s_frameSplit = false;
 // External instance buffer one-shot (rlvkSetNextInstanceBuffer / DrawMeshInstanced patch).
 static u32 s_extInstSlot = 0, s_extInstOff = 0, s_extInstAttrOff = 0;
 static bool s_extInstPending = false;
@@ -2512,6 +2525,82 @@ static void rlvkFlushFrame(void)
 
     rlvkResumeSwapchainScope(cmdBuffer);
     if (openFb) rlEnableFramebuffer(openFb);
+}
+
+// Mid-frame no-wait submit-and-continue (see the declaration for the contract).
+// Differs from rlvkFlushFrame in every consequence of NOT waiting: no fence
+// (the frame's final submit passes it, and queue order makes it cover this
+// batch), no pool reset (the primary buffer is still executing — recording
+// resumes on a second buffer from the same pool), no arena reset (in-flight
+// data; the bump just continues).
+bool rlvkSplitFrame(void)
+{
+    if (!isGpuReady || !RLVK.frameActive || s_frameSplit) return false;
+    u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
+
+    if (s_splitTailCb[frameIndex] == VK_NULL_HANDLE)
+    {
+        if (vkAllocateCommandBuffers(RLVK.device,
+                &(VkCommandBufferAllocateInfo){
+                    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    .commandPool        = RLVK.cmdPools[frameIndex],
+                    .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                    .commandBufferCount = 1,
+                }, &s_splitTailCb[frameIndex]) != VK_SUCCESS) return false;
+    }
+
+    u32 openFb = RLVK.scope.fbSlot;
+    if (openFb) rlDisableFramebuffer();
+    rlvkSuspendScope(cmdBuffer);
+    vk.EndCommandBuffer(cmdBuffer);
+
+    vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
+        VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .waitSemaphoreInfoCount = RLVK.acquireWaited? 0u : 1u,
+        .pWaitSemaphoreInfos    = &(VkSemaphoreSubmitInfo){
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = RLVK.acquireSemaphores[frameIndex],
+            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos    = &(VkCommandBufferSubmitInfo){
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmdBuffer },
+    }, VK_NULL_HANDLE);
+    RLVK.acquireWaited = true;
+
+    // Resume on the tail buffer: everything that reads RLVK.cmdBuffers picks it
+    // up transparently; rlvkBeginFrame restores the primary when this slot recycles
+    s_splitPrimaryCb[frameIndex] = cmdBuffer;
+    s_frameSplit = true;
+    RLVK.cmdBuffers[frameIndex] = s_splitTailCb[frameIndex];
+    cmdBuffer = s_splitTailCb[frameIndex];
+    vk.BeginCommandBuffer(cmdBuffer, &(VkCommandBufferBeginInfo){
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+    RLVK.boundPipeline = VK_NULL_HANDLE;    // pipeline binding is command-buffer state too
+    memset(RLVK.pushedView, 0, sizeof(RLVK.pushedView));      // push-descriptor state resets with the command buffer
+    s_pipelineFastValid = false;
+    RLVK.State.cbEpoch++;
+    memset(RLVK.pushedSampler, 0, sizeof(RLVK.pushedSampler));
+    s_viewportValid = false;
+    s_bindingValid   = false;
+
+    // Host writes made after this point (arena bump continues) must be visible again
+    vk.CmdPipelineBarrier2(cmdBuffer, &(VkDependencyInfo){
+        VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &(VkMemoryBarrier2){
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask  = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+            .dstStageMask  = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+                           | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT
+                           | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+        },
+    });
+
+    rlvkResumeSwapchainScope(cmdBuffer);
+    if (openFb) rlEnableFramebuffer(openFb);
+    return true;
 }
 // return the active render texture (fbo)
 unsigned int rlGetActiveFramebuffer(void)        { return RLVK.State.currentFramebufferSlot; }
@@ -5110,9 +5199,11 @@ void *rlvkGetMetalCommandQueue(void)
 void *rlvkGetMetalTexture(unsigned int texId)
 {
 #if defined(VK_USE_PLATFORM_METAL_EXT)
-    // Only images created under RLVK_METAL_EXPORT=1 carry the export declaration;
-    // exporting others is a spec violation, so refuse rather than trust the caller
-    if (!s_metalObjectsEnabled || getenv("RLVK_METAL_EXPORT") == NULL) return NULL;
+    // Only images created under RLVK_METAL_EXPORT=1 carry the export declaration —
+    // exporting others is a spec violation. The env gates CREATION, not this call
+    // (the sidecar exports per frame, long after the creation-site wrap unset it),
+    // so the caller carries the contract: only pass declared textures.
+    if (!s_metalObjectsEnabled) return NULL;
     if (texId == 0 || texId >= RLVK_MAX_TEXTURE_SLOTS) return NULL;
     rlvkTextureSlot *t = &RLVK.textureSlots[texId];
     if (!t->inUse || t->image == VK_NULL_HANDLE) return NULL;
@@ -7467,6 +7558,15 @@ static void rlvkBeginFrame(void)
     RLVK.acquireWaited = false;
 
     vkResetFences(RLVK.device, 1, &RLVK.frameFences[frameIndex]);
+
+    // A prior split on this slot left the tail buffer active: restore the primary
+    // (the pool reset below covers both buffers — the slot's fence was just waited)
+    if (s_splitPrimaryCb[frameIndex] != VK_NULL_HANDLE)
+    {
+        RLVK.cmdBuffers[frameIndex] = s_splitPrimaryCb[frameIndex];
+        s_splitPrimaryCb[frameIndex] = VK_NULL_HANDLE;
+    }
+    s_frameSplit = false;
 
     VkCommandBuffer cmdBuffer = RLVK.cmdBuffers[frameIndex];
     vkResetCommandPool(RLVK.device, RLVK.cmdPools[frameIndex], 0);
