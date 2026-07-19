@@ -4084,6 +4084,15 @@ unsigned int rlLoadTextureDepth(int width, int height, bool useRenderBuffer)
     RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+            // RLVK_METAL_EXPORT=1: same export declaration as color textures —
+            // the MetalFX temporal scaler consumes the scene DEPTH directly
+            .pNext = (s_metalObjectsEnabled && getenv("RLVK_METAL_EXPORT") != NULL)
+                ? &(VkExportMetalObjectCreateInfoEXT){
+                    VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+                    .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT }
+                : NULL,
+#endif
             .imageType     = VK_IMAGE_TYPE_2D,
             .format        = t->format,
             .extent        = { (u32)width, (u32)height, 1 },
