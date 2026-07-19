@@ -1742,20 +1742,38 @@ void DrawMeshInstanced(Mesh mesh, Material material, const Matrix *transforms, i
     if (material.shader.locs[SHADER_LOC_MATRIX_VIEW] != -1) rlSetUniformMatrix(material.shader.locs[SHADER_LOC_MATRIX_VIEW], matView);
     if (material.shader.locs[SHADER_LOC_MATRIX_PROJECTION] != -1) rlSetUniformMatrix(material.shader.locs[SHADER_LOC_MATRIX_PROJECTION], matProjection);
 
-    // Create instances buffer
-    instanceTransform = (float16 *)RL_CALLOC(instances, sizeof(float16));
-
-    // Fill buffer with instances transformations as float16 arrays
-    for (int i = 0; i < instances; i++) instanceTransform[i] = MatrixToFloatV(transforms[i]);
+    // rlvk external instance buffer (GPU-cull plumbing): a pre-registered slot
+    // already holds float16 transforms (engine wrote them in place, or a compute
+    // pass compacted them) — skip the convert + per-call VBO entirely. In that
+    // mode the `transforms` argument may be NULL.
+    unsigned int extInstSlot = 0, extInstOff = 0; bool extInst = false;
+    (void)extInstSlot; (void)extInstOff;
+#if defined(GRAPHICS_API_VULKAN_14)
+    extern bool rlvkTakeNextInstanceBuffer(unsigned int *slot, unsigned int *byteOffset);
+    extern void rlvkSelectCurrentVertexBuffer(unsigned int slot, unsigned int byteOffset);
+    extInst = rlvkTakeNextInstanceBuffer(&extInstSlot, &extInstOff);
+#endif
 
     // Enable mesh VAO to attach new buffer
     rlEnableVertexArray(mesh.vaoId);
 
-    // This could alternatively use a static VBO and either glMapBuffer() or glBufferSubData()
-    // It isn't clear which would be reliably faster in all cases and on all platforms,
-    // anecdotally glMapBuffer() seems quite slow (syncs) while glBufferSubData() seems
-    // no faster, since all the transform matrices are transferred anyway
-    instancesVboId = rlLoadVertexBuffer(instanceTransform, instances*sizeof(float16), true);   // dynamic: created and discarded every call (backends may place static buffers in device memory)
+    if (!extInst)
+    {
+        // Create instances buffer
+        instanceTransform = (float16 *)RL_CALLOC(instances, sizeof(float16));
+
+        // Fill buffer with instances transformations as float16 arrays
+        for (int i = 0; i < instances; i++) instanceTransform[i] = MatrixToFloatV(transforms[i]);
+
+        // This could alternatively use a static VBO and either glMapBuffer() or glBufferSubData()
+        // It isn't clear which would be reliably faster in all cases and on all platforms,
+        // anecdotally glMapBuffer() seems quite slow (syncs) while glBufferSubData() seems
+        // no faster, since all the transform matrices are transferred anyway
+        instancesVboId = rlLoadVertexBuffer(instanceTransform, instances*sizeof(float16), true);   // dynamic: created and discarded every call (backends may place static buffers in device memory)
+    }
+#if defined(GRAPHICS_API_VULKAN_14)
+    else rlvkSelectCurrentVertexBuffer(extInstSlot, extInstOff);
+#endif
 
     // Instances transformation matrices are sent to shader attribute location: SHADER_LOC_VERTEX_INSTANCETRANSFORM
     if (material.shader.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] != -1)

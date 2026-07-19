@@ -276,6 +276,13 @@ RLVKAPI void rlvkGenTextureArrayMipmaps(unsigned int id); // CPU box-filter chai
 // uniforms need no bindings (auto-wrapped into a block at binding 15).
 RLVKAPI unsigned int rlvkLoadComputeProgram(const char *csCode); // GLSL compute source -> shader slot (0 on failure)
 RLVKAPI void rlvkHintFBODontCare(void); // next texture-mode pass is fully overwritten: skip the TBDR tile load
+// External instance buffers (GPU-cull plumbing): register a buffer slot whose
+// contents are ALREADY float16 instance transforms; the next DrawMeshInstanced
+// consumes it instead of converting+uploading its transforms argument (which
+// may then be NULL). One-shot. rlvkGetBufferMapped exposes a dynamic slot's
+// persistent mapping so the engine can write transforms in place.
+RLVKAPI void rlvkSetNextInstanceBuffer(unsigned int slot, unsigned int byteOffset);
+RLVKAPI void *rlvkGetBufferMapped(unsigned int slot);
 RLVKAPI bool rlvkComputeSupported(void);                          // true once the device is up (Vulkan always has compute)
 
 #if defined(__cplusplus)
@@ -905,6 +912,9 @@ static int rlvkDebugFlag(const char *name, int *cache)
 static int s_dbgSamplers = -1, s_dbgFbo = -1, s_dbgFlush = -1, s_dbgVao = -1, s_dbgPipe = -1;
 static ill s_memLocalBytes, s_memHostBytes; static int s_memAllocCount, s_vboCreateCount, s_vboReuseCount, s_dbgMem = -1;   // RLVK_MEM_REPORT accounting
 static bool s_fboDontCare = false; // one-shot: next FBO pass opens loadOp=DONT_CARE (rlvkHintFBODontCare)
+// External instance buffer one-shot (rlvkSetNextInstanceBuffer / DrawMeshInstanced patch).
+static u32 s_extInstSlot = 0, s_extInstOff = 0, s_extInstAttrOff = 0;
+static bool s_extInstPending = false;
 
 // GPU timestamp trace (RLVK_GPU_TRACE env): three timestamps per frame measure the GPU span
 // of scene rendering vs the present chain (resolve/flip blit + layout transitions), read back
@@ -3590,7 +3600,7 @@ void rlSetVertexAttribute(unsigned int idx, int compCount, int type, bool norm, 
         case 8:  a->boneWtSlot = vbo; a->boneWtOffset = (u32)offset;
                  if (rlvkDebugFlag("RLVK_DEBUG_VAO", &s_dbgVao)) TRACELOG(RL_LOG_WARNING, "VKDBG vao=%u boneWts vbo=%u", vao, vbo);
                  break;
-        case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = 0; }
+        case 9:  if (offset == 0) { a->instSlot = vbo; a->instOffset = s_extInstAttrOff; s_extInstAttrOff = 0; }
                  { static int s_dbgInst2 = -1;   // RLVK_DEBUG_INST: pairs with the draw-side log
                    if (rlvkDebugFlag("RLVK_DEBUG_INST", &s_dbgInst2))
                      TRACELOG(RL_LOG_WARNING, "VKDBG setattr9 vao=%u vbo=%u off=%d sz=%u", vao, vbo, offset, RLVK.bufferSlots[vbo].sizeBytes); }
@@ -5006,6 +5016,36 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 // Load shader program from already loaded shader ids
 // Compile a GLSL compute shader into a shader slot with a ready compute pipeline.
 void rlvkHintFBODontCare(void) { s_fboDontCare = true; }
+
+// --- External instance buffers (GPU-cull plumbing) --------------------------
+// One-shot registration consumed by the next DrawMeshInstanced (rmodels patch).
+// s_extInstAttrOff (statics near the top: rlSetVertexAttribute reads it) is
+// picked up when the instance attribute (location 9) is (re)declared for that
+// draw, so a shared buffer can serve many draws at different byte offsets —
+// the Phase-2 compute compaction layout.
+void rlvkSetNextInstanceBuffer(unsigned int slot, unsigned int byteOffset)
+{
+    s_extInstSlot = slot; s_extInstOff = byteOffset; s_extInstPending = true;
+}
+bool rlvkTakeNextInstanceBuffer(unsigned int *slot, unsigned int *byteOffset)
+{
+    if (!s_extInstPending) return false;
+    *slot = s_extInstSlot; *byteOffset = s_extInstOff;
+    s_extInstPending = false;
+    return true;
+}
+// Make `slot` the current VBO for the following rlSetVertexAttribute calls
+// (the external path skips rlLoadVertexBuffer, which normally sets it).
+void rlvkSelectCurrentVertexBuffer(unsigned int slot, unsigned int byteOffset)
+{
+    RLVK.State.currentVBO = slot;
+    s_extInstAttrOff = byteOffset;
+}
+void *rlvkGetBufferMapped(unsigned int slot)
+{
+    if (!slot || slot >= RLVK_MAX_BUFFER_SLOTS) return NULL;
+    return RLVK.bufferSlots[slot].mapped;
+}
 
 // See the shader contract at the declaration: explicit bindings for samplers (0..7)
 // and storage images (8..11); loose uniforms auto-block at RLVK_COMPUTE_UBO_BINDING.
