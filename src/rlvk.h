@@ -244,6 +244,9 @@
 #if defined(__APPLE__)
     // VK_KHR_portability_subset types (MoltenVK) live behind the beta guard
     #define VK_ENABLE_BETA_EXTENSIONS
+    // VK_EXT_metal_objects types (Metal-sidecar interop: MetalFX) live behind
+    // the Metal platform guard; in plain C the Metal ids are void* typedefs
+    #define VK_USE_PLATFORM_METAL_EXT
 #endif
 #include <vulkan/vulkan.h>
 
@@ -291,6 +294,17 @@ RLVKAPI void rlvkBindComputeSSBO(unsigned int idx, unsigned int bufferSlot);
 RLVKAPI void rlvkSetNextDrawIndirect(unsigned int bufferSlot, unsigned int byteOffset);
 RLVKAPI void rlvkComputeBarrierToDraw(void);
 RLVKAPI bool rlvkComputeSupported(void);                          // true once the device is up (Vulkan always has compute)
+// Metal interop (VK_EXT_metal_objects - MoltenVK is its reference implementation):
+// export the Metal objects underlying the Vulkan ones so a native-Metal sidecar
+// (MetalFX) can encode work on the SAME queue MoltenVK submits on (Metal executes
+// a queue's command buffers in commit order - ordering comes for free). All return
+// NULL/false when the extension is absent (non-Metal drivers). Texture export is
+// only valid for images CREATED with the export declaration: set RLVK_METAL_EXPORT=1
+// in the environment before the texture is loaded.
+RLVKAPI bool rlvkMetalObjectsAvailable(void);
+RLVKAPI void *rlvkGetMetalDevice(void);                // id<MTLDevice> as void*
+RLVKAPI void *rlvkGetMetalCommandQueue(void);          // id<MTLCommandQueue> of the graphics queue
+RLVKAPI void *rlvkGetMetalTexture(unsigned int texId); // id<MTLTexture> of a texture's VkImage (NULL unless RLVK_METAL_EXPORT)
 
 #if defined(__cplusplus)
 }
@@ -919,6 +933,14 @@ static int rlvkDebugFlag(const char *name, int *cache)
 static int s_dbgSamplers = -1, s_dbgFbo = -1, s_dbgFlush = -1, s_dbgVao = -1, s_dbgPipe = -1;
 static ill s_memLocalBytes, s_memHostBytes; static int s_memAllocCount, s_vboCreateCount, s_vboReuseCount, s_dbgMem = -1;   // RLVK_MEM_REPORT accounting
 static bool s_fboDontCare = false; // one-shot: next FBO pass opens loadOp=DONT_CARE (rlvkHintFBODontCare)
+// Metal-objects interop (VK_EXT_metal_objects, rlvkGetMetal*): resolved at device
+// init. Image export declarations are env-gated (RLVK_METAL_EXPORT=1, checked per
+// image create - rare path, plain getenv) because MoltenVK may pessimize exportable
+// textures; normal runs must be byte-identical to before this feature existed.
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+static bool s_metalObjectsEnabled = false;
+static PFN_vkExportMetalObjectsEXT s_vkExportMetalObjects = NULL;
+#endif
 // External instance buffer one-shot (rlvkSetNextInstanceBuffer / DrawMeshInstanced patch).
 static u32 s_extInstSlot = 0, s_extInstOff = 0, s_extInstAttrOff = 0;
 static bool s_extInstPending = false;
@@ -3866,6 +3888,15 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     RLVK_CHECK(vkCreateImage(RLVK.device,
         &(VkImageCreateInfo){
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+            // RLVK_METAL_EXPORT=1: declare MTLTexture export intent so the image is
+            // valid for vkExportMetalObjectsEXT (Metal sidecar / MetalFX probe)
+            .pNext = (s_metalObjectsEnabled && getenv("RLVK_METAL_EXPORT") != NULL)
+                ? &(VkExportMetalObjectCreateInfoEXT){
+                    VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+                    .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT }
+                : NULL,
+#endif
             .imageType     = VK_IMAGE_TYPE_2D,
             .format        = vkfmt,
             .extent        = { (u32)width, (u32)height, 1 },
@@ -5039,6 +5070,63 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 // Compile a GLSL compute shader into a shader slot with a ready compute pipeline.
 void rlvkHintFBODontCare(void) { s_fboDontCare = true; }
 
+// Metal-objects interop (VK_EXT_metal_objects): see the declarations block for the contract
+bool rlvkMetalObjectsAvailable(void)
+{
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+    return s_metalObjectsEnabled;
+#else
+    return false;
+#endif
+}
+
+void *rlvkGetMetalDevice(void)
+{
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+    if (!s_metalObjectsEnabled) return NULL;
+    VkExportMetalDeviceInfoEXT dev = { VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT };
+    VkExportMetalObjectsInfoEXT info = { VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &dev };
+    s_vkExportMetalObjects(RLVK.device, &info);
+    return (void *)dev.mtlDevice;
+#else
+    return NULL;
+#endif
+}
+
+void *rlvkGetMetalCommandQueue(void)
+{
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+    if (!s_metalObjectsEnabled) return NULL;
+    VkExportMetalCommandQueueInfoEXT q = { VK_STRUCTURE_TYPE_EXPORT_METAL_COMMAND_QUEUE_INFO_EXT,
+                                           NULL, .queue = RLVK.graphicsQueue };
+    VkExportMetalObjectsInfoEXT info = { VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &q };
+    s_vkExportMetalObjects(RLVK.device, &info);
+    return (void *)q.mtlCommandQueue;
+#else
+    return NULL;
+#endif
+}
+
+void *rlvkGetMetalTexture(unsigned int texId)
+{
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+    // Only images created under RLVK_METAL_EXPORT=1 carry the export declaration;
+    // exporting others is a spec violation, so refuse rather than trust the caller
+    if (!s_metalObjectsEnabled || getenv("RLVK_METAL_EXPORT") == NULL) return NULL;
+    if (texId == 0 || texId >= RLVK_MAX_TEXTURE_SLOTS) return NULL;
+    rlvkTextureSlot *t = &RLVK.textureSlots[texId];
+    if (!t->inUse || t->image == VK_NULL_HANDLE) return NULL;
+    VkExportMetalTextureInfoEXT tex = { VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT,
+                                        NULL, .image = t->image, .plane = VK_IMAGE_ASPECT_PLANE_0_BIT };
+    VkExportMetalObjectsInfoEXT info = { VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &tex };
+    s_vkExportMetalObjects(RLVK.device, &info);
+    return (void *)tex.mtlTexture;
+#else
+    (void)texId;
+    return NULL;
+#endif
+}
+
 // --- External instance buffers (GPU-cull plumbing) --------------------------
 // One-shot registration consumed by the next DrawMeshInstanced (rmodels patch).
 // s_extInstAttrOff (statics near the top: rlSetVertexAttribute reads it) is
@@ -5705,6 +5793,21 @@ static bool rlvkInitInstance(void)
             VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
             &(VkLayerSettingsCreateInfoEXT){
                 VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT,
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+                // VK_EXT_metal_objects: exporting the MTLDevice / MTLCommandQueue later
+                // (vkExportMetalObjectsEXT) requires declaring the intent at INSTANCE
+                // creation (spec-assigned location for device-level object export).
+                // Harmless when the device extension ends up absent: unknown pNext
+                // structs are ignored by spec.
+                .pNext = &(VkExportMetalObjectCreateInfoEXT){
+                    VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+                    &(VkExportMetalObjectCreateInfoEXT){
+                        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+                        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_COMMAND_QUEUE_BIT_EXT,
+                    },
+                    .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT,
+                },
+#endif
                 .settingCount = 1,
                 .pSettings    = &(VkLayerSettingEXT){
                     .pLayerName   = "VK_LAYER_KHRONOS_validation",
@@ -5807,7 +5910,7 @@ static bool rlvkPickPhysicalDevice(void)
 // Initialize the logical device with the required features and extensions
 static bool rlvkInitLogicalDevice(void)
 {
-    const char *deviceExtensions[RLVK_DEV_EXT_COUNT + 5] = {
+    const char *deviceExtensions[RLVK_DEV_EXT_COUNT + 6] = {
         [RLVK_DEV_EXT_DEPTH_CLIP_CONTROL] = VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
         [RLVK_DEV_EXT_SWAPCHAIN         ] = VK_KHR_SWAPCHAIN_EXTENSION_NAME,
         [RLVK_DEV_EXT_PUSH_DESCRIPTOR   ] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -5827,8 +5930,10 @@ static bool rlvkInitLogicalDevice(void)
         vkEnumerateDeviceExtensionProperties(RLVK.physicalDevice, NULL, &propCount, props);
         bool hasPriority = false, hasPageable = false, hasGpl = false, hasPipelineLibrary = false;
         bool hasLineRasterKHR = false, hasDivisorKHR = false, hasPortabilitySubset = false;
+        bool hasMetalObjects = false;
         for (u32 i = 0; i < propCount; i++)
         {
+            if (strcmp(props[i].extensionName, "VK_EXT_metal_objects") == 0) hasMetalObjects = true;
             if (strcmp(props[i].extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) == 0) hasPriority = true;
             if (strcmp(props[i].extensionName, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) == 0) hasPageable = true;
             if (strcmp(props[i].extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) == 0) hasGpl = true;
@@ -5858,6 +5963,13 @@ static bool rlvkInitLogicalDevice(void)
         RLVK.Caps.memoryPriority = hasPriority;
         RLVK.Caps.pageableMemory = (hasPriority && hasPageable);
         RLVK.Caps.graphicsPipelineLibrary = (hasGpl && hasPipelineLibrary);
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+        // OPTIONAL: Metal-objects interop (MoltenVK) - enables the rlvkGetMetal* exports
+        if (hasMetalObjects) deviceExtensions[deviceExtensionCount++] = VK_EXT_METAL_OBJECTS_EXTENSION_NAME;
+        s_metalObjectsEnabled = hasMetalObjects;
+#else
+        (void)hasMetalObjects;
+#endif
     }
 
     // REQUIRED support precheck: vkCreateDevice fails wholesale on any unsupported request
@@ -6021,6 +6133,13 @@ static bool rlvkInitLogicalDevice(void)
     if (_cdResult != VK_SUCCESS) { TRACELOG(RL_LOG_FATAL, "RLVK: vkCreateDevice failed VkResult=%d", (int)_cdResult); return false; }
     vkGetDeviceQueue(RLVK.device, RLVK.graphicsFamily, 0, &RLVK.graphicsQueue);
     vkGetDeviceQueue(RLVK.device, RLVK.transferFamily, 0, &RLVK.transferQueue);
+#if defined(VK_USE_PLATFORM_METAL_EXT)
+    if (s_metalObjectsEnabled)
+    {
+        s_vkExportMetalObjects = (PFN_vkExportMetalObjectsEXT)vkGetDeviceProcAddr(RLVK.device, "vkExportMetalObjectsEXT");
+        if (s_vkExportMetalObjects == NULL) s_metalObjectsEnabled = false;
+    }
+#endif
     return true;
 }
 
