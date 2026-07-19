@@ -275,6 +275,7 @@ RLVKAPI void rlvkGenTextureArrayMipmaps(unsigned int id); // CPU box-filter chai
 // auto-binding numbers both kinds from 0 and would collide them). Loose non-opaque
 // uniforms need no bindings (auto-wrapped into a block at binding 15).
 RLVKAPI unsigned int rlvkLoadComputeProgram(const char *csCode); // GLSL compute source -> shader slot (0 on failure)
+RLVKAPI void rlvkHintFBODontCare(void); // next texture-mode pass is fully overwritten: skip the TBDR tile load
 RLVKAPI bool rlvkComputeSupported(void);                          // true once the device is up (Vulkan always has compute)
 
 #if defined(__cplusplus)
@@ -903,6 +904,7 @@ static int rlvkDebugFlag(const char *name, int *cache)
 }
 static int s_dbgSamplers = -1, s_dbgFbo = -1, s_dbgFlush = -1, s_dbgVao = -1, s_dbgPipe = -1;
 static ill s_memLocalBytes, s_memHostBytes; static int s_memAllocCount, s_vboCreateCount, s_vboReuseCount, s_dbgMem = -1;   // RLVK_MEM_REPORT accounting
+static bool s_fboDontCare = false; // one-shot: next FBO pass opens loadOp=DONT_CARE (rlvkHintFBODontCare)
 
 // GPU timestamp trace (RLVK_GPU_TRACE env): three timestamps per frame measure the GPU span
 // of scene rendering vs the present chain (resolve/flip blit + layout transitions), read back
@@ -2210,6 +2212,12 @@ void rlEnableFramebuffer(unsigned int id)
     // GL semantics: framebuffer content persists across binds -> loadOp LOAD (ClearBackground
     // inside the texture mode clears explicitly). Depth-only framebuffers (shadowmaps) have no
     // color attachment at all; depth must be STORED so it can be sampled afterwards.
+    // EXCEPTION: rlvkHintFBODontCare() (one-shot, consumed here) marks the NEXT texture-mode
+    // pass as fully-overwritten — the engine knows its post ping-pong targets are covered by a
+    // fullscreen quad, so the TBDR tile load of last frame's contents is pure wasted bandwidth
+    // (DONT_CARE skips it; stores are unchanged).
+    VkAttachmentLoadOp fboLoad = s_fboDontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                               : VK_ATTACHMENT_LOAD_OP_LOAD;
     int fbW = color ? color->width : depth->width;
     int fbH = color ? color->height : depth->height;
     VkRenderingAttachmentInfo colorInfos[8];
@@ -2218,7 +2226,7 @@ void rlEnableFramebuffer(unsigned int id)
             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView   = colors[c]->view,
             .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .loadOp      = fboLoad,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         };
     vk.CmdBeginRendering(cmdBuffer, &(VkRenderingInfo){
@@ -2235,10 +2243,12 @@ void rlEnableFramebuffer(unsigned int id)
             // binds - a shadow ATLAS is bound once per cascade tile and a clear-on-bind
             // erases every tile but the last. rlClearScreenBuffers/ClearBackground
             // performs the explicit clear (vkCmdClearAttachments), same as color.
-            .loadOp      = VK_ATTACHMENT_LOAD_OP_LOAD,
+            // (DONT_CARE hint applies here too: hinted passes never read their depth.)
+            .loadOp      = fboLoad,
             .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
         } : NULL,
     });
+    s_fboDontCare = false; // one-shot: consumed by this pass
     RLVK.scope.fbSlot = id;
     RLVK.scope.width  = (u32)fbW;
     RLVK.scope.height = (u32)fbH;
@@ -4995,6 +5005,8 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 
 // Load shader program from already loaded shader ids
 // Compile a GLSL compute shader into a shader slot with a ready compute pipeline.
+void rlvkHintFBODontCare(void) { s_fboDontCare = true; }
+
 // See the shader contract at the declaration: explicit bindings for samplers (0..7)
 // and storage images (8..11); loose uniforms auto-block at RLVK_COMPUTE_UBO_BINDING.
 // The block staging reuses the slot's FS fields (fsStage/fsBlockSize/fsOffset), so
