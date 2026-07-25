@@ -303,6 +303,16 @@ RLVKAPI bool rlvkComputeSupported(void);                          // true once t
 // called inside an active FBO pass (BeginTextureMode); coords are framebuffer
 // pixels matching rlViewport. No-op outside a frame.
 RLVKAPI void rlvkClearRect(int x, int y, int w, int h);
+// Per-frame bump-arena telemetry + pre-sizing (uniform snapshots, batch flushes,
+// texture staging all bump the same arena). The arena self-grows ONE FRAME LATE:
+// the frame that outgrew it draws with STALE uniforms ("UBO push skipped"), so a
+// caller that persisted last run's peak can pre-size at startup and skip the
+// warmup window entirely. Peak is the high-water per-frame DEMAND (bytes,
+// includes demand beyond capacity); skips counts UBO pushes dropped since launch.
+RLVKAPI unsigned int rlvkGetArenaSize(void);       // current capacity of one frame arena (bytes)
+RLVKAPI unsigned int rlvkGetArenaPeak(void);       // high-water per-frame demand since launch (bytes)
+RLVKAPI unsigned int rlvkGetArenaPushSkips(void);  // UBO pushes skipped (arena full) since launch
+RLVKAPI void rlvkPresizeArena(unsigned int bytes); // grow every frame arena to >= bytes now (no-op if smaller)
 // Turn a depth texture's sampler into a DEPTH COMPARISON sampler (GLSL
 // sampler2DShadow): the hardware does the depth test AND 2x2 bilinear filters
 // the 0/1 result in one fetch (hardware PCF). compareOp = LESS_OR_EQUAL,
@@ -864,6 +874,8 @@ typedef struct rlvkData {
     rlvkBatchBackingBuffer  arena       [RLVK_FRAME_INDEX_COUNT];   // per-frame bump arena for flush data
     VkDeviceSize            arenaOffset [RLVK_FRAME_INDEX_COUNT];   // reset each frame in rlvkBeginFrame
     VkDeviceSize            arenaWanted [RLVK_FRAME_INDEX_COUNT];   // total bytes the frame demanded (grow arena when it exceeds capacity)
+    VkDeviceSize            arenaPeak;                              // high-water per-frame demand since launch (rlvkGetArenaPeak)
+    u32                     uboPushSkips;                           // UBO pushes dropped because the arena was full (stale-uniform draws)
     VkCommandPool           cmdPools    [RLVK_FRAME_INDEX_COUNT];
     VkCommandBuffer         cmdBuffers     [RLVK_FRAME_INDEX_COUNT];
 
@@ -1850,6 +1862,7 @@ static void rlvkBindShaderUbos(VkCommandBuffer cmdBuffer, rlvkShaderSlot *shader
         {
             // Cannot drain here (this draw's binds would be lost): request growth, skip the push
             RLVK.arenaWanted[frameIndex] += size + 256;   // demand grows even when the push is skipped
+            RLVK.uboPushSkips++;
             // A skipped push = this draw renders with the PREVIOUS uniform snapshot —
             // silent visual corruption. Normal only while the arena warms up at load,
             // so warn per-frame-bucket rather than globally (a global cap once hid
@@ -6090,6 +6103,7 @@ void rlComputeShaderDispatch(unsigned int gx, unsigned int gy, unsigned int gz)
         else {
             // Throttle: this can fire every dispatch when the arena is under pressure,
             // flooding the log (and back-pressuring stderr). Cap it like the graphics site.
+            RLVK.uboPushSkips++;
             static u64 lastWarnFrame = ~0ull; static int warns = 0;
             if (RLVK.frameCounter != lastWarnFrame && warns++ < 16) {
                 lastWarnFrame = RLVK.frameCounter;
@@ -7544,6 +7558,26 @@ static void rlvkDestroyBatchBacking(rlvkBatchBackingBuffer *b)
     memset(b, 0, sizeof(*b));
 }
 
+// --- Arena telemetry + pre-sizing (declared at the top with the other RLVKAPI extensions) ---
+unsigned int rlvkGetArenaSize(void)      { return RLVK.arena[0].sizeBytes; }
+unsigned int rlvkGetArenaPeak(void)      { return (unsigned int)RLVK.arenaPeak; }
+unsigned int rlvkGetArenaPushSkips(void) { return RLVK.uboPushSkips; }
+void rlvkPresizeArena(unsigned int bytes)
+{
+    if (bytes > 64u*1024u*1024u) bytes = 64u*1024u*1024u;   // sanity: a corrupt pref must not eat VRAM
+    for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
+    {
+        rlvkBatchBackingBuffer *a = &RLVK.arena[i];
+        if (!a->buffer || a->sizeBytes >= bytes) continue;   // not created yet / already big enough
+        // Same recreate the frame-boundary grow uses (168 bytes per batch element);
+        // defer-destroy in case a frame is already in flight at call time.
+        int elems = (int)(bytes/168) + 64;
+        rlvkDeferDestroy(a->buffer, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, a->memory, VK_NULL_HANDLE);
+        if (rlvkCreateBatchBacking(elems, a) && i == 0)
+            TRACELOG(RL_LOG_INFO, "RLVK: frame arenas pre-sized to %u bytes", a->sizeBytes);
+    }
+}
+
 static u32 rlvkFindMemoryType(u32 typeBits, VkMemoryPropertyFlags wanted)
 {
     VkPhysicalDeviceMemoryProperties props;
@@ -8045,6 +8079,7 @@ static void rlvkBeginFrame(void)
             }
         }
     }
+    if (RLVK.arenaWanted[frameIndex] > RLVK.arenaPeak) RLVK.arenaPeak = RLVK.arenaWanted[frameIndex];
     // Grow this frame's bump arena when its last use ran out (mid-frame drains recorded the
     // demanded size): 168 bytes per batch element, 2x headroom so growth converges in one step
     if (RLVK.arenaWanted[frameIndex] > RLVK.arena[frameIndex].sizeBytes)
