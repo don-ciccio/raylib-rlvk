@@ -7715,6 +7715,9 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
     // FIFO is always supported and is vsync-locked (caps the frame rate to the display refresh).
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     // RLVK_NO_VSYNC=1: uncapped presentation at runtime (benchmarking without a rebuild);
+    // brush drives this from tools/bench_ab.py, which forces it for every A/B:
+    // under FIFO every frame time floors at the refresh interval and a change
+    // cheaper than the headroom reads as a confident 0.0%.
     // PERFORMANCE_CAPTURE builds keep their compile-time selection.
 #if defined(PERFORMANCE_CAPTURE)
     if (true)
