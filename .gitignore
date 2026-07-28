@@ -139,3 +139,7 @@ src/*protocol.h
 src/*protocol-code.h
 src/*protocol-code.c
 .claude/settings.local.json
+
+# local build/test artifacts
+*.pipelinecache
+examples/shaders/instancing_vk.png
