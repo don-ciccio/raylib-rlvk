@@ -7713,6 +7713,7 @@ void rlvkAttachSurface(VkSurfaceKHR surface)
     RLVK.swapchainExtent = extent;
 
     // FIFO is always supported and is vsync-locked (caps the frame rate to the display refresh).
+    // Measured on brush: this floor is why an SSAO A/B read 0.0% at avg=16.6ms.
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     // RLVK_NO_VSYNC=1: uncapped presentation at runtime (benchmarking without a rebuild);
     // brush drives this from tools/bench_ab.py, which forces it for every A/B:
