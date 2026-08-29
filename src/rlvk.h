@@ -4030,11 +4030,13 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     if (hasColor)  vertexLayout |= RLVK_VLAYOUT_MESH_COLOR;
     if (wantInst)       vertexLayout |= RLVK_VLAYOUT_MESH_INSTANCED;
     else if (wantBones) vertexLayout |= realBones? RLVK_VLAYOUT_MESH_BONES : RLVK_VLAYOUT_MESH_BONES_DUMMY;
-    else
-    {
-        if (wantUV2) vertexLayout |= RLVK_VLAYOUT_MESH_UV2;
-        if (wantTan) vertexLayout |= RLVK_VLAYOUT_MESH_TANGENT;
-    }
+    // uv2/tangent are INDEPENDENT of instancing/bones since the fixed-binding
+    // plan (4=uv2 5=tangent 6/7=bones 8=instance, dummies from 9). The old
+    // sequential-from-4 scheme made them mutually exclusive, which silently
+    // fed instanced draws the dummy tangent (flat normal mapping on batched
+    // props) and dummy UV1 (trim kits).
+    if (wantUV2) vertexLayout |= RLVK_VLAYOUT_MESH_UV2;
+    if (wantTan) vertexLayout |= RLVK_VLAYOUT_MESH_TANGENT;
 
     // Binding-state dedup: when this draw binds exactly what the previous mesh draw did, only
     // push-constants/uniforms and the draw itself run (thousands of DrawModel of one mesh);
@@ -4089,13 +4091,28 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
         if (!sameBinding) rlvkPushTexture(cmdBuffer, 0, rlvkTexSlot);
     }
 
-    // Optional texcoord2 / tangent streams at sequential bindings from 4 (layout baked)
-    if (!sameBinding && !wantInst && !wantBones && (wantUV2 || wantTan))
+    // Optional texcoord2 / tangent streams at FIXED bindings 4 / 5. No longer
+    // gated on !wantInst/!wantBones: with the fixed-binding plan they coexist
+    // with the bone streams (6/7) and the instance matrix (8) — this is what
+    // gives batched trim-kit pieces real UV1 and instanced props real tangents.
+    if (!sameBinding && (wantUV2 || wantTan))
     {
-        VkBuffer    extraBufs[2]; VkDeviceSize extraOffs[2]; u32 extraCount = 0;
-        if (wantUV2) { extraBufs[extraCount] = RLVK.bufferSlots[a->uv2Slot].buffer;     extraOffs[extraCount] = a->uv2Offset;     extraCount++; }
-        if (wantTan) { extraBufs[extraCount] = RLVK.bufferSlots[a->tangentSlot].buffer; extraOffs[extraCount] = a->tangentOffset; extraCount++; }
-        vkCmdBindVertexBuffers(cmdBuffer, 4, extraCount, extraBufs, extraOffs);
+        if (wantUV2 && wantTan)
+        {
+            vkCmdBindVertexBuffers(cmdBuffer, 4, 2,
+                (VkBuffer[]){ RLVK.bufferSlots[a->uv2Slot].buffer, RLVK.bufferSlots[a->tangentSlot].buffer },
+                (VkDeviceSize[]){ a->uv2Offset, a->tangentOffset });
+        }
+        else if (wantUV2)
+        {
+            vkCmdBindVertexBuffers(cmdBuffer, 4, 1,
+                (VkBuffer[]){ RLVK.bufferSlots[a->uv2Slot].buffer }, (VkDeviceSize[]){ a->uv2Offset });
+        }
+        else
+        {
+            vkCmdBindVertexBuffers(cmdBuffer, 5, 1,
+                (VkBuffer[]){ RLVK.bufferSlots[a->tangentSlot].buffer }, (VkDeviceSize[]){ a->tangentOffset });
+        }
     }
 
     // GPU skinning: bone id/weight streams whenever the shader consumes them; meshes without bone
@@ -4104,17 +4121,17 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     if (!sameBinding && !wantInst && wantBones)
     {
         if (rlvkDebugFlag("RLVK_DEBUG_VAO", &s_dbgVao)) TRACELOG(RL_LOG_WARNING, "VKDBG draw vao=%u realBones=%d idSlot=%u wtSlot=%u", RLVK.State.currentVAO, (int)realBones, a->boneIdSlot, a->boneWtSlot);
-        vkCmdBindVertexBuffers(cmdBuffer, 4, 2,
+        vkCmdBindVertexBuffers(cmdBuffer, 6, 2,
             (VkBuffer[]){ realBones ? RLVK.bufferSlots[a->boneIdSlot].buffer : dummy,
                           realBones ? RLVK.bufferSlots[a->boneWtSlot].buffer : dummy },
             (VkDeviceSize[]){ realBones ? (VkDeviceSize)a->boneIdOffset : 24,
                               realBones ? (VkDeviceSize)a->boneWtOffset : 28 });
     }
 
-    // mat4 instanceTransform stream at binding 4 (offset can vary per draw: not dedup-gated)
+    // mat4 instanceTransform stream at binding 8 (offset can vary per draw: not dedup-gated)
     if (wantInst)
     {
-        vkCmdBindVertexBuffers(cmdBuffer, 4, 1,
+        vkCmdBindVertexBuffers(cmdBuffer, 8, 1,
             (VkBuffer[]){ RLVK.bufferSlots[a->instSlot].buffer }, (VkDeviceSize[]){ a->instOffset });
         // RLVK_DEBUG_INST=1: log every instanced draw's buffer slot + first
         // matrix (host-visible). A draw whose slot is unmapped/static or whose
@@ -4124,6 +4141,9 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
         if (rlvkDebugFlag("RLVK_DEBUG_INST", &s_dbgInst))
         {
             const f32 *m = (const f32 *)RLVK.bufferSlots[a->instSlot].mapped;
+            TRACELOG(RL_LOG_WARNING, "VKDBG inst uv2: uv2Slot=%u tanSlot=%u layout=0x%X locTC2=%d wantUV2=%d sameBinding=%d",
+                     a->uv2Slot, a->tangentSlot, (unsigned)vertexLayout,
+                     shader->attribLocs[RLVK_ATTRIB_TEXCOORD2], (int)wantUV2, (int)sameBinding);
             TRACELOG(RL_LOG_WARNING, "VKDBG inst draw: slot=%u sz=%u n=%d t0=(%.1f %.1f %.1f) c0=(%.2f %.2f %.2f %.2f)",
                      a->instSlot, RLVK.bufferSlots[a->instSlot].sizeBytes, instances,
                      m ? m[12] : -999.0f, m ? m[13] : -999.0f, m ? m[14] : -999.0f,
@@ -7015,19 +7035,17 @@ static unsigned int rlvkLayoutCoverage(unsigned short vertexLayout, u32 *firstFr
                            (1u << RLVK_ATTRIB_NORMAL) | (1u << RLVK_ATTRIB_COLOR);
     if (vertexLayout == RLVK_VLAYOUT_BATCH) { *firstFreeBinding = 4; return covered; }
 
-    u32 next = 4;
-    if (vertexLayout & RLVK_VLAYOUT_MESH_INSTANCED) { covered |= (1u << RLVK_ATTRIB_INSTANCE_TX); next = 5; }
-    else if (vertexLayout & (RLVK_VLAYOUT_MESH_BONES | RLVK_VLAYOUT_MESH_BONES_DUMMY))
-    {
+    // Fixed-binding plan: 4=uv2, 5=tangent, 6/7=bones, 8=instance. Dummy
+    // broadcasts always start at 9 — a constant base cannot desync from the
+    // builder no matter which streams a layout carries (bindings need not be
+    // contiguous in Vulkan; 9 + up to 5 dummies stays under the spec-minimum
+    // 16 vertex input bindings).
+    if (vertexLayout & RLVK_VLAYOUT_MESH_UV2)       covered |= (1u << RLVK_ATTRIB_TEXCOORD2);
+    if (vertexLayout & RLVK_VLAYOUT_MESH_TANGENT)   covered |= (1u << RLVK_ATTRIB_TANGENT);
+    if (vertexLayout & (RLVK_VLAYOUT_MESH_BONES | RLVK_VLAYOUT_MESH_BONES_DUMMY))
         covered |= (1u << RLVK_ATTRIB_BONEIDS) | (1u << RLVK_ATTRIB_BONEWEIGHTS);
-        next = 6;
-    }
-    else
-    {
-        if (vertexLayout & RLVK_VLAYOUT_MESH_UV2)     { covered |= (1u << RLVK_ATTRIB_TEXCOORD2); next++; }
-        if (vertexLayout & RLVK_VLAYOUT_MESH_TANGENT) { covered |= (1u << RLVK_ATTRIB_TANGENT);   next++; }
-    }
-    *firstFreeBinding = next;
+    if (vertexLayout & RLVK_VLAYOUT_MESH_INSTANCED) covered |= (1u << RLVK_ATTRIB_INSTANCE_TX);
+    *firstFreeBinding = 9;
     return covered;
 }
 
@@ -7112,45 +7130,46 @@ static void rlvkBuildVertexInput(const rlvkPipelineKey *key,
     if (shader->attribLocs[RLVK_ATTRIB_NORMAL]   >= 0) attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_NORMAL],   .binding = 2, .format = VK_FORMAT_R32G32B32_SFLOAT };
     if (shader->attribLocs[RLVK_ATTRIB_COLOR]    >= 0) attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_COLOR],    .binding = 3, .format = VK_FORMAT_R8G8B8A8_UNORM };
 
-    // Sequential extra bindings, same assignment order as the dynamic path
-    u32 nextBinding = 4;
+    // FIXED extra bindings (4=uv2 5=tangent 6/7=bones 8=instance) so every
+    // combination coexists — the old sequential-from-4 plan overlapped them
+    // and forced instanced/skinned draws onto dummy uv2/tangent broadcasts.
     if (key->vertexLayout & RLVK_VLAYOUT_MESH_UV2)
     {
-        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = nextBinding, .stride = 2*sizeof(f32), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
-        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_TEXCOORD2], .binding = nextBinding, .format = VK_FORMAT_R32G32_SFLOAT };
-        (*bindCount)++; nextBinding++;
+        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 4, .stride = 2*sizeof(f32), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
+        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_TEXCOORD2], .binding = 4, .format = VK_FORMAT_R32G32_SFLOAT };
+        (*bindCount)++;
     }
     if (key->vertexLayout & RLVK_VLAYOUT_MESH_TANGENT)
     {
-        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = nextBinding, .stride = 4*sizeof(f32), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
-        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_TANGENT], .binding = nextBinding, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
-        (*bindCount)++; nextBinding++;
+        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 5, .stride = 4*sizeof(f32), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX };
+        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_TANGENT], .binding = 5, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
+        (*bindCount)++;
     }
     if (key->vertexLayout & (RLVK_VLAYOUT_MESH_BONES | RLVK_VLAYOUT_MESH_BONES_DUMMY))
     {
         // Real bone streams, or divisor-0 dummy broadcasts of GL's attribute defaults
         bool realBones = (key->vertexLayout & RLVK_VLAYOUT_MESH_BONES) != 0;
-        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 4, .stride = realBones? 4u : 0u,
+        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 6, .stride = realBones? 4u : 0u,
                                                                .inputRate = realBones? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE };
-        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_BONEIDS], .binding = 4, .format = VK_FORMAT_R8G8B8A8_USCALED };
+        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_BONEIDS], .binding = 6, .format = VK_FORMAT_R8G8B8A8_USCALED };
         (*bindCount)++;
-        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 5, .stride = realBones? 4*(u32)sizeof(f32) : 0u,
+        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 7, .stride = realBones? 4*(u32)sizeof(f32) : 0u,
                                                                .inputRate = realBones? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE };
-        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_BONEWEIGHTS], .binding = 5, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
+        attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = (u32)shader->attribLocs[RLVK_ATTRIB_BONEWEIGHTS], .binding = 7, .format = VK_FORMAT_R32G32B32A32_SFLOAT };
         (*bindCount)++;
         if (!realBones)
         {
-            divisors[(*divisorCount)++] = (VkVertexInputBindingDivisorDescription){ .binding = 4, .divisor = 0 };
-            divisors[(*divisorCount)++] = (VkVertexInputBindingDivisorDescription){ .binding = 5, .divisor = 0 };
+            divisors[(*divisorCount)++] = (VkVertexInputBindingDivisorDescription){ .binding = 6, .divisor = 0 };
+            divisors[(*divisorCount)++] = (VkVertexInputBindingDivisorDescription){ .binding = 7, .divisor = 0 };
         }
     }
     if (key->vertexLayout & RLVK_VLAYOUT_MESH_INSTANCED)
     {
         // mat4 instanceTransform: four vec4 columns at consecutive locations, instance rate
         u32 base = (u32)shader->attribLocs[RLVK_ATTRIB_INSTANCE_TX];
-        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 4, .stride = 16*sizeof(f32), .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE };
+        binds[*bindCount] = (VkVertexInputBindingDescription){ .binding = 8, .stride = 16*sizeof(f32), .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE };
         for (u32 c = 0; c < 4; c++)
-            attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = base + c, .binding = 4, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = c*4*sizeof(f32) };
+            attrs[(*attrCount)++] = (VkVertexInputAttributeDescription){ .location = base + c, .binding = 8, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = c*4*sizeof(f32) };
         (*bindCount)++;
     }
 
