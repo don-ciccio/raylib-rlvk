@@ -4387,7 +4387,27 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
     // sources (a per-material cook choice). RLVK_NO_MIPS=1 forces the old single-mip path.
     bool genMips = (levels > 1) && (format < RL_PIXELFORMAT_COMPRESSED_DXT1_RGB)
                    && (data != NULL) && (getenv("RLVK_NO_MIPS") == NULL);
-    if (!genMips) levels = 1;
+    // BC1/BC3 chains (cooked .ctex carry every level): upload them as they are, one
+    // host image copy per level - the path the base level already uses, NOT the
+    // buffer copy that mis-sizes non-base rows. The chain stops at the last level
+    // whose sides are both whole blocks (>= 4 texels, multiple of 4), so no copy
+    // ever has a sub-block extent; sampling past it clamps to that level, which at
+    // 4x4 is already one average colour. RLVK_NO_BC_MIPS=1 restores single-mip.
+    bool bcFormat = (format >= RL_PIXELFORMAT_COMPRESSED_DXT1_RGB) &&
+                    (format <= RL_PIXELFORMAT_COMPRESSED_DXT5_RGBA);
+    bool bcChain = (levels > 1) && bcFormat && (data != NULL) &&
+                   (width % 4 == 0) && (height % 4 == 0) && (getenv("RLVK_NO_BC_MIPS") == NULL);
+    if (bcChain)
+    {
+        u32 bcLevels = 1, lw = (u32)width, lh = (u32)height;
+        while ((bcLevels < levels) && (lw/2 >= 4) && (lh/2 >= 4) && ((lw/2) % 4 == 0) && ((lh/2) % 4 == 0))
+        {
+            lw /= 2; lh /= 2; bcLevels++;
+        }
+        levels = bcLevels;
+        bcChain = (levels > 1);
+    }
+    if (!genMips && !bcChain) levels = 1;
     t->mipCount = levels;
 
     // Device-local image, sampled + host-transfer (VK_EXT_host_image_copy: no staging buffer)
@@ -4453,6 +4473,47 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
                     .imageExtent      = { (u32)width, (u32)height, 1 },
                 },
             });
+    }
+    else if (uploadData != NULL && bcChain)
+    {
+        // Block-compressed chain: every level is a tightly packed run of 4x4 blocks
+        // (8 bytes BC1, 16 bytes BC3), laid out level after level exactly as the cook
+        // wrote it. All uploaded levels are whole blocks (see bcChain above).
+        // The Apple driver prints "Texture read/write assertion failed: bytes_per_row
+        // >= used_bytes_per_row" for these copies, as it already did for every BC base
+        // level; explicit memoryRowLength/ImageHeight do not change it, and the
+        // levels sample correctly (verified on the Forum: distant paving filtered,
+        // no corrupt levels). Non-fatal driver noise, not a failed copy.
+        vk.TransitionImageLayoutEXT(RLVK.device, 1,
+            &(VkHostImageLayoutTransitionInfoEXT){
+                VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+                .image            = t->image,
+                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1 },
+            });
+        size_t blockBytes = ((format == RL_PIXELFORMAT_COMPRESSED_DXT1_RGB) ||
+                             (format == RL_PIXELFORMAT_COMPRESSED_DXT1_RGBA)) ? 8 : 16;
+        size_t offset = 0;
+        u32 lw = (u32)width, lh = (u32)height;
+        for (u32 i = 0; i < levels; i++)
+        {
+            vk.CopyMemoryToImageEXT(RLVK.device,
+                &(VkCopyMemoryToImageInfoEXT){
+                    VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                    .dstImage       = t->image,
+                    .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    .regionCount    = 1,
+                    .pRegions       = &(VkMemoryToImageCopyEXT){
+                        VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                        .pHostPointer     = (const unsigned char *)uploadData + offset,
+                        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1 },
+                        .imageExtent      = { lw, lh, 1 },
+                    },
+                });
+            offset += (size_t)(lw/4)*(lh/4)*blockBytes;
+            lw /= 2; lh /= 2;
+        }
     }
     else if (uploadData != NULL)
     {
