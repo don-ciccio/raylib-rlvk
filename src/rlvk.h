@@ -338,6 +338,26 @@ RLVKAPI void *rlvkGetMetalTexture(unsigned int texId); // id<MTLTexture> of a te
 // order. ONE split per frame; false = no frame active / already split.
 RLVKAPI bool rlvkSplitFrame(void);
 
+// Per-pass GPU timing (timestamp queries; off until enabled, a disabled mark is one
+// branch). rlvkGpuMark(label) opens a GPU-timeline segment that runs until the next
+// mark or the frame's present, so a frame's segments add up to its whole GPU span
+// (the first segment, "frame start", is everything recorded before the first mark).
+// `label` is stored BY POINTER: pass a string literal.
+//   PLACE MARKS BETWEEN PASSES. Apple GPUs can only take a timestamp at an encoder
+//   boundary, so MoltenVK resolves a mark recorded inside a render pass at that
+//   pass's end, not at the mark.
+// Mid-frame submits (rlvkFlushFrame / rlvkSplitFrame) get their own segment,
+// "(mid-frame submit)", so the GPU idle gap they open (and any Metal work committed
+// between the halves, e.g. a MetalFX scaler) is not charged to the pass around it.
+// Collect returns per-label averages in ms PER FRAME over the frames harvested since
+// the last call, in pipeline order, plus the average start-to-present span (equal to
+// the segment sum unless stamps came back out of order), then resets the averages.
+// Results lag two frames (harvested when a frame slot's fence is reused).
+RLVKAPI void rlvkGpuTimingEnable(bool enable);
+RLVKAPI void rlvkGpuMark(const char *label);
+RLVKAPI int  rlvkGpuTimingCollect(const char **labels, double *msPerFrame, int max,
+                                  int *frames, double *spanMs);
+
 #if defined(__cplusplus)
 }
 #endif
@@ -1029,6 +1049,101 @@ static int         s_dbgGpu = -1;
 static f32         s_gpuPeriod;      // nanoseconds per timestamp tick
 static f64         s_gpuScene, s_gpuPresent;
 static int         s_gpuFrames;
+
+// Per-pass GPU timing (rlvkGpuTimingEnable / rlvkGpuMark / rlvkGpuTimingCollect).
+// Each frame slot owns RLVK_GPU_MARKS consecutive queries: stamp 0 = frame start,
+// then one per mark, then "present", then the frame-end stamp (label NULL). The
+// label of stamp i names the segment from stamp i to stamp i+1.
+#define RLVK_GPU_MARKS  64
+#define RLVK_GPU_LABELS 48
+static bool        s_markEnabled = false;
+static VkQueryPool s_markPool = VK_NULL_HANDLE;
+static f32         s_markPeriod;                                   // ns per tick
+static const char *s_markLabel[RLVK_FRAME_INDEX_COUNT][RLVK_GPU_MARKS];
+static int         s_markCount[RLVK_FRAME_INDEX_COUNT];
+static bool        s_markOverflowWarned = false;
+static const char *s_accLabel[RLVK_GPU_LABELS];                    // pipeline order
+static f64         s_accMs[RLVK_GPU_LABELS];
+static int         s_accCount = 0, s_accFrames = 0;
+static f64         s_accSpan = 0.0;
+
+// Record one stamp into `cmd` for the current frame slot. `reserve` = stamps that
+// must still fit after this one (engine marks keep room for "present" + the end).
+static void rlvkMarkWrite(VkCommandBuffer cmd, const char *label, int reserve)
+{
+    u32 slot = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    int n = s_markCount[slot];
+    if (n + reserve >= RLVK_GPU_MARKS)
+    {
+        if (!s_markOverflowWarned)
+        {
+            s_markOverflowWarned = true;
+            TRACELOG(RL_LOG_WARNING, "RLVK: GPU timing: more than %d marks in one frame - extra marks ignored", RLVK_GPU_MARKS - 3);
+        }
+        return;
+    }
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_markPool, slot*RLVK_GPU_MARKS + (u32)n);
+    s_markLabel[slot][n] = label;
+    s_markCount[slot] = n + 1;
+}
+
+// True while the current frame slot is collecting stamps.
+static bool rlvkMarkActive(void)
+{
+    return s_markEnabled && (s_markPool != VK_NULL_HANDLE) && RLVK.frameActive &&
+           (s_markCount[RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT] > 0);
+}
+
+// Mid-frame submit: label the gap, and return the interrupted segment's label so
+// recording can resume it afterwards (rlvkMarkResume). NULL when not timing.
+static const char *rlvkMarkSuspend(VkCommandBuffer cmd)
+{
+    if (!rlvkMarkActive()) return NULL;
+    u32 slot = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
+    const char *interrupted = s_markLabel[slot][s_markCount[slot] - 1];
+    rlvkMarkWrite(cmd, "(mid-frame submit)", 3);
+    return interrupted;
+}
+static void rlvkMarkResume(VkCommandBuffer cmd, const char *interrupted)
+{
+    if (interrupted != NULL && rlvkMarkActive()) rlvkMarkWrite(cmd, interrupted, 2);
+}
+
+// Fold a finished frame slot's stamps into the per-label averages. Called once the
+// slot's fence has signalled, so every query it wrote is available.
+static void rlvkMarkHarvest(u32 slot)
+{
+    int n = s_markCount[slot];
+    s_markCount[slot] = 0;
+    if (n < 2 || s_markLabel[slot][n - 1] != NULL) return; // incomplete (enabled mid-frame, never presented)
+    u64 t[RLVK_GPU_MARKS];
+    if (vkGetQueryPoolResults(RLVK.device, s_markPool, slot*RLVK_GPU_MARKS, (u32)n, sizeof(t), t,
+                              sizeof(u64), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+    int prev = -1; // accumulator index of the previous segment: new labels insert after it
+    for (int i = 0; i < n - 1; i++)
+    {
+        const char *label = s_markLabel[slot][i];
+        int a = -1;
+        for (int k = 0; k < s_accCount; k++)
+            if (s_accLabel[k] == label || strcmp(s_accLabel[k], label) == 0) { a = k; break; }
+        if (a < 0)
+        {
+            if (s_accCount >= RLVK_GPU_LABELS) continue;
+            a = prev + 1;
+            memmove(&s_accLabel[a + 1], &s_accLabel[a], sizeof(s_accLabel[0])*(size_t)(s_accCount - a));
+            memmove(&s_accMs[a + 1], &s_accMs[a], sizeof(s_accMs[0])*(size_t)(s_accCount - a));
+            s_accLabel[a] = label;
+            s_accMs[a] = 0.0;
+            s_accCount++;
+        }
+        // Out-of-order stamps (a mark inside a render pass resolves at the pass end)
+        // count as zero here; the span below still shows the true total.
+        if (t[i + 1] > t[i]) s_accMs[a] += (f64)(t[i + 1] - t[i])*s_markPeriod*1e-6;
+        prev = a;
+    }
+    if (t[n - 1] > t[0]) s_accSpan += (f64)(t[n - 1] - t[0])*s_markPeriod*1e-6;
+    s_accFrames++;
+}
 static u32            s_lastGeneration;
 static u32            s_lastShaderSlot;
 static unsigned short s_lastVertexLayout;
@@ -2652,6 +2767,7 @@ static void rlvkFlushFrame(void)
     u32 openFb = RLVK.scope.fbSlot;
     if (openFb) rlDisableFramebuffer();
     rlvkSuspendScope(cmdBuffer);
+    const char *timedLabel = rlvkMarkSuspend(cmdBuffer); // GPU timing: the wait gets its own segment
     vk.EndCommandBuffer(cmdBuffer);
 
     vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
@@ -2697,6 +2813,7 @@ static void rlvkFlushFrame(void)
         },
     });
 
+    rlvkMarkResume(cmdBuffer, timedLabel);
     rlvkResumeSwapchainScope(cmdBuffer);
     if (openFb) rlEnableFramebuffer(openFb);
 }
@@ -2727,6 +2844,8 @@ bool rlvkSplitFrame(void)
     u32 openFb = RLVK.scope.fbSlot;
     if (openFb) rlDisableFramebuffer();
     rlvkSuspendScope(cmdBuffer);
+    const char *timedLabel = rlvkMarkSuspend(cmdBuffer); // GPU timing: the gap (and any Metal work
+                                                         // committed between halves) gets its own segment
     vk.EndCommandBuffer(cmdBuffer);
 
     vk.QueueSubmit2(RLVK.graphicsQueue, 1, &(VkSubmitInfo2){
@@ -2772,6 +2891,7 @@ bool rlvkSplitFrame(void)
         },
     });
 
+    rlvkMarkResume(cmdBuffer, timedLabel);
     rlvkResumeSwapchainScope(cmdBuffer);
     if (openFb) rlEnableFramebuffer(openFb);
     return true;
@@ -3231,6 +3351,7 @@ void rlglClose(void)
         if (s->frameStage) RL_FREE(s->frameStage);
     }
     if (s_gpuPool) { vkDestroyQueryPool(RLVK.device, s_gpuPool, RLVK_ALLOC); s_gpuPool = VK_NULL_HANDLE; }
+    if (s_markPool) { vkDestroyQueryPool(RLVK.device, s_markPool, RLVK_ALLOC); s_markPool = VK_NULL_HANDLE; }
 
     for (int i = 0; i < RLVK_FRAME_INDEX_COUNT; i++)
     {
@@ -7500,10 +7621,14 @@ static void rlvkFinishSwapchainImage(VkCommandBuffer cmdBuffer)
     u32 gpuFrame = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     bool gpuTrace = rlvkDebugFlag("RLVK_GPU_TRACE", &s_dbgGpu) && (s_gpuPool != VK_NULL_HANDLE);
     if (gpuTrace) vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_gpuPool, gpuFrame*3 + 1);
+    // Per-pass timing: the flip is its own segment, then the frame-end stamp
+    bool timing = rlvkMarkActive();
+    if (timing) rlvkMarkWrite(cmdBuffer, "present (flip blit)", 1);
 
     rlvkFlipToSwapchain(cmdBuffer);
 
     if (gpuTrace) vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s_gpuPool, gpuFrame*3 + 2);
+    if (timing) rlvkMarkWrite(cmdBuffer, NULL, 0);
 }
 
 // Initialize the per-frame ring: command pools/buffers, semaphores and fences
@@ -8023,6 +8148,24 @@ static void rlvkBeginFrame(void)
     u32 frameIndex = (u32)(RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT);
     vkWaitForFences(RLVK.device, 1, &RLVK.frameFences[frameIndex], VK_TRUE, UINT64_MAX);
 
+    // Per-pass GPU timing: this slot's previous frame has executed, fold its stamps in
+    if (s_markPool != VK_NULL_HANDLE) rlvkMarkHarvest(frameIndex);
+    else if (s_markEnabled)
+    {
+        VkPhysicalDeviceProperties pdp; vkGetPhysicalDeviceProperties(RLVK.physicalDevice, &pdp);
+        s_markPeriod = pdp.limits.timestampPeriod;
+        if (vkCreateQueryPool(RLVK.device, &(VkQueryPoolCreateInfo){
+                VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = RLVK_GPU_MARKS*RLVK_FRAME_INDEX_COUNT,
+            }, RLVK_ALLOC, &s_markPool) != VK_SUCCESS)
+        {
+            TRACELOG(RL_LOG_WARNING, "RLVK: GPU timing: query pool creation failed - timing off");
+            s_markEnabled = false;
+            s_markPool = VK_NULL_HANDLE;
+        }
+        else TRACELOG(RL_LOG_INFO, "RLVK: GPU timing on (%d stamps/frame, %.2f ns/tick)", RLVK_GPU_MARKS, s_markPeriod);
+    }
+
     // This slot's previous submission has fully executed: destroy its deferred objects
     for (int d = 0; d < RLVK.deadResourceCount[frameIndex]; d++)
     {
@@ -8203,7 +8346,40 @@ static void rlvkBeginFrame(void)
         vkCmdResetQueryPool(cmdBuffer, s_gpuPool, frameIndex*3, 3);
         vkCmdWriteTimestamp2(cmdBuffer, VK_PIPELINE_STAGE_2_NONE, s_gpuPool, frameIndex*3 + 0);
     }
+    // Per-pass GPU timing: reset this slot's queries (harvested above) and stamp the start
+    s_markCount[frameIndex] = 0;
+    if (s_markEnabled && (s_markPool != VK_NULL_HANDLE))
+    {
+        vkCmdResetQueryPool(cmdBuffer, s_markPool, frameIndex*RLVK_GPU_MARKS, RLVK_GPU_MARKS);
+        rlvkMarkWrite(cmdBuffer, "frame start", 2);
+    }
     RLVK.frameActive = true;
+}
+
+void rlvkGpuTimingEnable(bool enable) { s_markEnabled = enable; }
+
+void rlvkGpuMark(const char *label)
+{
+    if (!s_markEnabled || (label == NULL) || !isGpuReady) return;
+    rlvkBeginFrame(); // a mark can be the first GPU work of a frame, like a dispatch
+    if (!rlvkMarkActive()) return;
+    rlvkMarkWrite(RLVK.cmdBuffers[RLVK.frameCounter % RLVK_FRAME_INDEX_COUNT], label, 2);
+}
+
+int rlvkGpuTimingCollect(const char **labels, double *msPerFrame, int max, int *frames, double *spanMs)
+{
+    int n = 0;
+    if (frames) *frames = s_accFrames;
+    if (spanMs) *spanMs = (s_accFrames > 0)? s_accSpan/s_accFrames : 0.0;
+    for (int k = 0; (k < s_accCount) && (n < max); k++, n++)
+    {
+        labels[n] = s_accLabel[k];
+        msPerFrame[n] = (s_accFrames > 0)? s_accMs[k]/s_accFrames : 0.0;
+    }
+    for (int k = 0; k < s_accCount; k++) s_accMs[k] = 0.0; // keep the label order across windows
+    s_accFrames = 0;
+    s_accSpan = 0.0;
+    return n;
 }
 
 // Close the render scope, transition to PRESENT_SRC, submit and present. Called from the platform's
