@@ -441,6 +441,15 @@ typedef struct ModelAnimation {
     ModelAnimPose *keyframePoses; // Animation sequence keyframe poses [keyframe][pose]
 } ModelAnimation;
 
+// ModelData, a glTF model loaded into RAM only (brush extension): meshes not
+// uploaded yet, textures still decoded images. See LoadModelDataGLTF.
+typedef struct ModelData {
+    Model model;            // meshes in RAM, materials with their texture slots empty
+    int imageCount;         // decoded textures waiting for the GPU
+    Image *images;
+    int *imageSlots;        // per image: materialIndex*MAX_MATERIAL_MAPS + mapIndex
+} ModelData;
+
 // Ray, ray for raycasting
 typedef struct Ray {
     Vector3 position;       // Ray position (origin)
@@ -1606,6 +1615,13 @@ RLAPI Model LoadModel(const char *fileName);                                    
 RLAPI Model LoadModelFromMesh(Mesh mesh);                                                   // Load model from generated mesh (default material)
 RLAPI bool IsModelValid(Model model);                                                       // Check if model is valid (loaded in GPU, VAO/VBOs)
 RLAPI void UnloadModel(Model model);                                                        // Unload model (including meshes) from memory (RAM and/or VRAM)
+// Two-phase glTF/glb load (brush extension). LoadModelDataGLTF reads, parses and
+// decodes on ANY thread (no GPU calls; reentrant); UploadModelData then uploads
+// its textures and meshes on the MAIN thread, in the order LoadModel would, and
+// returns exactly what LoadModel returns. UnloadModelData discards one instead.
+RLAPI bool LoadModelDataGLTF(const char *fileName, ModelData *out);
+RLAPI Model UploadModelData(ModelData *data);
+RLAPI void UnloadModelData(ModelData *data);
 RLAPI BoundingBox GetModelBoundingBox(Model model);                                         // Compute model bounding box limits (considers all meshes)
 
 // Model drawing functions

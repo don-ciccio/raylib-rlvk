@@ -353,6 +353,19 @@ RLVKAPI bool rlvkSplitFrame(void);
 // the last call, in pipeline order, plus the average start-to-present span (equal to
 // the segment sum unless stamps came back out of order), then resets the averages.
 // Results lag two frames (harvested when a frame slot's fence is reused).
+// brush: an RGBA8 texture uploaded WITH its mip chain (mip 0 first, each level
+// right after the previous, sides halving down to 1 as rlGenTextureMipmaps
+// does). Every level is host-copied as given: no GPU blit, no flush, no wait
+// for frames in flight. Built with rlGenTextureMipmaps' box filter, the
+// result is the same texture rlLoadTexture + rlGenTextureMipmaps make, minus
+// their full GPU sync and level-0 read-back. Main thread.
+RLVKAPI unsigned int rlvkLoadTextureChain(const void *data, int width, int height, int mipCount);
+// brush: open the frame now if it is not open yet (it opens lazily, at the
+// first GPU work). A static buffer uploaded while it is open is recorded into
+// the frame; one uploaded with no open frame waits for every frame in flight,
+// then for its own fence (~19 ms a mesh, measured). Call between BeginDrawing
+// and EndDrawing.
+RLVKAPI void rlvkEnsureFrame(void);
 RLVKAPI void rlvkGpuTimingEnable(bool enable);
 RLVKAPI void rlvkGpuMark(const char *label);
 RLVKAPI int  rlvkGpuTimingCollect(const char **labels, double *msPerFrame, int max,
@@ -4306,6 +4319,8 @@ void rlDrawVertexArrayElementsInstanced(int offset, int count, const void *b, in
 //-----------------------------------------------------------------------------------------
 
 // Convert image data to OpenGL texture (returns OpenGL valid Id)
+static bool s_rlvkChainUpload = false; // rlvkLoadTextureChain: `data` holds every level
+
 unsigned int rlLoadTexture(const void *data, int width, int height, int format, int mipmapCount)
 {
     if (!isGpuReady) return RLVK_INVALID_SLOT;
@@ -4407,7 +4422,12 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
         levels = bcLevels;
         bcChain = (levels > 1);
     }
-    if (!genMips && !bcChain) levels = 1;
+    // A caller-built RGBA8 chain (rlvkLoadTextureChain): copied level by level,
+    // like the BC chains, instead of blitting the levels from the base.
+    bool rgbaChain = s_rlvkChainUpload && (levels > 1) && (data != NULL) &&
+                     (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    if (rgbaChain) genMips = false;
+    if (!genMips && !bcChain && !rgbaChain) levels = 1;
     t->mipCount = levels;
 
     // Device-local image, sampled + host-transfer (VK_EXT_host_image_copy: no staging buffer)
@@ -4473,6 +4493,38 @@ unsigned int rlLoadTexture(const void *data, int width, int height, int format, 
                     .imageExtent      = { (u32)width, (u32)height, 1 },
                 },
             });
+    }
+    else if (uploadData != NULL && rgbaChain)
+    {
+        vk.TransitionImageLayoutEXT(RLVK.device, 1,
+            &(VkHostImageLayoutTransitionInfoEXT){
+                VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT,
+                .image            = t->image,
+                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1 },
+            });
+        size_t offset = 0;
+        u32 lw = (u32)width, lh = (u32)height;
+        for (u32 i = 0; i < levels; i++)
+        {
+            vk.CopyMemoryToImageEXT(RLVK.device,
+                &(VkCopyMemoryToImageInfoEXT){
+                    VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+                    .dstImage       = t->image,
+                    .dstImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    .regionCount    = 1,
+                    .pRegions       = &(VkMemoryToImageCopyEXT){
+                        VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+                        .pHostPointer     = (const unsigned char *)uploadData + offset,
+                        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1 },
+                        .imageExtent      = { lw, lh, 1 },
+                    },
+                });
+            offset += (size_t)lw*lh*4;
+            lw = (lw > 1) ? lw/2 : 1;
+            lh = (lh > 1) ? lh/2 : 1;
+        }
     }
     else if (uploadData != NULL && bcChain)
     {
@@ -8415,6 +8467,19 @@ static void rlvkBeginFrame(void)
         rlvkMarkWrite(cmdBuffer, "frame start", 2);
     }
     RLVK.frameActive = true;
+}
+
+void rlvkEnsureFrame(void)
+{
+    if (!RLVK.frameActive) rlvkBeginFrame();
+}
+
+unsigned int rlvkLoadTextureChain(const void *data, int width, int height, int mipCount)
+{
+    s_rlvkChainUpload = true;
+    unsigned int id = rlLoadTexture(data, width, height, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, mipCount);
+    s_rlvkChainUpload = false;
+    return id;
 }
 
 void rlvkGpuTimingEnable(bool enable) { s_markEnabled = enable; }
