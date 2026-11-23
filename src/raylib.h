@@ -1621,6 +1621,11 @@ RLAPI void UnloadModel(Model model);                                            
 // returns exactly what LoadModel returns. UnloadModelData discards one instead.
 RLAPI bool LoadModelDataGLTF(const char *fileName, ModelData *out);
 RLAPI Model UploadModelData(ModelData *data);
+// UploadModelData one piece at a time, for spreading a big model over frames:
+// each call uploads one image or one mesh (`*step` starts at 0 and counts
+// them). True once all are up: `*out` is then what UploadModelData returns.
+// Until then UnloadModelData still frees everything, uploaded or not.
+RLAPI bool UploadModelDataStep(ModelData *data, int *step, Model *out);
 RLAPI void UnloadModelData(ModelData *data);
 RLAPI BoundingBox GetModelBoundingBox(Model model);                                         // Compute model bounding box limits (considers all meshes)
 

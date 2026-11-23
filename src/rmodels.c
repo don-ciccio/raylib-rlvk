@@ -5456,12 +5456,15 @@ bool LoadModelDataGLTF(const char *fileName, ModelData *out)
     return true;
 }
 
-Model UploadModelData(ModelData *data)
+bool UploadModelDataStep(ModelData *data, int *step, Model *out)
 {
     // The order LoadModel uses: LoadGLTF's textures as it met them, then meshes.
-    Model model = data->model;
-    for (int i = 0; i < data->imageCount; i++)
+    // One of them per call; the textures go straight into data->model's
+    // materials, so a partly uploaded model is still one UnloadModelData frees.
+    int i = *step;
+    if (i < data->imageCount)
     {
+        Model model = data->model;
         int m = data->imageSlots[i]/MAX_MATERIAL_MAPS, k = data->imageSlots[i]%MAX_MATERIAL_MAPS;
         Texture2D tex = { 0 };
         Image *im = &data->images[i];
@@ -5479,11 +5482,27 @@ Model UploadModelData(ModelData *data)
         tex = LoadTextureFromImage(*im);
         if ((m < model.materialCount) && (model.materials[m].maps != NULL)) model.materials[m].maps[k].texture = tex;
         UnloadImage(data->images[i]);
+        data->images[i] = (Image){ 0 };
+        (*step)++;
     }
-    for (int i = 0; i < model.meshCount; i++) UploadMesh(&model.meshes[i], false);
+    else if (i - data->imageCount < data->model.meshCount)
+    {
+        UploadMesh(&data->model.meshes[i - data->imageCount], false);
+        (*step)++;
+    }
+    if (*step < data->imageCount + data->model.meshCount) return false;
+    *out = data->model;
     RL_FREE(data->images);
     RL_FREE(data->imageSlots);
     memset(data, 0, sizeof(*data));
+    return true;
+}
+
+Model UploadModelData(ModelData *data)
+{
+    Model model = { 0 };
+    int step = 0;
+    while (!UploadModelDataStep(data, &step, &model)) { }
     return model;
 }
 
