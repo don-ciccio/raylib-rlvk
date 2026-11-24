@@ -1418,6 +1418,131 @@ static bool rlvkCompileGlsl(const char *source, int stage /*0=vs 1=fs 2=cs*/, u3
     return true;
 }
 
+//----------------------------------------------------------------------------------
+// Precompiled SPIR-V. A shipped game cannot count on shaderc being installed, and compiling
+// every shader is launch time nobody needs twice. Each GLSL -> SPIR-V compile goes through
+// rlvkGetSpv: a provider the application installs (rlvkSetSpvProvider) is asked first, by a
+// key that hashes the stage and the exact source text, so it can never answer with the
+// SPIR-V of an older shader; only a miss loads shaderc. What shaderc compiles is offered
+// back to the provider (a cache, or a tool recording what a run needs).
+// The key also covers RLVK_SPV_KEY_TAG: bump it whenever rlvkCompileGlsl's options or
+// rlvkSanitizeGlsl change what a given source compiles to.
+//----------------------------------------------------------------------------------
+#define RLVK_SPV_KEY_TAG "rlvk-spv-1"
+
+typedef bool (*rlvkSpvLoadFn)(unsigned long long key, int stage, unsigned int **words, size_t *wordCount, void *user);
+typedef void (*rlvkSpvSaveFn)(unsigned long long key, int stage, const unsigned int *words, size_t wordCount, void *user);
+
+// (file-scope, not in RLVK: set before the device exists, and kept across rlglClose)
+static rlvkSpvLoadFn s_spvLoad = NULL;
+static rlvkSpvSaveFn s_spvSave = NULL;
+static void *s_spvUser = NULL;
+static int s_spvProvided = 0, s_spvCompiled = 0, s_spvMissing = 0;
+
+// Install the provider (either function may be NULL). `load` returns true with *words holding
+// *wordCount SPIR-V words allocated with RL_MALLOC (raylib's MemAlloc); rlvk frees them.
+void rlvkSetSpvProvider(rlvkSpvLoadFn load, rlvkSpvSaveFn save, void *user)
+{
+    s_spvLoad = load;
+    s_spvSave = save;
+    s_spvUser = user;
+}
+
+// How the shaders of this run were obtained: from the provider, compiled by shaderc, or
+// neither (not provided and no shaderc: the program fell back to the default shader)
+void rlvkGetSpvStats(int *provided, int *compiled, int *missing)
+{
+    if (provided) *provided = s_spvProvided;
+    if (compiled) *compiled = s_spvCompiled;
+    if (missing) *missing = s_spvMissing;
+}
+
+// FNV-1a 64 over the tag, the stage and the source as it reaches the compiler
+static unsigned long long rlvkSpvKey(const char *source, int stage)
+{
+    unsigned long long h = 1469598103934665603ull;
+    for (const char *c = RLVK_SPV_KEY_TAG; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
+    h ^= (unsigned char)('0' + stage); h *= 1099511628211ull;
+    for (const char *c = source; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
+    return h;
+}
+
+// SPIR-V for a (sanitized) source: the provider's, else shaderc's. Words are RL_MALLOC'd.
+static bool rlvkGetSpv(const char *source, int stage, u32 **outWords, size_t *outWordCount)
+{
+    unsigned long long key = rlvkSpvKey(source, stage);
+    if (s_spvLoad != NULL)
+    {
+        unsigned int *words = NULL; size_t count = 0;
+        if (s_spvLoad(key, stage, &words, &count, s_spvUser))
+        {
+            if (words != NULL && count >= 5 && words[0] == 0x07230203)
+            {
+                *outWords = (u32 *)words; *outWordCount = count;
+                s_spvProvided++;
+                return true;
+            }
+            TRACELOG(RL_LOG_WARNING, "RLVK: precompiled shader %016llx is not SPIR-V - compiling it", key);
+            if (words != NULL) RL_FREE(words);
+        }
+    }
+    // shaderc loads lazily, on the first shader nobody provided: an application whose
+    // shaders are all precompiled (or that uses only the default one) never loads it
+    if (!RLVK.shadercCompiler && !rlvkLoadShaderc())
+    {
+        s_spvMissing++;
+        TRACELOG(RL_LOG_WARNING, "RLVK: %s shader %016llx is not precompiled and shaderc is not installed",
+                 (stage == 0) ? "vertex" : (stage == 1) ? "fragment" : "compute", key);
+        return false;
+    }
+    if (!rlvkCompileGlsl(source, stage, outWords, outWordCount)) return false;
+    s_spvCompiled++;
+    if (s_spvSave != NULL) s_spvSave(key, stage, *outWords, *outWordCount, s_spvUser);
+    return true;
+}
+
+// The key the runtime asks its provider for when it is given `source` (NULL: the stock stage,
+// as below). No compiler involved: a tool can list what a game will need.
+unsigned long long rlvkShaderKey(const char *source, int stage)
+{
+    if (source == NULL) source = (stage == 0) ? rlvkDefaultVShaderCode : (stage == 1) ? rlvkDefaultFShaderCode : NULL;
+    if (source == NULL) return 0;
+    char *san = rlvkSanitizeGlsl(source);
+    unsigned long long key = rlvkSpvKey(san ? san : source, stage);
+    if (san) RL_FREE(san);
+    return key;
+}
+
+// True when shaderc can be loaded (it is loaded by this call if it was not yet)
+bool rlvkShadercAvailable(void)
+{
+    return (RLVK.shadercCompiler != NULL) || rlvkLoadShaderc();
+}
+
+// Compile GLSL exactly as the loaders do (the same renames, the same options), with no
+// device: for a tool that precompiles a game's shaders. `source` NULL is the stock vertex
+// (stage 0) or fragment (stage 1) shader a program with one stage missing gets. Returns the
+// key the runtime will ask its provider for; the words are RL_MALLOC'd. Needs shaderc.
+bool rlvkCompileShaderToSpv(const char *source, int stage, unsigned long long *outKey,
+                            unsigned int **outWords, size_t *outWordCount)
+{
+    if (source == NULL) source = (stage == 0) ? rlvkDefaultVShaderCode : (stage == 1) ? rlvkDefaultFShaderCode : NULL;
+    if (source == NULL || outWords == NULL || outWordCount == NULL) return false;
+    if (!RLVK.shadercCompiler && !rlvkLoadShaderc())
+    {
+        TRACELOG(RL_LOG_WARNING, "RLVK: precompiling shaders needs shaderc (not found)");
+        return false;
+    }
+    char *san = rlvkSanitizeGlsl(source);
+    if (san) source = san;
+    if (outKey) *outKey = rlvkSpvKey(source, stage);
+    u32 *words = NULL; size_t count = 0;
+    bool ok = rlvkCompileGlsl(source, stage, &words, &count);
+    if (san) RL_FREE(san);
+    *outWords = (unsigned int *)words; *outWordCount = count;
+    return ok;
+}
+
 // Minimal SPIR-V reflection: default-uniform-block members (name/offset), block binding/size,
 // samplers (name/binding), and vertex-stage inputs (name/location).
 typedef struct rlvkReflMember { char name[64]; u32 offset; } rlvkReflMember;
@@ -5695,13 +5820,8 @@ unsigned int rlLoadShader(const char *code, int type)
 unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
 {
     if (!isGpuReady) return 0;
-    // shaderc loads lazily on the first custom shader: apps using only the default shader
-    // never pay its module footprint or load time
-    if (!RLVK.shadercCompiler && !rlvkLoadShaderc())
-    {
-        TRACELOG(RL_LOG_WARNING, "RLVK: custom shaders need shaderc_shared.dll (not found) - using default shader");
-        return RLVK.defaultShaderSlot;
-    }
+    // (shaderc loads lazily inside rlvkGetSpv, on the first stage that is not precompiled:
+    // apps using only the default shader or precompiled ones never pay for it)
     if (!vsCode) vsCode = rlvkDefaultVShaderCode;
     if (!fsCode) fsCode = rlvkDefaultFShaderCode;
 
@@ -5716,11 +5836,17 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     // equals GL's bottom-left window y numerically.
 
     u32 *vsSpv = NULL, *fsSpv = NULL; size_t vsWords = 0, fsWords = 0;
-    bool vsOk = rlvkCompileGlsl(vsCode, 0, &vsSpv, &vsWords);
-    bool fsOk = vsOk && rlvkCompileGlsl(fsCode, 1, &fsSpv, &fsWords);
+    bool vsOk = rlvkGetSpv(vsCode, 0, &vsSpv, &vsWords);
+    bool fsOk = vsOk && rlvkGetSpv(fsCode, 1, &fsSpv, &fsWords);
     if (sanVs) RL_FREE(sanVs);
     if (sanFs) RL_FREE(sanFs);
-    if (!fsOk) { if (vsSpv) RL_FREE(vsSpv); return RLVK.defaultShaderSlot; }
+    if (!fsOk)
+    {
+        // (rlvkGetSpv said why: a compile error, or not precompiled with no shaderc to do it)
+        TRACELOG(RL_LOG_WARNING, "RLVK: shader program not built - using the default shader");
+        if (vsSpv) RL_FREE(vsSpv);
+        return RLVK.defaultShaderSlot;
+    }
 
     // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), reflect the
     // VS, then rewrite the FS's input locations to match the VS outputs BY NAME (GL link rules)
@@ -5966,16 +6092,11 @@ void *rlvkGetBufferMapped(unsigned int slot)
 unsigned int rlvkLoadComputeProgram(const char *csCode)
 {
     if (!isGpuReady || !csCode) return 0;
-    if (!RLVK.shadercCompiler && !rlvkLoadShaderc())
-    {
-        TRACELOG(RL_LOG_WARNING, "RLVK: compute shaders need shaderc (not found)");
-        return 0;
-    }
 
     char *san = rlvkSanitizeGlsl(csCode);
     if (san) csCode = san;
     u32 *spv = NULL; size_t words = 0;
-    bool ok = rlvkCompileGlsl(csCode, 2, &spv, &words);
+    bool ok = rlvkGetSpv(csCode, 2, &spv, &words);   // precompiled, else shaderc (see there)
     if (san) RL_FREE(san);
     if (!ok) return 0;
 
@@ -7093,8 +7214,19 @@ static bool rlvkInitDefaultShader(void)
 // combo; only viewport/scissor stay dynamic. The VkPipelineCache persists to disk across runs.
 
 // Get the pipeline-cache file path (driver blob reused across runs for instant creation)
+static char s_pipelineCachePath[1024] = { 0 };   // rlvkSetPipelineCachePath ("" = the default below)
+
+// Keep the pipeline cache at `path` (a file) instead of $TEMP / $TMP / the working directory:
+// an application that must not write where it runs from (a signed bundle) names a place of
+// its own. Call before the device is created. NULL or "" restores the default.
+void rlvkSetPipelineCachePath(const char *path)
+{
+    snprintf(s_pipelineCachePath, sizeof(s_pipelineCachePath), "%s", (path != NULL) ? path : "");
+}
+
 static const char *rlvkGetPipelineCachePath(void)
 {
+    if (s_pipelineCachePath[0] != 0) return s_pipelineCachePath;
     static char path[512] = { 0 };
     if (path[0] == 0)
     {
