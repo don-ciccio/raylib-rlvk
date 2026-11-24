@@ -313,6 +313,11 @@ RLVKAPI unsigned int rlvkGetArenaSize(void);       // current capacity of one fr
 RLVKAPI unsigned int rlvkGetArenaPeak(void);       // high-water per-frame demand since launch (bytes)
 RLVKAPI unsigned int rlvkGetArenaPushSkips(void);  // UBO pushes skipped (arena full) since launch
 RLVKAPI void rlvkPresizeArena(unsigned int bytes); // grow every frame arena to >= bytes now (no-op if smaller)
+// Live textures (render targets included) and roughly what they hold: every
+// mip level of every layer, at the format's size per texel. For finding
+// leaks (a count that only grows) and for memory budgets.
+RLVKAPI int rlvkGetTextureCount(void);
+RLVKAPI unsigned long long rlvkGetTextureBytes(void);
 // Turn a depth texture's sampler into a DEPTH COMPARISON sampler (GLSL
 // sampler2DShadow): the hardware does the depth test AND 2x2 bilinear filters
 // the 0/1 result in one fetch (hardware PCF). compareOp = LESS_OR_EQUAL,
@@ -7951,6 +7956,29 @@ static void rlvkDestroyBatchBacking(rlvkBatchBackingBuffer *b)
 unsigned int rlvkGetArenaSize(void)      { return RLVK.arena[0].sizeBytes; }
 unsigned int rlvkGetArenaPeak(void)      { return (unsigned int)RLVK.arenaPeak; }
 unsigned int rlvkGetArenaPushSkips(void) { return RLVK.uboPushSkips; }
+int rlvkGetTextureCount(void)
+{
+    int n = 0;
+    for (int i = 1; i < RLVK_MAX_TEXTURE_SLOTS; i++) n += RLVK.textureSlots[i].inUse ? 1 : 0;
+    return n;
+}
+unsigned long long rlvkGetTextureBytes(void)
+{
+    unsigned long long total = 0;
+    for (int i = 1; i < RLVK_MAX_TEXTURE_SLOTS; i++)
+    {
+        const rlvkTextureSlot *t = &RLVK.textureSlots[i];
+        if (!t->inUse) continue;
+        int w = t->width, h = t->height, layers = t->layers > 1 ? t->layers : 1;
+        int fmt = t->rlFormat > 0 ? t->rlFormat : RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+        for (int m = 0; m < (t->mipCount > 0 ? t->mipCount : 1); m++)
+        {
+            total += (unsigned long long)rlvkGetPixelDataSize(w > 0 ? w : 1, h > 0 ? h : 1, fmt) * (unsigned long long)layers;
+            w /= 2; h /= 2;
+        }
+    }
+    return total;
+}
 void rlvkPresizeArena(unsigned int bytes)
 {
     if (bytes > 64u*1024u*1024u) bytes = 64u*1024u*1024u;   // sanity: a corrupt pref must not eat VRAM

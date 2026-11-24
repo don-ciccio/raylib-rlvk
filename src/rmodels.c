@@ -5508,6 +5508,20 @@ Model UploadModelData(ModelData *data)
 
 void UnloadModelData(ModelData *data)
 {
+    // The textures UploadModelDataStep already made (their images are gone)
+    // are this model's own: UnloadModel below would leave them (brush).
+    for (int i = 0; i < data->imageCount; i++)
+    {
+        if ((data->images[i].data != NULL) || (data->imageSlots == NULL)) continue;
+        int m = data->imageSlots[i]/MAX_MATERIAL_MAPS, k = data->imageSlots[i]%MAX_MATERIAL_MAPS;
+        if ((m < data->model.materialCount) && (data->model.materials[m].maps != NULL) &&
+            (data->model.materials[m].maps[k].texture.id != 0) &&
+            (data->model.materials[m].maps[k].texture.id != rlGetTextureIdDefault()))
+        {
+            UnloadTexture(data->model.materials[m].maps[k].texture);
+            data->model.materials[m].maps[k].texture.id = 0;
+        }
+    }
     for (int i = 0; i < data->imageCount; i++) UnloadImage(data->images[i]);
     RL_FREE(data->images);
     RL_FREE(data->imageSlots);
