@@ -4275,9 +4275,10 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
 
     rlvkShaderSlot *shader = &RLVK.shaderSlots[RLVK.State.activeShaderSlot];
 
-    // Optional attribute tiers at bindings 4+, mutually exclusive with the same priority the
-    // dynamic path's overwriting vkCmdSetVertexInputEXT calls resolved to: instancing wins,
-    // then bones, then uv2/tangent
+    // Optional attribute tiers at their fixed bindings (4 uv2, 5 tangent, 6/7 bones, 8 the
+    // instance matrix): independent, so a program may consume bones AND an instance matrix
+    // (no engine shader does yet; a throwaway crowd benchmark drew 1000 such instances on
+    // MoltenVK, 2026-11-26, skinned from a palette texture)
     bool wantUV2   = (a->uv2Slot != 0)     && (shader->attribLocs[RLVK_ATTRIB_TEXCOORD2] >= 0);
     bool wantTan   = (a->tangentSlot != 0) && (shader->attribLocs[RLVK_ATTRIB_TANGENT] >= 0);
     bool wantBones = (shader->attribLocs[RLVK_ATTRIB_BONEIDS] >= 0) && (shader->attribLocs[RLVK_ATTRIB_BONEWEIGHTS] >= 0);
@@ -4292,8 +4293,8 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     if (hasUV)     vertexLayout |= RLVK_VLAYOUT_MESH_UV;
     if (hasNormal) vertexLayout |= RLVK_VLAYOUT_MESH_NORMAL;
     if (hasColor)  vertexLayout |= RLVK_VLAYOUT_MESH_COLOR;
-    if (wantInst)       vertexLayout |= RLVK_VLAYOUT_MESH_INSTANCED;
-    else if (wantBones) vertexLayout |= realBones? RLVK_VLAYOUT_MESH_BONES : RLVK_VLAYOUT_MESH_BONES_DUMMY;
+    if (wantInst)  vertexLayout |= RLVK_VLAYOUT_MESH_INSTANCED;
+    if (wantBones) vertexLayout |= realBones? RLVK_VLAYOUT_MESH_BONES : RLVK_VLAYOUT_MESH_BONES_DUMMY;
     // uv2/tangent are INDEPENDENT of instancing/bones since the fixed-binding
     // plan (4=uv2 5=tangent 6/7=bones 8=instance, dummies from 9). The old
     // sequential-from-4 scheme made them mutually exclusive, which silently
@@ -4382,7 +4383,7 @@ static void rlvkDrawMesh(int offset, int count, bool indexed, int instances)
     // GPU skinning: bone id/weight streams whenever the shader consumes them; meshes without bone
     // buffers get the divisor-0 broadcast defaults (ids 0, weights (1,0,0,0)) like GL's attribute
     // defaults from rlSetVertexAttributeDefault
-    if (!sameBinding && !wantInst && wantBones)
+    if (!sameBinding && wantBones)
     {
         if (rlvkDebugFlag("RLVK_DEBUG_VAO", &s_dbgVao)) TRACELOG(RL_LOG_WARNING, "VKDBG draw vao=%u realBones=%d idSlot=%u wtSlot=%u", RLVK.State.currentVAO, (int)realBones, a->boneIdSlot, a->boneWtSlot);
         vkCmdBindVertexBuffers(cmdBuffer, 6, 2,
