@@ -1878,13 +1878,45 @@ static void rlvkCanonicalizeInputLocations(u32 *spv, size_t wordCount)
     RL_FREE(idName); RL_FREE(isInput);
 }
 
-// Offset every vertex-stage sampler binding by +8 so VTF samplers never collide with the
-// fragment stage's (0..7). The shaderc binding-base option is set for kind texture/sampler/
-// image, but under relaxed Vulkan rules glslang still auto-binds COMBINED image samplers
-// (GLSL sampler2D) from 0 - a VS sampler2D landed on binding 0 and fought the FS diffuse
-// push for the descriptor (grass rendered with its own trample map). UniformConstant
-// variables in GLSL-compiled modules are exactly the samplers/images, so offset them all.
-static void rlvkOffsetVertexSamplerBindings(u32 *spv, size_t wordCount)
+// The first sampler binding past a stage's own (8 at least): where the other stage's go.
+// UniformConstant variables in GLSL-compiled modules are exactly the samplers/images.
+static u32 rlvkSamplerBindingEnd(const u32 *spv, size_t wordCount)
+{
+    enum { SpvOpVariable = 59, SpvOpDecorate = 71,
+           SpvDecorationBinding = 33, SpvStorageUniformConstant = 0 };
+    u32 end = 8;
+    if (wordCount < 5 || spv[0] != 0x07230203) return end;
+    u32 bound = spv[3];
+    unsigned char *isSampler = (unsigned char *)RL_CALLOC(bound, 1);
+    for (int pass = 0; pass < 2; pass++)
+    {
+        size_t i = 5;
+        while (i < wordCount)
+        {
+            u32 w = spv[i]; u32 op = w & 0xFFFF, len = w >> 16;
+            if (len == 0 || i + len > wordCount) break;
+            const u32 *a = spv + i + 1;
+            if (pass == 0 && op == SpvOpVariable && a[2] == SpvStorageUniformConstant && a[1] < bound) isSampler[a[1]] = 1;
+            if (pass == 1 && op == SpvOpDecorate && a[1] == SpvDecorationBinding && a[0] < bound && isSampler[a[0]] && a[2] + 1 > end)
+                end = a[2] + 1;
+            i += len;
+        }
+    }
+    RL_FREE(isSampler);
+    return end;
+}
+
+// Move every vertex-stage sampler binding past the fragment stage's (`base`: 8 at least,
+// rlvkSamplerBindingEnd) so VTF samplers never collide with them. The shaderc binding-base
+// option is set for kind texture/sampler/image, but under relaxed Vulkan rules glslang still
+// auto-binds COMBINED image samplers (GLSL sampler2D) from 0 - a VS sampler2D landed on
+// binding 0 and fought the FS diffuse push for the descriptor (grass rendered with its own
+// trample map). A fixed +8 was not enough either: lit.fs has 13 samplers, and the crowd's
+// palette in lit_instanced.vs shared binding 8 with its uLayerHeight (each draw that bound
+// the palette re-pointed uLayerHeight at the palette's unit for every later draw).
+// UniformConstant variables in GLSL-compiled modules are exactly the samplers/images, so
+// offset them all.
+static void rlvkOffsetVertexSamplerBindings(u32 *spv, size_t wordCount, u32 base)
 {
     enum { SpvOpVariable = 59, SpvOpDecorate = 71,
            SpvDecorationBinding = 33, SpvStorageUniformConstant = 0 };
@@ -1907,8 +1939,12 @@ static void rlvkOffsetVertexSamplerBindings(u32 *spv, size_t wordCount)
         u32 w = spv[i]; u32 op = w & 0xFFFF, len = w >> 16;
         if (len == 0 || i + len > wordCount) break;
         u32 *a = spv + i + 1;
-        if (op == SpvOpDecorate && a[1] == SpvDecorationBinding && a[0] < bound && isSampler[a[0]] && a[2] < 8)
-            a[2] += 8;
+        if (op == SpvOpDecorate && a[1] == SpvDecorationBinding && a[0] < bound && isSampler[a[0]])
+        {
+            a[2] = base + (a[2] < 8 ? a[2] : a[2] - 8); // (auto-bound from 0, or from the base option's 8)
+            if (a[2] >= RLVK_MAX_TEXTURE_UNITS)
+                TRACELOG(RL_LOG_WARNING, "RLVK: a vertex-stage sampler lands at binding %u, past the %d texture units", a[2], RLVK_MAX_TEXTURE_UNITS);
+        }
         i += len;
     }
     RL_FREE(isSampler);
@@ -5857,7 +5893,7 @@ unsigned int rlLoadShaderProgram(const char *vsCode, const char *fsCode)
     // Force raylib's canonical attribute locations (the Vulkan glBindAttribLocation), reflect the
     // VS, then rewrite the FS's input locations to match the VS outputs BY NAME (GL link rules)
     rlvkCanonicalizeInputLocations(vsSpv, vsWords);
-    rlvkOffsetVertexSamplerBindings(vsSpv, vsWords);   // VTF samplers to 8+ (see the pass)
+    rlvkOffsetVertexSamplerBindings(vsSpv, vsWords, rlvkSamplerBindingEnd(fsSpv, fsWords)); // VTF samplers past the FS's (see the pass)
     // Undo the binding_base shift on the explicit per-frame block (see the patch fn)
     rlvkPatchNamedUboBinding(vsSpv, vsWords, "BrushFrame", RLVK_UBO_BINDING_FRAME);
     rlvkPatchNamedUboBinding(fsSpv, fsWords, "BrushFrame", RLVK_UBO_BINDING_FRAME);
